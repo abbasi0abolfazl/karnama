@@ -1,0 +1,17 @@
+{
+  "date": "2026-12-15",
+  "phase": "1",
+  "branch": "private/stabilization",
+  "baselineCommit": "1a5049aaa97dce688757c54b6e0d65409ffe0cb8",
+  "runtimes": {
+    "node": "v24.24.0",
+    "playwright": "1.56.0",
+    "python": "3.12"
+  },
+  "tests": {
+    "nodeAndSelfHost": { "passed": 106, "failed": 0, "skipped": 0, "durationMs": 2154.09 },
+    "playwright": { "passed": 8, "failed": 0, "skipped": 0, "durationMs": 48000 }
+  },
+  "resolved": ["ARCH-002", "ARCH-003", "DATA-001"],
+  "deferred": ["SEC-003", "FEAT-001", "FEAT-002"]
+}

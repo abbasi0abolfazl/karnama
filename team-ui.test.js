@@ -277,7 +277,7 @@ class MockElement {
   }
 }
 
-function createUiHarness({ locationSearch = '', initialTeam = null, fetchImpl = null, clipboardWrites = [] } = {}) {
+function createUiHarness({ locationSearch = '', initialTeam = null, fetchImpl = null, clipboardWrites = [], clock = Date } = {}) {
   const storage = {};
   if (initialTeam) {
     storage['karnama.team.v1'] = JSON.stringify(initialTeam);
@@ -347,7 +347,7 @@ function createUiHarness({ locationSearch = '', initialTeam = null, fetchImpl = 
 
   const context = vm.createContext({
     console,
-    Date,
+    Date: clock,
     Intl,
     URL,
     URLSearchParams,
@@ -933,8 +933,11 @@ test('teamManageView handles registration, recovery tab, team create/join, copy 
 });
 
 test('advisorHome picks delegated inbox task, answers چرا؟, guards priority commands, and shows attribution + جزئیات', async () => {
-  const today = new Date().toISOString().slice(0, 10);
+  const fixed = new Date(2026, 11, 17, 14, 0, 0).getTime();
+  class FixedDate extends Date { constructor(...args) { super(...(args.length ? args : [fixed])); } static now() { return fixed; } }
+  const today = '2026-12-17';
   const h = createUiHarness({
+    clock: FixedDate,
     initialTeam: {
       user: { id: 'u2', displayName: 'سارا' },
       token: 'tok-1',

@@ -1,0 +1,17 @@
+{
+  "date": "2026-12-15",
+  "phase": "0D.1",
+  "branch": "private/stabilization",
+  "baselineCommit": "1a5049aaa97dce688757c54b6e0d65409ffe0cb8",
+  "tests": {
+    "nodeAndRegression": { "passed": 105, "failed": 0, "skipped": 0, "durationMs": 2157.41 },
+    "playwright": { "passed": 8, "failed": 0, "skipped": 0, "durationMs": 47000 }
+  },
+  "remediations": [
+    { "id": "SEC-001", "status": "resolved", "files": ["reminder-server/worker.js", "reminder-server/team.test.cjs"] },
+    { "id": "SEC-002", "status": "resolved", "files": ["reminder-server/worker.js", "docs/stabilization/repro/phase0d1-regression.test.mjs"] },
+    { "id": "BUG-002", "status": "resolved", "files": ["sw.js", "docs/stabilization/repro/phase0d1-regression.test.mjs"] },
+    { "id": "SEC-004", "status": "resolved", "files": ["sw.js", "docs/stabilization/repro/phase0d1-regression.test.mjs"] },
+    { "id": "ARCH-001", "status": "resolved", "files": ["core.js", "team.js", "views.js", "docs/stabilization/repro/phase0d1-regression.test.mjs"] }
+  ]
+}

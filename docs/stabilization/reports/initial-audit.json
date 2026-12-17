@@ -1,0 +1,30 @@
+{
+  "date": "2026-12-15",
+  "branch": "private/stabilization",
+  "baselineCommit": "1a5049aaa97dce688757c54b6e0d65409ffe0cb8",
+  "tests": {
+    "node": {
+      "passed": 102,
+      "failed": 0,
+      "skipped": 0,
+      "durationMs": 2218.83
+    },
+    "playwright": {
+      "status": "blocked",
+      "reason": "ModuleNotFoundError: No module named 'playwright'",
+      "totalSuites": 8
+    }
+  },
+  "findings": [
+    {"id": "SEC-001", "type": "security", "severity": "high", "priority": "P0", "status": "confirmed", "location": "reminder-server/worker.js:1795-1796"},
+    {"id": "SEC-002", "type": "security", "severity": "high", "priority": "P0", "status": "confirmed", "location": "reminder-server/worker.js:999-1012"},
+    {"id": "SEC-003", "type": "security", "severity": "medium", "priority": "P1", "status": "confirmed", "location": "reminder-server/worker.js:221-261"},
+    {"id": "BUG-001", "type": "bug", "severity": "medium", "priority": "P1", "status": "confirmed", "location": "reminder-server/server.js:22-30"},
+    {"id": "BUG-002", "type": "bug", "severity": "low", "priority": "P2", "status": "confirmed", "location": "sw.js:9-20"},
+    {"id": "ARCH-001", "type": "architecture", "severity": "high", "priority": "P0", "status": "confirmed", "location": "team.js:3, views.js:2847"},
+    {"id": "ARCH-002", "type": "architecture", "severity": "high", "priority": "P0", "status": "confirmed", "location": "reminder-server/server.js:41-78"},
+    {"id": "ARCH-003", "type": "architecture", "severity": "medium", "priority": "P1", "status": "confirmed", "location": "reminder-server/schema.sql:1-107"},
+    {"id": "FEAT-001", "type": "feature", "severity": "high", "priority": "P1", "status": "confirmed", "location": "reminder-server/worker.js:221-374"},
+    {"id": "FEAT-002", "type": "feature", "severity": "high", "priority": "P1", "status": "confirmed", "location": "reminder-server/worker.js:229-239"}
+  ]
+}

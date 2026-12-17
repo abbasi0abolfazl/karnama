@@ -1,0 +1,28 @@
+services:
+  backend:
+    build: .
+    env_file: .env
+    environment:
+      PORT: 8080
+      BIND: 0.0.0.0
+      DB_PATH: /data/karnama.sqlite
+    volumes:
+      - karnama_data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  web:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.web
+    ports:
+      - "127.0.0.1:8080:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  karnama_data:

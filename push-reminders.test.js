@@ -7,6 +7,8 @@ test('Android schedule contains future task times without task text', () => {
   const now = new Date(2026, 10, 23, 15, 45);
   const tasks = [{title:'Private',time:'16:00'}];
   const context = vm.createContext({
+    isFileProtocol:()=>false,
+    resolveKarnamaApiBase:()=>'',
     navigator:{userAgent:'Android', serviceWorker:{}},
     window:{PushManager:{}, Notification:{}, addEventListener() {}},
     document:{getElementById:()=>({}), addEventListener() {}},

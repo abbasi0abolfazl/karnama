@@ -948,12 +948,13 @@ function selectedSheetAssignees(){
 }
 function updatePv(){
   const txt=dr.value.trim();
+  const analysisText=(!S.edit&&S.sheetVoiceSplitDone&&S.sheetRawInput&&!S.sheetTitleEdited)?S.sheetRawInput:txt;
   sb.classList.toggle('on',txt.length>0);
 
-  if(!S.pv)S.pv=Object.assign({touched:false,titleManual:false},classify(txt));
+  if(!S.pv)S.pv=Object.assign({touched:false,titleManual:false},classify(analysisText));
   else if(!S.pv.touched&&!S.edit){
     const keep=S.pv.titleManual?S.pv.title:null;
-    S.pv=Object.assign({touched:false,titleManual:!!keep,title:keep},classify(txt));
+    S.pv=Object.assign({touched:false,titleManual:!!keep,title:keep},classify(analysisText));
   }
   pv.classList.add('show');
   const g=S.pv,today=TODAY();
@@ -1138,6 +1139,7 @@ if(aiSplitBtn)aiSplitBtn.onclick=()=>{
 };
 dr.addEventListener('input',()=>{
   S.sheetTitleEdited=true;
+  if(S.sheetVoiceSplitDone&&S.pv&&!S.pv.touched)S.pv.touched=true;
   if(!S.edit&&!S.sheetVoiceSplitDone&&!S.sheetNoteManual){
     const val=dr.value||'';
     if(/\r?\n/.test(val)||/\s(?:نکته(?:\s*اینکه)?|توضیح(?:\s*اینکه)?|توضیحات|ضمناً|ضمنا|راستی|یادت\s*نره(?:\s*که)?|فراموش\s*نکن(?:\s*که)?|جزئیات)\s*[:：]\s*\S/.test(val)){
@@ -2129,6 +2131,8 @@ const menuOutbox=document.getElementById('menu-outbox');
 if(menuOutbox)menuOutbox.onclick=()=>{S.tab=10;closeMenu();if(typeof ensureTeamSync==='function')ensureTeamSync(0).catch(()=>{});render()};
 const menuTeams=document.getElementById('menu-teams');
 if(menuTeams)menuTeams.onclick=()=>{S.tab=11;closeMenu();if(typeof ensureTeamSync==='function')ensureTeamSync(0).catch(()=>{});render()};
+const menuWorkspace=document.getElementById('menu-workspace');
+if(menuWorkspace)menuWorkspace.onclick=()=>{S.tab=12;closeMenu();render()};
 document.getElementById('menu-settings').onclick=()=>{
   S.tab=9;closeMenu();
   if(typeof fetchCalendarStatus==='function')fetchCalendarStatus().catch(()=>{});
@@ -2844,7 +2848,7 @@ if(typeof document!=='undefined'&&typeof setInterval==='function'){
 
 /* Android background reminders */
 // Set to the HTTPS URL of the deployed reminder service, without a trailing slash.
-const REMINDER_SERVICE_URL = 'https://karnama-reminders.hosseini-hsa.workers.dev';
+const REMINDER_SERVICE_URL = typeof resolveKarnamaApiBase === 'function' ? resolveKarnamaApiBase() : '';
 
 const androidReminders = /Android/i.test(navigator.userAgent) && 'PushManager' in window
   && 'Notification' in window && 'serviceWorker' in navigator;
@@ -2881,7 +2885,7 @@ async function reminderRequest(path, options) {
 }
 
 function syncAndroidReminders() {
-  if (!androidReminders || !REMINDER_SERVICE_URL) return Promise.resolve();
+  if (!androidReminders || isFileProtocol()) return Promise.resolve();
   reminderSync = reminderSync.catch(() => {}).then(async () => {
     const token = localStorage.getItem(reminderKey);
     if (!token || Notification.permission !== 'granted') return;
@@ -2897,7 +2901,7 @@ function syncAndroidReminders() {
       times.sort((a,b) => a-b);
       times.length = Math.min(times.length, 256);
     }
-    const cache = await caches.open('karnama-v114');
+    const cache = await caches.open('karnama-push-v1');
     await cache.put(new URL('./__push-titles', registration.scope), Response.json(Object.fromEntries(tasks)));
     const result = await reminderRequest('/schedule', {
       method: 'PUT',
@@ -2940,7 +2944,7 @@ function syncAndroidReminders() {
   return reminderSync;
 }
 
-if (androidReminders && REMINDER_SERVICE_URL) {
+if (androidReminders && !isFileProtocol()) {
   reminderStatus.textContent = '';
   reminderButton.hidden = false;
   if (localStorage.getItem(reminderKey)) reminderButton.textContent = 'خاموش کردن یادآور';

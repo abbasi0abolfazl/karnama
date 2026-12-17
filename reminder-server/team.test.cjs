@@ -1319,9 +1319,22 @@ test('POST /team/delegations supports selective toUserIds subset batch without s
   })).status, 400);
 });
 
-test('POST /ai/parse-task validates input, returns 503 without GEMINI_API_KEY, and parses valid Gemini JSON cleanly', async () => {
-  const noKey = loadWorker();
-  const r503 = await noKey.api('/ai/parse-task', {method: 'POST', body: {text: 'فردا جلسه'}});
+test('POST /ai/parse-task requires auth, rate-limits, returns 503 without GEMINI_API_KEY, and parses valid Gemini JSON cleanly', async () => {
+  let geminiCalls = 0;
+  const noKey = loadWorker({
+    fetchImpl: async () => {
+      geminiCalls += 1;
+      return new Response('{}', {status: 500});
+    },
+  });
+  const unauth = await noKey.api('/ai/parse-task', {method: 'POST', body: {text: 'فردا جلسه'}});
+  assert.equal(unauth.status, 401);
+  const badAuth = await noKey.api('/ai/parse-task', {method: 'POST', token: 'invalid-token', body: {text: 'فردا جلسه'}});
+  assert.equal(badAuth.status, 401);
+  assert.equal(geminiCalls, 0);
+
+  const authNoKey = await noKey.api('/team/auth', {method: 'POST', body: {displayName: 'علی'}});
+  const r503 = await noKey.api('/ai/parse-task', {method: 'POST', token: authNoKey.data.token, body: {text: 'فردا جلسه'}});
   assert.equal(r503.status, 503);
 
   const withKey = loadWorker({
@@ -1345,11 +1358,15 @@ test('POST /ai/parse-task validates input, returns 503 without GEMINI_API_KEY, a
       }), {status: 200, headers: {'Content-Type': 'application/json'}});
     },
   });
-  const r400 = await withKey.api('/ai/parse-task', {method: 'POST', body: {text: '   '}});
+  const authWithKey = await withKey.api('/team/auth', {method: 'POST', body: {displayName: 'سارا'}});
+  const token = authWithKey.data.token;
+
+  const r400 = await withKey.api('/ai/parse-task', {method: 'POST', token, body: {text: '   '}});
   assert.equal(r400.status, 400);
 
   const ok = await withKey.api('/ai/parse-task', {
     method: 'POST',
+    token,
     body: {text: 'فردا ساعت ۱۴:۳۰ جلسه با تیم فنی درباره بررسی سرور و جدول زمان‌بندی'},
   });
   assert.equal(ok.status, 200);

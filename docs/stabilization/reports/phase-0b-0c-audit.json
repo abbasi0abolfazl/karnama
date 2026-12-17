@@ -1,0 +1,12 @@
+{
+  "date": "2026-12-15",
+  "phase": "0B-0C",
+  "branch": "private/stabilization",
+  "baselineCommit": "1a5049aaa97dce688757c54b6e0d65409ffe0cb8",
+  "tests": {
+    "node": { "passed": 102, "failed": 0, "skipped": 0, "durationMs": 2218.83 },
+    "playwright": { "passed": 8, "failed": 0, "skipped": 0, "durationMs": 46000 },
+    "repro": { "passed": 6, "failed": 0, "skipped": 0, "durationMs": 80.61 }
+  },
+  "reproduced": ["SEC-001", "SEC-002", "SEC-003", "BUG-001", "BUG-002", "DATA-001"]
+}

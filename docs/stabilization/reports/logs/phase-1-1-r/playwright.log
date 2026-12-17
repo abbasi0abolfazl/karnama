@@ -1,0 +1,31 @@
+Python 3.12.3
+1.56.0
+320×480: neutral → scheduled → overdue colors and intact task metadata passed.
+393×852: neutral → scheduled → overdue colors and intact task metadata passed.
+1280×800: neutral → scheduled → overdue colors and intact task metadata passed.
+PASS:./advisor-card-chips.test.py
+Foreground rollover, reload, and simulated visibility return: one-off moved, daily and weekly keys preserved; storage unchanged
+Past tasks: date headings and chronological order within each day; stored records unchanged
+PASS:./advisor-date-only.test.py
+320×480: project confirmation, cancellation and save passed
+360×640: project confirmation, cancellation and save passed
+393×852: project confirmation, cancellation and save passed
+1280×800: project confirmation, cancellation and save passed
+PASS:./project-assignment.test.py
+320×480: date order, read-only project cards and editable task management passed.
+393×852: date order, read-only project cards and editable task management passed.
+1280×800: date order, read-only project cards and editable task management passed.
+PASS:./project-task-dates.test.py
+320×480: matching menu across all main views; scrolling, tap/click and keyboard passed.
+393×852: matching menu across all main views; scrolling, tap/click and keyboard passed.
+852×393: matching menu across all main views; scrolling, tap/click and keyboard passed.
+1280×800: matching menu across all main views; scrolling, tap/click and keyboard passed.
+PASS:./shared-menu.test.py
+PASS:./storage-failure.test.py
+280×540: button layout, colors, equal type, simulated recording, save and edit passed.
+320×480: button layout, colors, equal type, simulated recording, save and edit passed.
+393×852: button layout, colors, equal type, simulated recording, save and edit passed.
+1280×800: button layout, colors, equal type, simulated recording, save and edit passed.
+PASS:./task-sheet-actions.test.py
+Same-project Tuesday/Thursday UI, exact duplicate guard, backup, restore, reload and later save passed.
+PASS:./weekly-series.test.py

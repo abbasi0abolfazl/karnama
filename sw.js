@@ -1,21 +1,32 @@
-const C = 'karnama-v114';
+const C = 'karnama-v117-private';
 const FILES = ['./', './index.html', './core.js?v=114', './memory.js?v=114', './behavior.js?v=114', './study.js?v=114', './graph.js?v=114', './decision.js?v=114', './clarify.js?v=114', './team.js?v=114', './views.js?v=114', './style.css?v=114', './manifest.json?v=114', './icon-192.png?v=114', './icon-512.png?v=114', './icon-maskable.png?v=114', './logo-karnama.png?v=114'];
+const PUBLIC_ASSET_PATHS = new Set(['/', '/index.html', '/core.js', '/memory.js', '/behavior.js', '/study.js', '/graph.js', '/decision.js', '/clarify.js', '/team.js', '/views.js', '/style.css', '/manifest.json', '/icon-192.png', '/icon-512.png', '/icon-maskable.png', '/logo-karnama.png']);
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(C).then(c => Promise.all(FILES.map(f => c.add(f).catch(() => {})))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', e => {
-  e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x !== C).map(x => caches.delete(x)))).then(() => self.clients.claim()));
+  e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x.startsWith('karnama-') && x !== C && x !== 'karnama-push-v1').map(x => caches.delete(x)))).then(() => self.clients.claim()));
 });
+function isApiRequest(url, request) {
+  if (request.headers && typeof request.headers.has === 'function' && request.headers.has('Authorization')) return true;
+  const p = url.pathname;
+  return p.startsWith('/api/') || p.startsWith('/team/') || p === '/team' || p.startsWith('/calendar/') || p === '/calendar' || p.startsWith('/workspace/') || p === '/workspace' || p.startsWith('/ai/') || p === '/schedule' || p === '/key' || p === '/health' || p === '/ready';
+}
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET') return;
-  const same = new URL(e.request.url).origin === location.origin;
-  if (!same) return;
-  const req = same ? new Request(e.request.url, {cache: 'reload', mode: 'same-origin'}) : e.request;
+  const url = new URL(e.request.url);
+  const same = url.origin === location.origin;
+  if (!same || isApiRequest(url, e.request)) return;
+  const req = new Request(e.request.url, {cache: 'reload', mode: 'same-origin'});
   e.respondWith(
     fetch(req).then(r => {
-      if (r && r.ok && same) { const cp = r.clone(); caches.open(C).then(c => c.put(e.request, cp)); }
+      if (r && r.ok && same && PUBLIC_ASSET_PATHS.has(url.pathname)) { const cp = r.clone(); caches.open(C).then(c => c.put(e.request, cp)); }
       return r;
-    }).catch(() => caches.match(e.request).then(r => r || caches.match('./index.html')))
+    }).catch(() => caches.match(e.request).then(r => {
+      if (r) return r;
+      if (e.request.mode === 'navigate') return caches.match('./index.html');
+      return Response.error();
+    }))
   );
 });
 self.addEventListener('push', event => event.waitUntil(showReminder(event)));
@@ -82,7 +93,7 @@ async function showReminder(event) {
   const minutes = stage === 5 || stage === 15 ? stage : Math.ceil((due - Date.now()) / 60_000);
   const label = new Intl.NumberFormat('fa-IR').format(minutes);
   const receipt = {due, minutes:stage, at:Date.now(), displayed:false};
-  const cache = await caches.open(C);
+  const cache = await caches.open('karnama-push-v1');
   let titles;
   try {
     const cached = await cache.match(new URL('./__push-titles', self.registration.scope));

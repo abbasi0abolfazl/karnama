@@ -240,6 +240,7 @@ test('calendar OAuth start/callback verifies signed state, stores encrypted toke
   const calEvents = [...h.eventsByCal.get('cal-1').values()];
   assert.equal(calEvents.length, 1);
   assert.equal(calEvents[0].summary, 'جلسه مهم');
+  assert.deepEqual(JSON.parse(JSON.stringify(calEvents[0].reminders)), {useDefault:false,overrides:[{method:'popup',minutes:15},{method:'popup',minutes:5}]});
   assert.match(calEvents[0].start.dateTime, new RegExp(`^${futureDate}T15:30:00\\+03:30$`));
   assert.match(calEvents[0].end.dateTime, new RegExp(`^${futureDate}T16:00:00\\+03:30$`));
   assert.match(calEvents[0].description, /از طرف: مدیر/);
@@ -308,6 +309,7 @@ test('personal tasks sync timed/all-day/recurring/done, preserve history when to
   assert.equal(sync2.data.deleted, 1);
   const updated101 = [...events.values()].find(e => e.extendedProperties.private.chikaSourceId === '101');
   assert.equal(updated101.summary, '✓ تماس با سید مساعد');
+  assert.equal(updated101.reminders.overrides.length,0);
   assert.equal(updated101.colorId, '8');
   assert.ok([...events.values()].some(e => e.extendedProperties.private.chikaSourceId === '102'), '102 preserved via liveIds');
   assert.equal([...events.values()].some(e => e.extendedProperties.private.chikaSourceId === '103'), false, '103 deleted when removed from liveIds');

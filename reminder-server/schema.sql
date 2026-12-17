@@ -105,3 +105,13 @@ CREATE TABLE IF NOT EXISTS calendar_event_map (
 );
 
 CREATE INDEX IF NOT EXISTS idx_calendar_event_map_user_kind ON calendar_event_map(user_id, source_kind);
+
+CREATE TABLE IF NOT EXISTS idempotency_records (
+  user_id TEXT NOT NULL,
+  op_key TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  status_code INTEGER NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (user_id, op_key)
+);

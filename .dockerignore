@@ -1,0 +1,15 @@
+.git
+.env
+.env.*
+**/.env
+**/.env.*
+**/node_modules
+**/*.sqlite
+**/*.sqlite-*
+**/*.db
+**/*.db-*
+**/__pycache__
+docs
+*.test.js
+*.test.py
+reminder-server/tests

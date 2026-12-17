@@ -1,0 +1,16 @@
+{
+  "phase": "1.2",
+  "branch": "private/stabilization",
+  "baselineCommit": "1a5049aaa97dce688757c54b6e0d65409ffe0cb8",
+  "reviewedUpstream": "0562bd35b6d79c6725472c90eba4935043b92113",
+  "runtime": {
+    "node": "v22.23.5",
+    "npm": "10.9.9"
+  },
+  "checks": {
+    "nodeTests": { "passed": 103, "failed": 0, "status": "PASSED" },
+    "playwrightE2E": { "passed": 8, "failed": 0, "status": "PASSED" },
+    "gitDiffCheck": { "status": "PASSED" },
+    "liveGoogleOAuth": { "status": "BLOCKED", "reason": "Missing .env and Google OAuth Client credentials" }
+  }
+}

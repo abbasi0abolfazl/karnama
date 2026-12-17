@@ -570,6 +570,25 @@ async function handleDelegationsCollection(request, db, env, user) {
     const parsed = await readJsonBody(request);
     if (!parsed.ok) return json({}, parsed.status);
     const body = parsed.data || {};
+    const rawOpKey = request.headers.get('Idempotency-Key') || (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '');
+    const opKey = rawOpKey.trim().slice(0, 128);
+    let payloadHash = '';
+    if (opKey) {
+      payloadHash = await sha256Hex(JSON.stringify(body));
+      const existingOp = await db.prepare('SELECT payload_hash, status_code, response_json FROM idempotency_records WHERE user_id = ? AND op_key = ?')
+        .bind(user.id, opKey).first().catch(() => null);
+      if (existingOp) {
+        if (existingOp.payload_hash !== payloadHash) return json({error: 'idempotency_conflict'}, 409);
+        return json(JSON.parse(existingOp.response_json), existingOp.status_code);
+      }
+    }
+    const replyIdempotent = async (data, status = 201) => {
+      if (opKey && status >= 200 && status < 300) {
+        await db.prepare('INSERT OR IGNORE INTO idempotency_records (user_id, op_key, payload_hash, status_code, response_json, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+          .bind(user.id, opKey, payloadHash, status, JSON.stringify(data), new Date().toISOString()).run().catch(() => {});
+      }
+      return json(data, status);
+    };
     const teamId = typeof body.teamId === 'string' ? body.teamId.trim() : '';
     const toTeam = body.toTeam === true;
     const rawUserIds = Array.isArray(body.toUserIds)
@@ -659,7 +678,7 @@ async function handleDelegationsCollection(request, db, env, user) {
         teamName: d.teamName,
       })));
       await syncDelegationsToGoogleCalendar(db, env, delegations);
-      return json({batchId, delegations, delegation: delegations[0]}, 201);
+      return replyIdempotent({batchId, delegations, delegation: delegations[0]}, 201);
     }
 
     const row = await getDelegationById(db, firstId);
@@ -673,7 +692,7 @@ async function handleDelegationsCollection(request, db, env, user) {
       teamName: delegation.teamName,
     });
     await syncDelegationsToGoogleCalendar(db, env, [delegation]);
-    return json({delegation}, 201);
+    return replyIdempotent({delegation}, 201);
   }
 
   return json({}, 405);
@@ -997,7 +1016,11 @@ function fromBase64Url(str) {
 }
 
 function calendarSecretSource(env) {
-  return String(env.CALENDAR_ENCRYPTION_KEY || env.GOOGLE_STATE_SECRET || env.GOOGLE_CLIENT_SECRET || 'chika-dev-calendar-secret');
+  const secret = env?.CALENDAR_ENCRYPTION_KEY || env?.GOOGLE_STATE_SECRET || env?.GOOGLE_CLIENT_SECRET;
+  if (!secret || typeof secret !== 'string' || !secret.trim()) {
+    throw new Error('calendar_secret_missing');
+  }
+  return secret.trim();
 }
 
 async function importCalendarAesKey(env) {
@@ -1181,6 +1204,12 @@ function buildGoogleEventResource(item, timeZone = CALENDAR_DEFAULT_TZ) {
     description: descLines.join('\n').slice(0, 3000),
     start,
     end,
+    // Timed tasks get explicit reminders, independent of calendar defaults.
+    // An all-day task has no chosen reminder time; do not invent one.
+    reminders: {
+      useDefault: false,
+      overrides: timeVal && (!done || item.rep) ? [{method: 'popup', minutes: 15}, {method: 'popup', minutes: 5}] : [],
+    },
     extendedProperties: {
       private: {
         chikaSourceKind: String(item.sourceKind || 'personal'),
@@ -1693,8 +1722,34 @@ async function handleCalendarRequest(request, env, path) {
   return json({}, 404);
 }
 
+const AI_RATE_LIMIT_WINDOW_MS = 60_000;
+const AI_RATE_LIMIT_MAX = 20;
+const aiRateLimits = new Map();
+
+function checkAiRateLimit(userId, now = Date.now()) {
+  if (aiRateLimits.size > 1000) {
+    for (const [k, v] of aiRateLimits) {
+      if (now - v.windowStart >= AI_RATE_LIMIT_WINDOW_MS) aiRateLimits.delete(k);
+    }
+  }
+  const entry = aiRateLimits.get(userId);
+  if (!entry || now - entry.windowStart >= AI_RATE_LIMIT_WINDOW_MS) {
+    aiRateLimits.set(userId, {windowStart: now, count: 1});
+    return true;
+  }
+  if (entry.count >= AI_RATE_LIMIT_MAX) return false;
+  entry.count += 1;
+  return true;
+}
+
 async function handleAiParseTask(request, env) {
   if (request.method !== 'POST') return json({}, 405);
+  const db = env.DB;
+  if (!db) return json({ok: false, error: 'db_unavailable'}, 503);
+  const user = await authenticateTeamUser(request, db);
+  if (!user) return json({ok: false, error: 'unauthorized'}, 401);
+  if (!checkAiRateLimit(user.id)) return json({ok: false, error: 'rate_limited'}, 429);
+
   const apiKey = typeof env.GEMINI_API_KEY === 'string' ? env.GEMINI_API_KEY.trim() : '';
   if (!apiKey) return json({ok: false, error: 'ai_not_configured'}, 503);
 

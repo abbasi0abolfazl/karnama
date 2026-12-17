@@ -1,6 +1,6 @@
 /* ================= team state & sync ================= */
 const TEAM_KEY = 'karnama.team.v1';
-const TEAM_SERVICE_URL = 'https://karnama-reminders.hosseini-hsa.workers.dev';
+const TEAM_SERVICE_URL = typeof resolveKarnamaApiBase === 'function' ? resolveKarnamaApiBase() : '';
 
 function defaultCalendarState() {
   return {
@@ -336,6 +336,7 @@ function syncTeamData() {
       }
       saveTeam();
       rerenderTeam();
+      if (typeof ensureTeamPushSynced === 'function') ensureTeamPushSynced().catch(() => {});
       return TEAM;
     } finally {
       syncPromise = null;
@@ -343,6 +344,8 @@ function syncTeamData() {
   })();
   return syncPromise;
 }
+
+let lastRegisteredTeamPushSig = '';
 
 async function syncTeamPush({ requestPermission = false } = {}) {
   if (!TEAM.token || isFileProtocol() || typeof fetch !== 'function') return null;
@@ -376,7 +379,20 @@ async function syncTeamPush({ requestPermission = false } = {}) {
     method: 'POST',
     body: JSON.stringify({ subscription: subJson }),
   });
+  lastRegisteredTeamPushSig = `${TEAM.token}:${subJson?.endpoint || ''}`;
   return { ok: true, subscription: subJson };
+}
+
+async function ensureTeamPushSynced() {
+  if (!TEAM.token || isFileProtocol() || typeof fetch !== 'function') return null;
+  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return null;
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null;
+  const registration = await navigator.serviceWorker.ready;
+  if (!registration?.pushManager) return null;
+  const sub = await registration.pushManager.getSubscription();
+  const sig = `${TEAM.token}:${sub?.endpoint || ''}`;
+  if (sub && lastRegisteredTeamPushSig === sig) return { ok: true, cached: true };
+  return syncTeamPush({ requestPermission: false });
 }
 
 function toClientPriority(serverPriority) {
@@ -387,6 +403,22 @@ function toClientPriority(serverPriority) {
 function toServerPriority(clientPriority) {
   if (!Number.isInteger(clientPriority)) return 2;
   return Math.min(3, Math.max(1, clientPriority + 1));
+}
+
+// A pending operation survives reload/ambiguous response. Separate acknowledged submissions get new keys.
+const pendingDelegationOps = new Map();
+function delegationOperation(body, explicitKey, includeSelf = false) {
+  const signature = JSON.stringify([TEAM.user?.id || '', body, includeSelf]);
+  const storageKey = 'karnama.delegation.pending.' + encodeURIComponent(signature);
+  let key = explicitKey || pendingDelegationOps.get(signature);
+  if (!key) { try { key = localStorage.getItem(storageKey); } catch {} }
+  if (!key) key = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : 'op-'+Date.now()+'-'+Math.random().toString(36).slice(2);
+  pendingDelegationOps.set(signature,key);
+  try { localStorage.setItem(storageKey,key); } catch {}
+  return {key, finish() {
+    if (pendingDelegationOps.get(signature) === key) pendingDelegationOps.delete(signature);
+    try { if (localStorage.getItem(storageKey) === key) localStorage.removeItem(storageKey); } catch {}
+  }};
 }
 
 async function createDelegation(payload) {
@@ -401,8 +433,10 @@ async function createDelegation(payload) {
     priority: toServerPriority(payload?.priority),
   };
   if (payload?.projectId) body.projectId = String(payload.projectId).trim();
+  const op = delegationOperation(body, typeof payload?.idempotencyKey === 'string' ? payload.idempotencyKey.trim() : '');
   const data = await teamRequest('/team/delegations', {
     method: 'POST',
+    headers: {'Idempotency-Key': op.key},
     body: JSON.stringify(body),
   });
   if (data.delegation) {
@@ -413,6 +447,7 @@ async function createDelegation(payload) {
     saveTeam();
     rerenderTeam();
   }
+  if (data.delegation) op.finish();
   return data.delegation;
 }
 
@@ -488,6 +523,7 @@ async function createTeamDelegation(payload) {
   }
 
   let data = { batchId: null, delegations: [] };
+  let op = null;
   const skipRemote = hasUserIds ? userIds.length === 0 : knownSolo;
   if (!skipRemote) {
     const body = {
@@ -501,14 +537,16 @@ async function createTeamDelegation(payload) {
     };
     if (hasUserIds) {
       if (userIds.length === 1) body.toUserId = userIds[0];
-      else body.toUserIds = userIds;
+      else body.toUserIds = [...userIds].sort();
     } else {
       body.toTeam = true;
     }
     if (projectId) body.projectId = projectId;
+    op = delegationOperation(body, payload?.idempotencyKey, includeSelf);
     try {
       data = await teamRequest('/team/delegations', {
         method: 'POST',
+        headers: {'Idempotency-Key': op.key},
         body: JSON.stringify(body),
       });
     } catch (err) {
@@ -530,10 +568,16 @@ async function createTeamDelegation(payload) {
 
   let localTask = null;
   if (includeSelf && typeof S !== 'undefined' && Array.isArray(S.tasks)) {
-    localTask = buildLocalTeamTask(payload, team, project);
-    S.tasks = [...S.tasks, localTask];
-    if (typeof save === 'function') save();
+    localTask = op && S.tasks.find(t => t.meta?.delegationOperation === op.key);
+    if (!localTask) {
+      localTask = buildLocalTeamTask(payload, team, project);
+      if (op) localTask.meta = {...localTask.meta, delegationOperation: op.key};
+      const nextTasks = [...S.tasks, localTask];
+      if (typeof save === 'function' && save(nextTasks) === false) throw new Error('local_storage_failed');
+      S.tasks = nextTasks;
+    }
   }
+  if (op) op.finish();
   rerenderTeam();
   return {
     batchId: data.batchId || null,

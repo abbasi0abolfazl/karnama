@@ -886,7 +886,7 @@ test('ensureTeamSync skips fetch when lastSync is within maxAgeMs and syncs when
   assert.equal(fetchCount, 4);
 });
 
-test('sw.js uses karnama-v114 cache and handles team-joined push payloads + team-sync broadcast', async () => {
+test('sw.js uses karnama-v117-private cache and handles team-joined push payloads + team-sync broadcast', async () => {
   const handlers = {};
   const notifications = [];
   const posted = [];
@@ -917,7 +917,7 @@ test('sw.js uses karnama-v114 cache and handles team-joined push payloads + team
   });
   vm.runInContext(fs.readFileSync('sw.js', 'utf8'), context);
 
-  assert.equal(vm.runInContext('C', context), 'karnama-v114');
+  assert.equal(vm.runInContext('C', context), 'karnama-v117-private');
   const files = JSON.parse(vm.runInContext('JSON.stringify(FILES)', context));
   assert.ok(files.some(f => f === './team.js?v=114'));
   assert.equal(files.some(f => f.includes('v=113')), false);
@@ -1430,4 +1430,27 @@ test('parseTaskWithAi parses worker AI response and returns null cleanly when of
 
   const offlineHarness = createHarness();
   assert.equal(await offlineHarness.context.parseTaskWithAi('متن تستی'), null);
+});
+
+test('Phase 1.1-R client retries retain the operation key across reload; a new acknowledged submission gets a fresh key', async () => {
+  const storage = {};
+  const localStorage = {getItem:k=>storage[k]??null,setItem:(k,v)=>{storage[k]=String(v);},removeItem:k=>delete storage[k]};
+  const keys=[];
+  let fail=true, seq=0;
+  const fetchImpl=async(url,opts)=>{
+    if (opts.method==='POST' && url.endsWith('/team/delegations')) {
+      keys.push(opts.headers['Idempotency-Key']);
+      if(fail){fail=false;throw Error('lost response');}
+      return {ok:true,json:async()=>({delegation:{id:'d'+(++seq)}})};
+    }
+    return {ok:true,json:async()=>({})};
+  };
+  const boot=()=>{const h=createHarness({fetchImpl,storageOverride:localStorage});h.eval("TEAM.user={id:'user1'}; TEAM.token='token';");return h;};
+  const body={teamId:'team1',toUserId:'user2',title:'Task',priority:1};
+  await assert.rejects(()=>boot().context.createDelegation(body),/lost response/);
+  await boot().context.createDelegation(body);
+  await boot().context.createDelegation(body);
+  assert.ok(keys[0]);
+  assert.equal(keys[0],keys[1]);
+  assert.notEqual(keys[1],keys[2]);
 });
