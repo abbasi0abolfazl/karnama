@@ -2523,7 +2523,7 @@ async function wsApi(path, { method = 'GET', body } = {}) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `http_${res.status}`);
-  if (data.csrfToken) WS_CSRF = data.csrfToken;
+  if (data.csrfToken) { WS_CSRF = data.csrfToken; window.__WS_CSRF__ = WS_CSRF; }
   return data;
 }
 
@@ -2534,7 +2534,12 @@ async function wsRefresh() {
   try {
     const status = await wsApi('/workspace/status');
     WS_STATE.status = status;
+    window.__WS_AUTH__ = Boolean(status.authenticated);
     if (status.authenticated) {
+      if (typeof TEAM !== 'undefined' && status.user) {
+        TEAM.user = { id: status.user.id, displayName: status.user.displayName };
+      }
+      if (typeof syncTeamData === 'function') syncTeamData().catch(() => {});
       const devRes = await wsApi('/workspace/devices');
       WS_STATE.devices = devRes.devices || [];
       if (status.user?.role === 'owner') {
@@ -2554,6 +2559,9 @@ async function wsRefresh() {
     WS_STATE.loading = false;
     if (typeof render === 'function') render();
   }
+}
+if (typeof window !== 'undefined' && typeof fetch === 'function' && typeof queueMicrotask === 'function' && typeof location !== 'undefined' && location.protocol !== 'file:') {
+  queueMicrotask(() => { if (!WS_STATE.loaded && !WS_STATE.loading) wsRefresh(); });
 }
 
 window.wsAction = async (act, arg) => {
@@ -2593,6 +2601,9 @@ window.wsAction = async (act, arg) => {
     } else if (act === 'logout') {
       await wsApi('/workspace/logout', { method: 'POST', body: {} });
       WS_CSRF = '';
+      window.__WS_CSRF__ = '';
+      window.__WS_AUTH__ = false;
+      if (typeof clearTeamState === 'function') clearTeamState();
     }
     await wsRefresh();
   } catch (err) {
@@ -2699,9 +2710,10 @@ function workspaceManageView(){
 }
 function teamManageView(){
   const teamState=typeof TEAM!=='undefined'?TEAM:null;
-  const header=`<div class="tasks-head"><div><span>همکاری تیمی</span><h2>تیم‌ها</h2></div>${teamState?.token?'<button data-act="teamSync" data-id="0">همگام‌سازی</button>':''}</div>`;
+  const isAuthed=typeof hasTeamAuth==='function'?hasTeamAuth():Boolean(teamState?.token);
+  const header=`<div class="tasks-head"><div><span>همکاری تیمی</span><h2>تیم‌ها</h2></div>${isAuthed?'<button data-act="teamSync" data-id="0">همگام‌سازی</button>':''}</div>`;
   const preview=S.invitePreview&&S.invitePreview.inviteCode===S.pendingInvite?S.invitePreview:null;
-  if(!teamState?.token){
+  if(!isAuthed){
     const mode=S.teamAuthMode==='recover'?'recover':'register';
     if(S.pendingInvite&&mode!=='recover'){
       if(preview?.error){

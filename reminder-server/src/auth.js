@@ -5,6 +5,16 @@ const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const PAIRING_TTL_MS = 5 * 60 * 1000;
 
+export function normalizeDisplayName(name) {
+  return String(name || '')
+    .replace(/[\u200c\u200d\u064b-\u065f\u0670]/g, '')
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
 export function hashToken(token) {
   return createHash('sha256').update(String(token || '')).digest('hex');
 }
@@ -177,6 +187,18 @@ export function redeemInvitation(db, { token, displayName, deviceName = 'مرو�
     if (!inv || inv.revoked_at || inv.redeemed_at || inv.expires_at <= now) {
       db.exec('ROLLBACK');
       return { status: 400, error: 'invalid_or_expired_invitation' };
+    }
+    const normalizedName = normalizeDisplayName(name);
+    if (!normalizedName) {
+      db.exec('ROLLBACK');
+      return { status: 400, error: 'display_name_required' };
+    }
+    const existingMembers = db.prepare(
+      'SELECT u.display_name FROM workspace_memberships wm JOIN users u ON u.id = wm.user_id WHERE wm.workspace_id = ? AND wm.status = ?'
+    ).all(inv.workspace_id, 'active');
+    if (existingMembers.some(m => normalizeDisplayName(m.display_name) === normalizedName)) {
+      db.exec('ROLLBACK');
+      return { status: 409, error: 'display_name_taken' };
     }
     const userId = randomUUID();
     db.prepare('INSERT INTO users (id, display_name, recovery_hash, created_at) VALUES (?, ?, ?, ?)').run(

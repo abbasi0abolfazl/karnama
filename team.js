@@ -108,6 +108,10 @@ function rerenderTeam() {
   if (typeof render === 'function') render();
 }
 
+function hasTeamAuth() {
+  return Boolean(TEAM.token || (typeof window !== 'undefined' && window.__WS_AUTH__));
+}
+
 async function teamRequest(path, options = {}) {
   if (isFileProtocol()) throw new Error('team_unavailable_file_protocol');
   if (typeof fetch !== 'function') throw new Error('fetch_unavailable');
@@ -115,12 +119,22 @@ async function teamRequest(path, options = {}) {
   if (options.body !== undefined && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
-  if (options.auth !== false && TEAM.token && !headers.Authorization) {
-    headers.Authorization = 'Bearer ' + TEAM.token;
+  const method = String(options.method || 'GET').toUpperCase();
+  if (options.auth !== false) {
+    if (TEAM.token && !headers.Authorization) {
+      headers.Authorization = 'Bearer ' + TEAM.token;
+    }
+    if (method !== 'GET' && method !== 'HEAD' && typeof window !== 'undefined' && window.__WS_CSRF__ && !headers['X-CSRF-Token']) {
+      headers['X-CSRF-Token'] = window.__WS_CSRF__;
+    }
   }
-  const response = await fetch(teamBaseUrl() + path, { ...options, headers });
+  const response = await fetch(teamBaseUrl() + path, { credentials: 'include', ...options, headers });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
+    if (response.status === 401 && typeof window !== 'undefined' && window.__WS_AUTH__) {
+      window.__WS_AUTH__ = false;
+      window.__WS_CSRF__ = '';
+    }
     const err = new Error(data.error || 'team_request_failed');
     err.status = response.status;
     err.code = data.error;
@@ -301,14 +315,14 @@ async function teamDeleteProject(teamId, projectId) {
 let syncPromise = null;
 
 function ensureTeamSync(maxAgeMs = 5000) {
-  if (!TEAM.token || isFileProtocol() || typeof fetch !== 'function') return Promise.resolve(null);
+  if (!hasTeamAuth() || isFileProtocol() || typeof fetch !== 'function') return Promise.resolve(null);
   const last = Date.parse(TEAM.lastSync || '');
   if (maxAgeMs > 0 && Number.isFinite(last) && Date.now() - last < maxAgeMs) return Promise.resolve(TEAM);
   return syncTeamData();
 }
 
 function syncTeamData() {
-  if (!TEAM.token || isFileProtocol() || typeof fetch !== 'function') return Promise.resolve(null);
+  if (!hasTeamAuth() || isFileProtocol() || typeof fetch !== 'function') return Promise.resolve(null);
   if (syncPromise) return syncPromise;
   syncPromise = (async () => {
     try {
@@ -348,7 +362,7 @@ function syncTeamData() {
 let lastRegisteredTeamPushSig = '';
 
 async function syncTeamPush({ requestPermission = false } = {}) {
-  if (!TEAM.token || isFileProtocol() || typeof fetch !== 'function') return null;
+  if (!hasTeamAuth() || isFileProtocol() || typeof fetch !== 'function') return null;
   const hasPush = typeof navigator !== 'undefined'
     && 'serviceWorker' in navigator
     && typeof Notification !== 'undefined'
@@ -384,7 +398,7 @@ async function syncTeamPush({ requestPermission = false } = {}) {
 }
 
 async function ensureTeamPushSynced() {
-  if (!TEAM.token || isFileProtocol() || typeof fetch !== 'function') return null;
+  if (!hasTeamAuth() || isFileProtocol() || typeof fetch !== 'function') return null;
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return null;
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null;
   const registration = await navigator.serviceWorker.ready;
@@ -799,7 +813,7 @@ function collectCalendarPersonalTasks() {
 }
 
 async function fetchCalendarStatus() {
-  if (!TEAM.token || isFileProtocol()) {
+  if (!hasTeamAuth() || isFileProtocol()) {
     TEAM.calendar = {
       ...(TEAM.calendar || defaultCalendarState()),
       connected: false,
@@ -824,7 +838,7 @@ async function fetchCalendarStatus() {
 }
 
 async function syncPersonalCalendarNow(options = {}) {
-  if (isFileProtocol() || !TEAM.token) return null;
+  if (isFileProtocol() || !hasTeamAuth()) return null;
   const connected = Boolean(TEAM.calendar?.connected);
   if (!connected && !options.force) return null;
   if (calendarSyncPromise) return calendarSyncPromise;
@@ -879,7 +893,7 @@ async function syncPersonalCalendarNow(options = {}) {
 
 function schedulePersonalCalendarSync(taskId) {
   if (taskId != null) dirtyCalendarTaskIds.add(String(taskId));
-  if (isFileProtocol() || !TEAM.token || !TEAM.calendar?.connected) return;
+  if (isFileProtocol() || !hasTeamAuth() || !TEAM.calendar?.connected) return;
   TEAM.calendar.dirty = true;
   saveTeam();
   if (typeof setTimeout !== 'function') {
@@ -895,7 +909,7 @@ function schedulePersonalCalendarSync(taskId) {
 
 async function connectGoogleCalendar() {
   if (isFileProtocol()) throw new Error('team_unavailable_file_protocol');
-  if (!TEAM.token) {
+  if (!hasTeamAuth()) {
     await teamAuth('کاربر chika');
   }
   const returnUrl = typeof location !== 'undefined' && location?.href
@@ -914,7 +928,7 @@ async function connectGoogleCalendar() {
 }
 
 async function disconnectGoogleCalendar() {
-  if (!TEAM.token || isFileProtocol()) return null;
+  if (!hasTeamAuth() || isFileProtocol()) return null;
   const data = await teamRequest('/calendar/connection', {method: 'DELETE'});
   dirtyCalendarTaskIds.clear();
   TEAM.calendar = {
@@ -936,7 +950,7 @@ async function parseTaskWithAi(text, options = {}) {
   try {
     const data = await teamRequest('/ai/parse-task', {
       method: 'POST',
-      auth: Boolean(TEAM.token),
+      auth: hasTeamAuth(),
       signal: controller ? controller.signal : undefined,
       body: JSON.stringify({
         text: raw,
@@ -981,7 +995,7 @@ if (!isFileProtocol()) {
       if (event.data?.type === 'team-sync') syncTeamData().catch(() => {});
     });
   }
-  if (TEAM.token && typeof window !== 'undefined') {
+  if (hasTeamAuth() && typeof window !== 'undefined') {
     Promise.resolve().then(() => {
       syncTeamData().catch(() => {});
       syncTeamPush().catch(() => {});

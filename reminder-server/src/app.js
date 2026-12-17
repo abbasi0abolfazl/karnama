@@ -126,10 +126,15 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
     if (path === '/workspace/status' && request.method === 'GET') {
       const bootstrapped = isWorkspaceBootstrapped(db);
       const user = authUser(request);
+      let csrfToken = null;
+      if (user?.session?.sessionId) {
+        csrfToken = randomBytes(24).toString('hex');
+        db.prepare('UPDATE auth_sessions SET csrf_token_hash = ? WHERE id = ?').run(sha256Hex(csrfToken), user.session.sessionId);
+      }
       return reply(200, {
         bootstrapped,
         authenticated: Boolean(user),
-        csrfToken: user?.session?.csrfToken || null,
+        csrfToken,
         user: user ? { id: user.id, displayName: user.display_name, role: user.role || 'member', deviceId: user.deviceId || null } : null,
       });
     }
@@ -598,7 +603,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       }
       if (!patch.ok) return reply(400,{error:patch.error});
       if (body.status!==undefined) {
-        if (!['done','pending'].includes(body.status)) return reply(400,{error:'invalid_status'});
+        if (!['done','pending','in_progress'].includes(body.status)) return reply(400,{error:'invalid_status'});
         patch.sets.push('status=?',body.status==='done'?'completed_at=COALESCE(completed_at,?)':'completed_at=NULL');
         patch.binds.push(body.status);
         if (body.status==='done') patch.binds.push(now);
