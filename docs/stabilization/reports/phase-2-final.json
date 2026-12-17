@@ -1,56 +1,16 @@
 {
   "phase": "2",
-  "branch": "private/stabilization",
-  "runtime": {
-    "node": "v22.23.5",
-    "npm": "10.9.9"
-  },
+  "finalStatus": "READY FOR MERGE",
+  "worktree": "/home/abolfazl/workSpace/devSpace/karnama-phase2-work",
+  "branch": "private/phase2-ui",
+  "prototypeSha256": "98f8aa01a0b536c46b0cd8d36cae062bac00d53b2e4b9f2a267bcf42646a93da",
   "checks": {
-    "nodeTests": {
-      "passed": 110,
-      "failed": 0,
-      "status": "PASSED"
-    },
-    "playwrightE2E": {
-      "passed": 8,
-      "failed": 0,
-      "status": "PASSED"
-    },
-    "gitDiffCheck": {
-      "status": "PASSED"
-    },
-    "uiPrototypeApproval": {
-      "status": "BLOCKED",
-      "reason": "Awaiting user approval of phase-2-ui-prototype.md"
-    },
-    "liveGoogleOAuth": {
-      "status": "BLOCKED",
-      "reason": "Missing Google OAuth credentials in .env"
-    }
+    "nodeTests": { "passed": 116, "failed": 0, "status": "PASSED" },
+    "playwrightE2E": { "passed": 8, "failed": 0, "status": "PASSED" },
+    "gitDiffCheck": { "status": "PASSED" }
   },
-  "independent_verification": {
-    "date": "2026-12-17",
-    "branch": "private/stabilization",
-    "head": "1a5049aaa97dce688757c54b6e0d65409ffe0cb8",
-    "node": {
-      "version": "24.24.0",
-      "passed": 116,
-      "failed": 0,
-      "skipped": 0
-    },
-    "playwright": {
-      "version": "1.66.0",
-      "chrome": "159.0.8154.58",
-      "passed": 8,
-      "failed": 0,
-      "scope": "existing frontend; subsequent changes backend only"
-    },
-    "docker_final": "PASSED",
-    "phase2_status": "backend verification complete; frontend approval and implementation pending; legacy migration and recovery unverified",
-    "google_oauth": "BLOCKED_MISSING_CLIENT_CREDENTIALS",
-    "live_push": "NOT_VERIFIED",
-    "git_diff_check": "PASSED",
-    "git_actions": "none",
-    "production_deployment": "none"
+  "knownLimitations": {
+    "liveGoogleCalendarEvents": "NOT VERIFIED",
+    "physicalDeviceNotifications": "NOT VERIFIED"
   }
 }

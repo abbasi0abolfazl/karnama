@@ -2508,9 +2508,193 @@ function openOutboxBatchDeletePicker(batchId){
   });
 }
 
+let WS_CSRF = '';
+let WS_STATE = { loading: false, error: '', status: null, devices: [], members: [], lastInviteUrl: '', lastPairCode: '', loaded: false };
+
+async function wsApi(path, { method = 'GET', body } = {}) {
+  const headers = {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (method !== 'GET' && WS_CSRF) headers['X-CSRF-Token'] = WS_CSRF;
+  const res = await fetch(path, {
+    method,
+    credentials: 'include',
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `http_${res.status}`);
+  if (data.csrfToken) WS_CSRF = data.csrfToken;
+  return data;
+}
+
+async function wsRefresh() {
+  if (WS_STATE.loading) return;
+  WS_STATE.loading = true;
+  WS_STATE.error = '';
+  try {
+    const status = await wsApi('/workspace/status');
+    WS_STATE.status = status;
+    if (status.authenticated) {
+      const devRes = await wsApi('/workspace/devices');
+      WS_STATE.devices = devRes.devices || [];
+      if (status.user?.role === 'owner') {
+        const memRes = await wsApi('/workspace/members');
+        WS_STATE.members = memRes.members || [];
+      } else {
+        WS_STATE.members = [];
+      }
+    } else {
+      WS_STATE.devices = [];
+      WS_STATE.members = [];
+    }
+    WS_STATE.loaded = true;
+  } catch (err) {
+    WS_STATE.error = err.message || 'خطا در ارتباط با سرور';
+  } finally {
+    WS_STATE.loading = false;
+    if (typeof render === 'function') render();
+  }
+}
+
+window.wsAction = async (act, arg) => {
+  WS_STATE.error = '';
+  try {
+    if (act === 'bootstrap') {
+      const workspaceName = document.getElementById('ws-boot-name')?.value?.trim() || 'کارنامه خصوصی';
+      const displayName = document.getElementById('ws-boot-owner')?.value?.trim() || '';
+      const deviceName = document.getElementById('ws-boot-device')?.value?.trim() || 'مرورگر اصلی';
+      const bootstrapSecret = document.getElementById('ws-boot-secret')?.value || '';
+      await wsApi('/workspace/bootstrap', { method: 'POST', body: { workspaceName, displayName, deviceName, bootstrapSecret } });
+    } else if (act === 'redeemInvite') {
+      const token = document.getElementById('ws-inv-token')?.value?.trim() || '';
+      const displayName = document.getElementById('ws-inv-name')?.value?.trim() || '';
+      const deviceName = document.getElementById('ws-inv-device')?.value?.trim() || 'مرورگر جدید';
+      await wsApi('/workspace/invitations/redeem', { method: 'POST', body: { token, displayName, deviceName } });
+      if (window.history?.replaceState && location.search.includes('workspace_invite=')) {
+        const u = new URL(location.href);
+        u.searchParams.delete('workspace_invite');
+        window.history.replaceState({}, '', u.pathname + u.search + u.hash);
+      }
+    } else if (act === 'createInvite') {
+      const res = await wsApi('/workspace/invitations', { method: 'POST', body: {} });
+      WS_STATE.lastInviteUrl = `${location.origin}/?workspace_invite=${encodeURIComponent(res.token)}`;
+    } else if (act === 'pairCreate') {
+      const deviceName = document.getElementById('ws-pair-devname')?.value?.trim() || 'دستگاه جدید';
+      const res = await wsApi('/workspace/devices/pair', { method: 'POST', body: { deviceName } });
+      WS_STATE.lastPairCode = res.pairing?.code || '';
+    } else if (act === 'pairRedeem') {
+      const code = document.getElementById('ws-pair-code')?.value?.trim() || '';
+      const deviceName = document.getElementById('ws-pair-redeem-dev')?.value?.trim() || 'دستگاه جفت‌شده';
+      await wsApi('/workspace/devices/pair/redeem', { method: 'POST', body: { code, deviceName } });
+    } else if (act === 'revokeDevice' && arg) {
+      await wsApi(`/workspace/devices/${encodeURIComponent(arg)}`, { method: 'DELETE' });
+    } else if (act === 'revokeMember' && arg) {
+      await wsApi(`/workspace/members/${encodeURIComponent(arg)}`, { method: 'DELETE' });
+    } else if (act === 'logout') {
+      await wsApi('/workspace/logout', { method: 'POST', body: {} });
+      WS_CSRF = '';
+    }
+    await wsRefresh();
+  } catch (err) {
+    WS_STATE.error = err.message || 'عملیات ناموفق بود';
+    if (typeof render === 'function') render();
+  }
+};
+
 function workspaceManageView(){
-  return `<section class="team-page" style="padding:0;height:calc(100vh - 110px);min-height:600px;">
-    <iframe src="./workspace-prototype.html" title="مدیریت فضای کاری" style="width:100%;height:100%;border:0;border-radius:16px;background:transparent;"></iframe>
+  if (!WS_STATE.loaded && !WS_STATE.loading) queueMicrotask(() => wsRefresh());
+  const st = WS_STATE.status;
+  const urlInvite = new URLSearchParams(location.search).get('workspace_invite') || '';
+  const errBanner = WS_STATE.error ? `<div class="team-card" style="border-color:#e5534b;color:#ff9492;">خطا: ${esc(WS_STATE.error)}</div>` : '';
+  const header = `<div class="tasks-head"><div><span>فضای کاری خصوصی</span><h2>مدیریت</h2></div><button type="button" onclick="wsAction('refresh')">بروزرسانی</button></div>`;
+
+  if (!st) {
+    return `<section class="team-page">${header}${errBanner}<div class="team-card">در حال بررسی وضعیت فضای کاری...</div></section>`;
+  }
+
+  if (!st.bootstrapped) {
+    return `<section class="team-page">${header}${errBanner}
+      <div class="team-card">
+        <h3>راه‌اندازی اولیه مالک فضای کاری</h3>
+        <p>این فضای کاری هنوز راه‌اندازی نشده است. کارهای شخصی آفلاین شما بدون نیاز به سرور در دسترس هستند.</p>
+        <div class="team-form">
+          <input id="ws-boot-name" placeholder="نام فضای کاری" value="کارنامه خصوصی">
+          <input id="ws-boot-owner" placeholder="نام نمایشی مالک">
+          <input id="ws-boot-device" placeholder="نام این دستگاه" value="مرورگر اصلی">
+          <input id="ws-boot-secret" type="password" placeholder="کلید راه‌اندازی (Bootstrap Secret)">
+          <button type="button" class="btn-primary" onclick="wsAction('bootstrap')">ایجاد فضای کاری و ورود</button>
+        </div>
+      </div>
+    </section>`;
+  }
+
+  if (!st.authenticated) {
+    return `<section class="team-page">${header}${errBanner}
+      <div class="team-card">
+        <h3>ورود با دعوت‌نامه</h3>
+        <p>ثبت‌نام عمومی غیرفعال است. کارهای شخصی آفلاین شما محفوظ هستند.</p>
+        <div class="team-form">
+          <input id="ws-inv-token" placeholder="توکن دعوت‌نامه" value="${esc(urlInvite)}">
+          <input id="ws-inv-name" placeholder="نام نمایشی شما">
+          <input id="ws-inv-device" placeholder="نام این دستگاه" value="مرورگر جدید">
+          <button type="button" class="btn-primary" onclick="wsAction('redeemInvite')">پذیرش دعوت و ورود</button>
+        </div>
+      </div>
+      <div class="team-card">
+        <h3>جفت‌سازی دستگاه جدید</h3>
+        <div class="team-form">
+          <input id="ws-pair-code" placeholder="کد ۸ کاراکتری جفت‌سازی">
+          <input id="ws-pair-redeem-dev" placeholder="نام دستگاه" value="دستگاه دوم">
+          <button type="button" onclick="wsAction('pairRedeem')">اتصال دستگاه</button>
+        </div>
+      </div>
+    </section>`;
+  }
+
+  const isOwner = st.user?.role === 'owner';
+  const devicesHtml = WS_STATE.devices.map(d => `
+    <div class="team-row" style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.06);">
+      <div>
+        <strong>${esc(d.displayName)}</strong>
+        ${d.isCurrent ? '<span class="chip" style="margin-right:6px;">دستگاه فعلی</span>' : ''}
+        <span style="opacity:.7;font-size:12px;">(${d.status === 'active' ? 'فعال' : 'لغوشده'})</span>
+      </div>
+      ${d.status === 'active' ? `<button type="button" onclick="wsAction('revokeDevice','${esc(d.id)}')">لغو</button>` : ''}
+    </div>
+  `).join('') || '<p>دستگاهی ثبت نشده است.</p>';
+
+  const membersHtml = isOwner ? `
+    <div class="team-card">
+      <h3>دعوت‌نامه جدید</h3>
+      <button type="button" class="btn-primary" onclick="wsAction('createInvite')">ساخت لینک دعوت تک‌مصرفی</button>
+      ${WS_STATE.lastInviteUrl ? `<p style="word-break:break-all;margin-top:8px;font-size:12px;">لینک دعوت: <code>${esc(WS_STATE.lastInviteUrl)}</code></p>` : ''}
+    </div>
+    <div class="team-card">
+      <h3>اعضای فضای کاری</h3>
+      ${WS_STATE.members.map(m => `
+        <div class="team-row" style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.06);">
+          <div><strong>${esc(m.displayName)}</strong> (${m.role === 'owner' ? 'مالک' : 'عضو'} — ${m.status === 'active' ? 'فعال' : 'لغوشده'})</div>
+          ${m.role !== 'owner' && m.status === 'active' ? `<button type="button" onclick="wsAction('revokeMember','${esc(m.userId)}')">لغو عضویت</button>` : ''}
+        </div>
+      `).join('')}
+    </div>
+  ` : '';
+
+  return `<section class="team-page">${header}${errBanner}
+    <div class="team-card" style="display:flex;justify-content:space-between;align-items:center;">
+      <div><strong>${esc(st.user?.displayName || '')}</strong> (${isOwner ? 'مالک' : 'عضو'})</div>
+      <button type="button" onclick="wsAction('logout')">خروج از نشست</button>
+    </div>
+    ${membersHtml}
+    <div class="team-card">
+      <h3>دستگاه‌های من</h3>
+      ${devicesHtml}
+      <div class="team-form" style="margin-top:12px;">
+        <input id="ws-pair-devname" placeholder="نام دستگاه جدید" value="گوشی من">
+        <button type="button" onclick="wsAction('pairCreate')">ایجاد کد جفت‌سازی ۵ دقیقه‌ای</button>
+        ${WS_STATE.lastPairCode ? `<p style="margin-top:8px;">کد جفت‌سازی: <strong>${esc(WS_STATE.lastPairCode)}</strong></p>` : ''}
+      </div>
+    </div>
   </section>`;
 }
 function teamManageView(){
