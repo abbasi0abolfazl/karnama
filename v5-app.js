@@ -1702,7 +1702,28 @@ async function pullState(){
   }catch(e){/* offline: next tick retries */}
   finally{pulling=false;}
 }
-setInterval(pullState,12000);
+// Live updates: one SSE stream per tab. The server pushes the new sync
+// version after each committed change; we pull state once per change.
+// A slow 60s check remains only as a safety net if the stream drops
+// silently (proxy timeout, sleep/wake), plus focus/visibility pulls.
+let eventSource=null;
+function startLiveUpdates(){
+  if(eventSource||!CURRENT_USER?.id||typeof EventSource==='undefined')return;
+  try{
+    eventSource=new EventSource('/api/v5/events');
+    eventSource.addEventListener('version',e=>{
+      try{
+        const v=JSON.parse(e.data).version;
+        if(v>SYNC_VERSION)pullState();
+      }catch(err){}
+    });
+    eventSource.onerror=()=>{/* browser reconnects automatically */};
+  }catch(e){eventSource=null;}
+}
+function stopLiveUpdates(){
+  if(eventSource){try{eventSource.close();}catch(e){} eventSource=null;}
+}
+setInterval(pullState,60000);
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')pullState();});
 window.addEventListener('focus',pullState);
 function inviteLink(token){return location.origin+'/?invite='+encodeURIComponent(token);}
@@ -1742,6 +1763,7 @@ async function createInvite(wsId){
   '<button type="button" class="btn ghost" data-action="close-dialog">بستن</button></div>');
 }
 function resetInMemorySession(){
+  stopLiveUpdates();
   authEpoch+=1;
   clearTimeout(syncTimer);syncTimer=null;
   if(activeSyncAbort){try{activeSyncAbort.abort();}catch(e){} activeSyncAbort=null;}
@@ -1809,6 +1831,7 @@ async function loadState(){
     return;
   }
   CURRENT_USER=st.data.user;
+  startLiveUpdates();
   loadUserCache(CURRENT_USER.id);
   const ai=document.getElementById('accountInfo');
   if(ai)ai.textContent=CURRENT_USER.displayName+(CURRENT_USER.role==='owner'?' · مالک':' · عضو');

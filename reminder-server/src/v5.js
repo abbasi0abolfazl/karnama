@@ -272,13 +272,43 @@ export function createV5Handler({db}) {
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
 
+  // ---- live updates (SSE) -------------------------------------------------
+  // Clients hold one EventSource per tab; the server pushes only the new
+  // sync version after a committed change, and the client pulls state
+  // once. No periodic full-state polling.
+  const subscribers = new Map(); // userId -> Set<response>
+  const pendingNotify = new Set();
+  let txDepth = 0;
+  function flushNotifications() {
+    if (!pendingNotify.size) return;
+    const ids = [...pendingNotify];
+    pendingNotify.clear();
+    for (const id of ids) {
+      const set = subscribers.get(id);
+      if (!set || !set.size) continue;
+      const payload = `event: version\ndata: ${JSON.stringify({version: syncVersion(id)})}\n\n`;
+      for (const res of [...set]) {
+        try { res.write(payload); } catch { set.delete(res); }
+      }
+    }
+  }
+  function queueNotify(userIds) {
+    for (const id of userIds) pendingNotify.add(id);
+    if (txDepth === 0) queueMicrotask(flushNotifications);
+  }
+
   function tx(fn) {
     db.exec('BEGIN IMMEDIATE');
+    txDepth += 1;
     try {
       const result = fn();
       db.exec('COMMIT');
+      txDepth -= 1;
+      flushNotifications();
       return result;
     } catch (err) {
+      txDepth -= 1;
+      pendingNotify.clear();
       try { db.exec('ROLLBACK'); } catch {}
       throw err;
     }
@@ -353,6 +383,7 @@ export function createV5Handler({db}) {
         id, now,
       );
     }
+    queueNotify(userIds);
   }
   // Per-operation change tracking: version bumps only on real change, and
   // shared-workspace changes bump every member's version.
@@ -1748,6 +1779,29 @@ export function createV5Handler({db}) {
       }); // ['api','v5',...]
       const rest = segments.slice(2);
 
+      if (rest.length === 1 && rest[0] === 'events') {
+        if (method !== 'GET') { reply(405, {error: 'method_not_allowed'}); return true; }
+        ensurePersonalIfNeeded(user.id);
+        let set = subscribers.get(user.id);
+        if (!set) { set = new Set(); subscribers.set(user.id, set); }
+        if (set.size >= 10) { reply(429, {error: 'too_many_event_streams'}); return true; }
+        response.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-store',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+        });
+        set.add(response);
+        response.write(`retry: 3000\nevent: version\ndata: ${JSON.stringify({version: syncVersion(user.id)})}\n\n`);
+        const heartbeat = setInterval(() => {
+          try { response.write(': heartbeat\n\n'); } catch { clearInterval(heartbeat); }
+        }, 25000);
+        if (heartbeat.unref) heartbeat.unref();
+        const cleanup = () => { clearInterval(heartbeat); set.delete(response); };
+        request.on('close', cleanup);
+        response.on('close', cleanup);
+        return true;
+      }
       if (rest.length === 1 && rest[0] === 'state') {
         if (method !== 'GET') { reply(405, {error: 'method_not_allowed'}); return true; }
         ensurePersonalIfNeeded(user.id);

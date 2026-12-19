@@ -665,3 +665,45 @@ test('V5: state version check for live polling (since=)', async () => {
     db.close();
   }
 });
+
+test('V5: SSE pushes new version after a committed change', async () => {
+  const db = openDatabase(':memory:');
+  const srv = await startTestServer(db);
+  const ac = new AbortController();
+  try {
+    const owner = await bootstrapOwner(srv);
+    const res = await fetch(`${srv.baseUrl}/api/v5/events`, {
+      headers: {Cookie: owner.cookie, Origin: 'http://localhost:8080'},
+      signal: ac.signal,
+    });
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type'), /text\/event-stream/);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    const readUntil = async (needle) => {
+      const deadline = Date.now() + 5000;
+      while (!buf.includes(needle) && Date.now() < deadline) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, {stream: true});
+      }
+      return buf;
+    };
+    await readUntil('event: version');
+    const initial = Number(/"version":(\d+)/.exec(buf)[1]);
+    buf = '';
+    const created = await req(srv.baseUrl, '/api/v5/tasks', {
+      method: 'POST', cookie: owner.cookie, csrfToken: owner.csrf,
+      body: {title: 'رویداد زنده', ws: 'personal'},
+    });
+    assert.equal(created.status, 201);
+    await readUntil('event: version');
+    const pushed = Number(/"version":(\d+)/.exec(buf)[1]);
+    assert.ok(pushed > initial, `pushed ${pushed} > initial ${initial}`);
+  } finally {
+    ac.abort();
+    await srv.close();
+    db.close();
+  }
+});
