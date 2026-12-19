@@ -933,6 +933,11 @@ async function handleDelegationItem(request, db, env, user, delegationId) {
 }
 
 async function handleTeamRequest(request, env, path) {
+  // Legacy /team/* is disabled by default, same as the self-hosted
+  // server: set LEGACY_TEAM_ENABLED=true only for /legacy clients.
+  if (env.LEGACY_TEAM_ENABLED !== 'true' && env.LEGACY_TEAM_ENABLED !== '1') {
+    return json({error: 'legacy_team_disabled'}, 403);
+  }
   const db = env.DB;
   if (!db) return json({error: 'db_unavailable'}, 503);
   if (path === '/team/auth') return handleTeamAuth(request, db);

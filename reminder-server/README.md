@@ -38,6 +38,29 @@ Run `npx wrangler deploy`, set `REMINDER_SERVICE_URL` in the frontend (and
 `TEAM_SERVICE_URL` in `team.js` if using a different worker origin) to the
 resulting HTTPS URL, and publish Pages. Follow the Android verification below.
 
+## V5 notifications (self-hosted Node)
+
+The V5 app has real Web Push: enable/disable/test in Settings, task
+reminders at the owner's private reminder time, daily habit reminders,
+and an assignment push when a task is created for or reassigned to a
+member/team. Subscriptions live in `push_devices` (tied to user +
+device); assignment pushes queue in `notification_outbox` inside the
+assigning transaction and reminder occurrences dedupe via
+`push_sent_log` (migration `008_notifications.sql`). Missed while the
+server was down: sent late within a 2h grace window, then dropped with
+a log line. Dead subscriptions (404/410) are deleted.
+
+Configuration is the VAPID trio — all three or none:
+`VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` (generate once with
+`npx web-push generate-vapid-keys`, keep the same pair forever) and
+`VAPID_SUBJECT` (a real contact such as `mailto:you@example.com`).
+Partial config fails loud: startup warning, `503` from `/key` and
+`/api/v5/notifications/key`, and a "not configured" state in Settings.
+Endpoints (session + CSRF): `GET /api/v5/notifications/status`,
+`GET /api/v5/notifications/key`,
+`POST|DELETE /api/v5/notifications/subscription`,
+`POST /api/v5/notifications/test`.
+
 ## Standalone Node.js
 
 Run one persistent Node.js 24+ service behind an HTTPS reverse proxy. Mount persistent

@@ -163,6 +163,8 @@ function loadCalendarHarness({configured = true, failTokenRefresh = false, simul
     GOOGLE_CLIENT_SECRET: configured ? 'g-client-secret' : '',
     GOOGLE_STATE_SECRET: 'state-secret-key',
     DB: db,
+    // Legacy /team/* is opt-in since wave 2.6; this suite exercises it.
+    LEGACY_TEAM_ENABLED: 'true',
   };
 
   async function api(route, {method = 'GET', token, body, origin = env.APP_ORIGIN} = {}) {

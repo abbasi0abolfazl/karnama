@@ -7,8 +7,8 @@ import {createApp} from '../src/app.js';
 import {buildGoogleEventResource} from '../src/calendar.js';
 import {saveReminderSchedule,scheduleStatus,startScheduler,validSubscription} from '../src/reminders/scheduler.js';
 
-const config=loadConfig({APP_ORIGIN:'https://private.example',GOOGLE_CLIENT_ID:'synthetic-id',GOOGLE_CLIENT_SECRET:'synthetic-secret',GOOGLE_STATE_SECRET:'s'.repeat(32),CALENDAR_ENCRYPTION_KEY:'e'.repeat(32)});
-  config.allowLegacyAuth = true;
+// Legacy /team/* is opt-in since wave 2.6; this suite exercises it.
+const config=loadConfig({APP_ORIGIN:'https://private.example',GOOGLE_CLIENT_ID:'synthetic-id',GOOGLE_CLIENT_SECRET:'synthetic-secret',GOOGLE_STATE_SECRET:'s'.repeat(32),CALENDAR_ENCRYPTION_KEY:'e'.repeat(32),LEGACY_TEAM_ENABLED:'true'});
 async function harness(t,fetchImpl, pushImpl) {
   const db=openDatabase(':memory:');
   const app=createApp({db,config,fetchImpl,pushImpl});

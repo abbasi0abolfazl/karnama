@@ -7,6 +7,13 @@
 <meta name="theme-color" content="#0B0C0F">
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" href="/icon-192.png" type="image/png">
+<!-- Installed-PWA support (incl. iOS, where Web Push requires the app to
+     be added to the Home Screen): no UA gating, capability checks only. -->
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="کارنامه">
+<link rel="apple-touch-icon" href="/icon-192.png">
 <title>کارنامه</title>
 <style>
 :root{
@@ -293,16 +300,27 @@ label.f{display:block;font-size:13.5px;font-weight:700;color:var(--muted);margin
 .cal-block .ct{font-weight:700;font-size:13.5px;line-height:1.55}
 .cal-block .cm{font-size:12.5px;color:var(--muted)}
 .cal-block.conf{outline:1.5px solid var(--danger)}
+.cal-tasks{display:flex;flex-direction:column;gap:7px;margin-bottom:12px}
+.cal-task{display:flex;align-items:center;gap:8px;border-radius:9px;padding:7px 9px;background:transparent;border:1.5px dashed var(--border2);text-align:start;width:100%}
+.cal-task:hover{border-color:var(--faint)}
+.cal-task .ct{font-weight:700;font-size:13.5px;line-height:1.55;display:inline-flex;align-items:center;gap:5px}
+.cal-task .cm{font-size:12px;color:var(--muted);margin-inline-start:auto;flex:none}
+.cal-task.done{opacity:.5}
+.cal-task.done .ct{text-decoration:line-through}
 .day-add{margin-top:auto;color:var(--faint);font-size:13px;padding:8px;border-radius:8px;min-height:38px}
 .day-add:hover{color:var(--lime);background:var(--surface2)}
 .month-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:7px}
 .month-dow{text-align:center;color:var(--muted);font-size:13px;font-weight:700;padding:4px}
-.month-cell{background:var(--surface);border:1px solid var(--border);border-radius:11px;min-height:96px;padding:8px;text-align:start;width:100%}
+.month-cell{background:var(--surface);border:1px solid var(--border);border-radius:11px;min-height:96px;padding:8px;text-align:start;width:100%;display:flex;flex-direction:column;align-items:stretch}
 .month-cell:hover{border-color:var(--border2)}
+.month-day{text-align:start;padding:0 2px;border-radius:6px;min-height:28px}
+.month-day:hover .md{color:var(--lime)}
 .month-cell .md{font-weight:800;font-size:14.5px}
 .month-cell.today{border-color:var(--lime)} .month-cell.today .md{color:var(--lime)}
 .month-cell.out{opacity:.38}
-.month-cell .ev{font-size:12.5px;background:var(--surface2);border-radius:6px;padding:1px 7px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-inline-start:3px solid var(--faint)}
+.month-cell .ev{display:block;width:100%;text-align:start;font-size:12.5px;background:var(--surface2);border-radius:6px;padding:1px 7px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-inline-start:3px solid var(--faint)}
+.month-cell .ev-task{background:transparent;border:1px dashed var(--border2)}
+.month-cell .ev.done{opacity:.45;text-decoration:line-through}
 .month-cell .more-ev{font-size:12.5px;color:var(--muted);margin-top:3px}
 .month-cell .evdot{display:none}
 .proj-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:14px}

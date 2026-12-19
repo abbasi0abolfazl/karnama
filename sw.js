@@ -1,4 +1,4 @@
-const C = 'karnama-v120-private';
+const C = 'karnama-v121-private';
 const FILES = ['./', './v5.html', './v5-app.js', './qr.js', './index.html', './core.js?v=114', './memory.js?v=114', './behavior.js?v=114', './study.js?v=114', './graph.js?v=114', './decision.js?v=114', './clarify.js?v=114', './team.js?v=114', './views.js?v=114', './style.css?v=114', './manifest.json?v=114', './icon-192.png?v=114', './icon-512.png?v=114', './icon-maskable.png?v=114', './logo-karnama.png?v=114'];
 const PUBLIC_ASSET_PATHS = new Set(['/', '/v5.html', '/v5-app.js', '/qr.js', '/index.html', '/core.js', '/memory.js', '/behavior.js', '/study.js', '/graph.js', '/decision.js', '/clarify.js', '/team.js', '/views.js', '/style.css', '/manifest.json', '/icon-192.png', '/icon-512.png', '/icon-maskable.png', '/logo-karnama.png']);
 self.addEventListener('install', e => {
@@ -34,6 +34,35 @@ self.addEventListener('fetch', e => {
   );
 });
 self.addEventListener('push', event => event.waitUntil(showReminder(event)));
+
+// The push service rotated/expired this subscription: resubscribe with
+// the same application server key and re-register server-side so the
+// user+device row keeps pointing at a live endpoint. Registration needs
+// the session CSRF token, fetched same-origin from /workspace/status.
+// If anything fails here, the app re-registers the current subscription
+// on next open (syncPushSubscription in v5-app.js).
+self.addEventListener('pushsubscriptionchange', event => {
+  event.waitUntil((async () => {
+    try {
+      const key = event.oldSubscription?.options?.applicationServerKey;
+      const subscription = event.newSubscription
+        || await self.registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          ...(key ? {applicationServerKey: key} : {}),
+        });
+      if (!subscription) return;
+      const statusRes = await fetch(new URL('./workspace/status', self.registration.scope), {credentials: 'same-origin'});
+      const status = await statusRes.json().catch(() => ({}));
+      if (!status.authenticated || !status.csrfToken) return;
+      await fetch(new URL('./api/v5/notifications/subscription', self.registration.scope), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {'Content-Type': 'application/json', 'X-CSRF-Token': status.csrfToken},
+        body: JSON.stringify({subscription: subscription.toJSON ? subscription.toJSON() : subscription}),
+      });
+    } catch {}
+  })());
+});
 
 async function showDelegationNotification(data) {
   let title;
@@ -86,9 +115,52 @@ async function showDelegationNotification(data) {
   }
 }
 
+async function showV5Notification(data) {
+  let title;
+  let body;
+  let tag;
+  if (data.type === 'v5-assignment') {
+    title = 'کار جدید در صندوق دریافتی';
+    body = data.workspaceName ? `${data.title || ''} · ${data.workspaceName}` : (data.title || '');
+    tag = `karnama-v5-assignment-${data.taskId || 'task'}`;
+  } else if (data.type === 'v5-reminder') {
+    title = data.title || 'یادآور کارنامه';
+    body = data.kind === 'habit' ? 'یادآور عادت' : 'یادآور کار';
+    tag = `karnama-v5-reminder-${data.kind || 'task'}-${data.taskId || data.habitId || 'item'}`;
+  } else if (data.type === 'v5-test') {
+    title = data.title || 'اعلان آزمایشی کارنامه';
+    body = 'اعلان‌های کارنامه روی این دستگاه فعال‌اند.';
+    tag = 'karnama-v5-test';
+  } else {
+    return;
+  }
+  // V5 notifications open the V5 app root (never /legacy), deep-linked
+  // via a fragment the app understands (#view=tasks&tab=inbox etc.).
+  const page = new URL(data.url || './#view=today', self.registration.scope).href;
+  await self.registration.showNotification(title, {
+    body,
+    icon: new URL('./icon-192.png', self.registration.scope).href,
+    tag,
+    data: {page, type: data.type, id: data.taskId || data.habitId || null, url: data.url || null},
+  });
+  if (self.clients?.matchAll) {
+    try {
+      const windows = await self.clients.matchAll({type: 'window', includeUncontrolled: true});
+      for (const client of windows) {
+        if (client.url.startsWith(self.registration.scope)) {
+          client.postMessage({type: 'karnama-push', pushType: data.type, id: data.taskId || data.habitId || null});
+        }
+      }
+    } catch {}
+  }
+}
+
 async function showReminder(event) {
   let data;
   try { data = event.data?.json() || {}; } catch { return; }
+  if (data.type === 'v5-assignment' || data.type === 'v5-reminder' || data.type === 'v5-test') {
+    return showV5Notification(data);
+  }
   if (data.type === 'delegation' || data.type === 'delegation-reschedule' || data.type === 'delegation-done' || data.type === 'delegation-updated' || data.type === 'delegation-deleted' || data.type === 'team-joined') {
     return showDelegationNotification(data);
   }
@@ -129,6 +201,12 @@ self.addEventListener('notificationclick', event => {
     if (existing) {
       if (typeof data.type === 'string' && (data.type.startsWith('delegation') || data.type === 'team-joined')) {
         try { existing.postMessage({type:'team-sync', delegationType:data.type, id:data.id}); } catch {}
+      } else if (typeof data.type === 'string' && data.type.startsWith('v5-')) {
+        // Deep-link the already-open V5 app instead of just focusing it.
+        try { existing.postMessage({type:'karnama-navigate', url:data.url || null, page}); } catch {}
+        if (typeof existing.navigate === 'function') {
+          try { await existing.navigate(page); } catch {}
+        }
       }
       await existing.focus();
     } else {

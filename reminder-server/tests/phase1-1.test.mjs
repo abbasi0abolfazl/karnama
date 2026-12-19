@@ -13,8 +13,8 @@ test('Phase 1.1: full API surface, CORS/same-origin, mocked Gemini, push, and ba
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'karnama-p11-'));
   const dbPath = path.join(tmpDir, 'test.sqlite');
   const backupPath = path.join(tmpDir, 'backup.sqlite');
-  const config = loadConfig({APP_ORIGIN: 'http://127.0.0.1:8080', DB_PATH: dbPath, GEMINI_API_KEY: 'gm-test'});
-  config.allowLegacyAuth = true;
+  // Legacy /team/* is opt-in since wave 2.6; this suite exercises it.
+  const config = loadConfig({APP_ORIGIN: 'http://127.0.0.1:8080', DB_PATH: dbPath, GEMINI_API_KEY: 'gm-test', LEGACY_TEAM_ENABLED: 'true'});
   const db = openDatabase(dbPath);
   const app = createApp({
     db,

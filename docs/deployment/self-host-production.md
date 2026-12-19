@@ -16,9 +16,24 @@ buffers responses, events are held back and sync appears broken until
 the client's safety pull. The host proxy MUST disable buffering and
 allow long-lived connections for `/api/v5/events`:
 
+Also allow sync-sized request bodies on the host proxy: whole-state
+sync (`POST /api/v5/sync`) can exceed nginx's 1m default, so set
+`client_max_body_size 4m;` in the host server block (the bundled docker
+nginx and the backend both cap at 4 MiB). Caddy has no small default
+body limit to raise.
+
+Cache headers come from the bundled docker nginx: the app shell
+(`/`, `/v5.html`, `/index.html`), all JS/CSS/JSON and `sw.js` are
+`Cache-Control: no-cache` (deploys apply on next load), while icons
+(30d) and the vendored `qr.js` (7d) get a long cache. A host proxy in
+front must not add its own caching for these paths.
+
 nginx (host):
 
 ```nginx
+# in the server block:
+client_max_body_size 4m;
+
 location = /api/v5/events {
     proxy_pass http://127.0.0.1:8080;
     proxy_http_version 1.1;

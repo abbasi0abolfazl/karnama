@@ -9,8 +9,8 @@ import {openDatabase} from '../src/db/database.js';
 import {createApp} from '../src/app.js';
 
 function startTestServer(dbPath) {
-  const config = loadConfig({APP_ORIGIN: 'http://127.0.0.1:8080', DB_PATH: dbPath});
-  config.allowLegacyAuth = true;
+  // Legacy /team/* is opt-in since wave 2.6; this suite exercises it.
+  const config = loadConfig({APP_ORIGIN: 'http://127.0.0.1:8080', DB_PATH: dbPath, LEGACY_TEAM_ENABLED: 'true'});
   const db = openDatabase(dbPath);
   const app = createApp({db, config});
   const server = createServer((req, res) => app(req, res));

@@ -182,7 +182,7 @@ function buildGoogleEventResource(item, timeZone = CALENDAR_DEFAULT_TZ) {
   const cleanNote = String(item.note || '').trim();
   if (cleanNote && cleanNote !== title) descLines.push(cleanNote);
   if (descLines.length) descLines.push('');
-  descLines.push('ثبت‌شده در chika');
+  descLines.push(item.sourceLabel || 'ثبت‌شده در chika');
 
   let start;
   let end;
@@ -206,7 +206,8 @@ function buildGoogleEventResource(item, timeZone = CALENDAR_DEFAULT_TZ) {
     // An all-day task has no chosen reminder time; do not invent one.
     reminders: {
       useDefault: false,
-      overrides: timeVal && (!done || item.rep) ? [{method: 'popup', minutes: 15}, {method: 'popup', minutes: 5}] : [],
+      overrides: !item.noReminders && timeVal && (!done || item.rep || item.recurrenceRule)
+        ? [{method: 'popup', minutes: 15}, {method: 'popup', minutes: 5}] : [],
     },
     extendedProperties: {
       private: {
@@ -216,11 +217,30 @@ function buildGoogleEventResource(item, timeZone = CALENDAR_DEFAULT_TZ) {
     },
   };
   if (done) event.colorId = CALENDAR_DONE_COLOR_ID;
-  const recurrence = calendarRecurrenceRule(item.rep, item.until);
+  const recurrence = item.recurrenceRule
+    ? [item.recurrenceRule]
+    : calendarRecurrenceRule(item.rep, item.until);
   event.recurrence = recurrence || [];
   return event;
 }
 
+
+// V5 block recurrence ('روزانه' | 'هفتگی' | 'سفارشی' + Saturday-first
+// weekdays) as an RRULE for the dedicated Google calendar.
+const BYDAY = ['SA', 'SU', 'MO', 'TU', 'WE', 'TH', 'FR'];
+function v5BlockRecurrenceRule(block) {
+  if (block.recurrence === 'روزانه') return 'RRULE:FREQ=DAILY';
+  if (block.recurrence === 'هفتگی') return 'RRULE:FREQ=WEEKLY';
+  if (block.recurrence === 'سفارشی') {
+    let days = [];
+    try { days = JSON.parse(block.weekdays_json || '[]'); } catch { days = []; }
+    const byday = [...new Set(days.map(Number).filter(i => i >= 0 && i <= 6))]
+      .sort((a, b) => a - b).map(i => BYDAY[i]);
+    if (byday.length) return `RRULE:FREQ=WEEKLY;BYDAY=${byday.join(',')}`;
+  }
+  return null;
+}
+const minutesToHHMM = min => `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`;
 
 // Only this process writes the local connection/map. Serialise provider work per user;
 // Google requests are bounded and no absence from a browser snapshot implies deletion.
@@ -230,9 +250,22 @@ export function createCalendarService({db, config, fetchImpl = fetch}) {
     GOOGLE_CLIENT_SECRET: config.googleClientSecret, GOOGLE_STATE_SECRET: config.googleStateSecret,
     CALENDAR_ENCRYPTION_KEY: config.calendarEncryptionKey,
   };
-  const configured = Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET
+  // A malformed APP_ORIGIN must never crash startup: calendar is disabled
+  // with a clear configError until the operator fixes the origin.
+  let originValid = config.appOriginValid !== false;
+  let redirectUri = null;
+  if (originValid) {
+    try {
+      redirectUri = new URL('/calendar/google/callback', env.APP_ORIGIN).href;
+    } catch {
+      originValid = false;
+    }
+  }
+  const googleConfigured = Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET
     && (env.GOOGLE_STATE_SECRET || '').length >= 32 && (env.CALENDAR_ENCRYPTION_KEY || '').length >= 32);
-  const redirectUri = new URL('/calendar/google/callback', env.APP_ORIGIN).href;
+  const configured = googleConfigured && originValid;
+  const configError = configured ? null
+    : (!originValid ? 'app_origin_invalid' : 'google_config_missing');
   const connection = id => db.prepare('SELECT * FROM calendar_connections WHERE user_id=?').get(id);
   const canSync = id => !db.prepare('SELECT 1 FROM workspaces WHERE bootstrap_completed=1 LIMIT 1').get() || !!db.prepare(`SELECT 1 FROM workspace_memberships WHERE user_id=? AND status='active'`).get(id);
   const active = new Set();
@@ -297,13 +330,48 @@ export function createCalendarService({db, config, fetchImpl = fetch}) {
     db.prepare('INSERT INTO calendar_event_map (id,user_id,source_kind,source_id,google_calendar_id,google_event_id,payload_hash,updated_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(user_id,source_kind,source_id) DO UPDATE SET google_calendar_id=excluded.google_calendar_id,google_event_id=excluded.google_event_id,payload_hash=excluded.payload_hash,updated_at=excluded.updated_at').run(randomUUID(),conn.user_id,item.sourceKind,sourceId,calId,r.data.id||eventId,hash,now);
     return mapping?'updated':'created';
   }
-  async function deleteDelegated(conn, id) {
-    const mapping=db.prepare("SELECT * FROM calendar_event_map WHERE user_id=? AND source_kind='delegated' AND source_id=?").get(conn.user_id,id);
+  async function deleteMapped(conn, sourceKind, id) {
+    const mapping=db.prepare('SELECT * FROM calendar_event_map WHERE user_id=? AND source_kind=? AND source_id=?').get(conn.user_id,sourceKind,id);
     if (!mapping) return false;
     const r=await call(conn,'/calendars/'+encodeURIComponent(mapping.google_calendar_id)+'/events/'+encodeURIComponent(mapping.google_event_id),'DELETE');
     if (!r.ok && ![404,410].includes(r.status)) throw providerError('event_delete_'+r.status);
     db.prepare('DELETE FROM calendar_event_map WHERE id=?').run(mapping.id);
     return true;
+  }
+  const deleteDelegated = (conn, id) => deleteMapped(conn, 'delegated', id);
+  // One-way Karnama -> Google sync of the caller's own V5 time blocks
+  // (personal and shared blocks they created) into the dedicated
+  // calendar. Server-owned rows, so reconciliation is safe: edits patch
+  // the mapped event, deletions propagate, and an unchanged payload hash
+  // (e.g. after reconnecting the same Google account) creates nothing.
+  async function syncV5Blocks(conn) {
+    let synced=0, deleted=0;
+    const rows=db.prepare(
+      `SELECT b.*, p.name AS project_name FROM time_blocks b
+       LEFT JOIN projects p ON p.id=b.project_id AND p.deleted_at IS NULL
+       WHERE b.owner_id=? AND b.deleted_at IS NULL AND b.date IS NOT NULL
+       ORDER BY b.date, b.start_min`,
+    ).all(conn.user_id);
+    for (const block of rows) {
+      const action=await upsert(conn,{
+        sourceKind:'v5block', sourceId:block.id, title:block.title, date:block.date,
+        time:minutesToHHMM(block.start_min),
+        durationMin:Math.max(5, Math.min(720, block.end_min - block.start_min)),
+        recurrenceRule:v5BlockRecurrenceRule(block),
+        projectName:block.project_name || null,
+        note:block.visibility==='shared' ? 'بلوک مشترک کارنامه' : 'بلوک زمانی کارنامه',
+        sourceLabel:'ثبت‌شده در کارنامه', noReminders:true,
+      });
+      if (['created','updated'].includes(action)) synced++;
+    }
+    const removed=db.prepare(
+      `SELECT m.source_id FROM calendar_event_map m
+       LEFT JOIN time_blocks b ON b.id=m.source_id AND b.owner_id=m.user_id
+         AND b.deleted_at IS NULL AND b.date IS NOT NULL
+       WHERE m.user_id=? AND m.source_kind='v5block' AND b.id IS NULL`,
+    ).all(conn.user_id);
+    for (const row of removed) if (await deleteMapped(conn,'v5block',row.source_id)) deleted++;
+    return {synced,deleted};
   }
   async function syncDelegated(conn) {
     let synced=0, deleted=0;
@@ -330,8 +398,11 @@ export function createCalendarService({db, config, fetchImpl = fetch}) {
     } finally {active.delete(id);}
   };
   async function callback(url) {
+    if (!configured) {
+      if (!originValid) return json(503,{error:'calendar_not_configured',configError});
+      return redirectCalendarResult(safeCalendarReturnUrl(null,env.APP_ORIGIN),'error','calendar_not_configured');
+    }
     const fallback=safeCalendarReturnUrl(null,env.APP_ORIGIN);
-    if (!configured) return redirectCalendarResult(fallback,'error','calendar_not_configured');
     let state;
     try {state=await verifyOAuthState(url.searchParams.get('state'),env);} catch {}
     if (!state || !state.nonce || !db.prepare('SELECT 1 FROM users WHERE id=?').get(state.userId) || !canSync(state.userId)) return redirectCalendarResult(fallback,'error','invalid_oauth_callback');
@@ -353,7 +424,20 @@ export function createCalendarService({db, config, fetchImpl = fetch}) {
       if(existing && existing.email!==info.data.email) return redirectCalendarResult(returnUrl,'error','disconnect_first');
       const now=new Date().toISOString();
       db.prepare("INSERT INTO calendar_connections (user_id,provider,email,refresh_token,access_token,access_expires_at,sync_timezone,created_at,updated_at) VALUES (?,'google',?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,refresh_token=excluded.refresh_token,access_token=excluded.access_token,access_expires_at=excluded.access_expires_at,sync_timezone=excluded.sync_timezone,last_error=NULL,updated_at=excluded.updated_at").run(state.userId,info.data.email,await encryptCalendarSecret(token.data.refresh_token,env),await encryptCalendarSecret(token.data.access_token,env),new Date(Date.now()+Math.max(60,Number(token.data.expires_in)||3600)*1000).toISOString(),safeTimeZone(state.timeZone),now,now);
-      await ensureCalendar(connection(state.userId));
+      const conn=connection(state.userId);
+      await ensureCalendar(conn);
+      // Initial one-way sync of existing V5 blocks (and legacy
+      // delegations). A provider failure here does not undo the
+      // connection; it is recorded as lastError and retried on the next
+      // sync trigger.
+      try {
+        await syncV5Blocks(conn);
+        await syncDelegated(conn);
+        db.prepare('UPDATE calendar_connections SET last_sync_at=?,last_error=NULL,updated_at=? WHERE user_id=?')
+          .run(new Date().toISOString(),new Date().toISOString(),state.userId);
+      } catch(e) {
+        markError(state.userId,e.calendarCode||'calendar_provider_failed');
+      }
       return redirectCalendarResult(returnUrl,'connected');
     } catch(e) {
       markError(state.userId,e.calendarCode||'calendar_provider_failed');
@@ -362,8 +446,8 @@ export function createCalendarService({db, config, fetchImpl = fetch}) {
   }
   async function handle(path,method,user,body={}) {
     const id=user.id, conn=connection(id);
-    if(path==='/calendar/status' && method==='GET') return json(200,{configured,connected:Boolean(configured&&conn?.calendar_id&&conn.last_error!=='google_revoked'),email:conn?.email||null,calendarId:conn?.calendar_id||null,lastSyncAt:conn?.last_sync_at||null,lastError:conn?.last_error||null});
-    if(!configured) return json(503,{error:'calendar_not_configured'});
+    if(path==='/calendar/status' && method==='GET') return json(200,{configured,configError,connected:Boolean(configured&&conn?.calendar_id&&conn.last_error!=='google_revoked'),email:conn?.email||null,calendarId:conn?.calendar_id||null,lastSyncAt:conn?.last_sync_at||null,lastError:conn?.last_error||null,syncsV5Blocks:true});
+    if(!configured) return json(503,{error:'calendar_not_configured',configError});
     if(path==='/calendar/google/start'&&method==='POST') {
       const nonce=randomUUID(),exp=Date.now()+15*60_000;
       db.prepare('DELETE FROM calendar_oauth_states WHERE expires_at<? OR user_id=?').run(Date.now(),id);
@@ -389,9 +473,20 @@ export function createCalendarService({db, config, fetchImpl = fetch}) {
         }
         // Never delete personal mappings based on a partial client snapshot.
         const d=await syncDelegated(conn); synced+=d.synced; deleted+=d.deleted;
+        const v=await syncV5Blocks(conn); synced+=v.synced; deleted+=v.deleted;
         const now=new Date().toISOString();
         db.prepare('UPDATE calendar_connections SET last_sync_at=?,last_error=NULL,updated_at=? WHERE user_id=?').run(now,now,id);
         return json(200,{ok:true,synced,deleted,lastSyncAt:now,lastError:null});
+      });
+    }
+    if(path==='/calendar/sync-v5'&&method==='POST') {
+      if(!conn) return json(404,{error:'calendar_not_connected'});
+      return locked(id,async()=>{
+        const v=await syncV5Blocks(conn);
+        const d=await syncDelegated(conn);
+        const now=new Date().toISOString();
+        db.prepare('UPDATE calendar_connections SET last_sync_at=?,last_error=NULL,updated_at=? WHERE user_id=?').run(now,now,id);
+        return json(200,{ok:true,synced:v.synced+d.synced,deleted:v.deleted+d.deleted,lastSyncAt:now,lastError:null});
       });
     }
     if(path==='/calendar/connection'&&method==='DELETE') {
@@ -411,8 +506,15 @@ export function createCalendarService({db, config, fetchImpl = fetch}) {
   // Best-effort sync on team changes; failure is recorded, not allowed to roll back accepted tasks.
   async function syncUser(id) {
     if(!configured || !canSync(id) || !connection(id) || active.has(id)) return;
-    await locked(id,async()=>{await syncDelegated(connection(id));return json(200,{ok:true});});
+    await locked(id,async()=>{
+      const conn=connection(id);
+      await syncV5Blocks(conn);
+      await syncDelegated(conn);
+      db.prepare('UPDATE calendar_connections SET last_sync_at=?,last_error=NULL,updated_at=? WHERE user_id=?')
+        .run(new Date().toISOString(),new Date().toISOString(),id);
+      return json(200,{ok:true});
+    });
   }
   return {handle,callback,syncUser};
 }
-export {buildGoogleEventResource};
+export {buildGoogleEventResource, v5BlockRecurrenceRule};

@@ -79,7 +79,9 @@
 // (see migration 006 note about authenticateSession's LIMIT 1 join).
 import {createHash, randomUUID} from 'node:crypto';
 
-const MAX_BODY_BYTES = 1_048_576;
+// Matches nginx client_max_body_size 4m (deploy/nginx.conf): whole-state
+// sync payloads for large accounts must not 413 at either layer.
+const MAX_BODY_BYTES = 4 * 1_048_576;
 const PERSONAL_NAME = 'شخصی';
 // Prototype seed project ids (v5-app.js seed state). A stale client cache
 // carrying these must never (re)create default projects server-side; a
@@ -335,7 +337,15 @@ async function readJsonBody(request, ctx) {
   try { return JSON.parse(text); } catch { throw bad('invalid_json'); }
 }
 
-export function createV5Handler({db, sseHeartbeatMs = 20000}) {
+export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null, onSync = null}) {
+  // onSync(userId): called after a successful state sync commits (outside
+  // the transaction), e.g. to push V5 blocks to Google Calendar. Errors
+  // are the caller's problem and never fail the sync response.
+  // onAssignment(taskId, actorId): called inside the assigning
+  // transaction when a task is created for / reassigned to someone
+  // else, so the notification outbox row commits (or rolls back) with
+  // the assignment itself. Recipient derivation lives in
+  // reminders/v5-notifications.js.
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
@@ -344,7 +354,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
   // Clients hold one EventSource per tab; the server pushes only the new
   // sync version after a committed change, and the client pulls state
   // once. No periodic full-state polling.
-  const subscribers = new Map(); // userId -> Set<response>
+  const subscribers = new Map(); // userId -> Set<{res, sessionId, deviceId, cleanup}>
   const pendingNotify = new Set();
   let txDepth = 0;
   function flushNotifications() {
@@ -355,10 +365,41 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       const set = subscribers.get(id);
       if (!set || !set.size) continue;
       const payload = `event: version\ndata: ${JSON.stringify({version: syncVersion(id)})}\n\n`;
-      for (const res of [...set]) {
-        try { res.write(payload); } catch { set.delete(res); }
+      for (const entry of [...set]) {
+        try { entry.res.write(payload); } catch { entry.cleanup(); }
       }
     }
+  }
+  // External (app.js/auth.js) changes that affect sync state — membership,
+  // invitations, device/session revocation — bump versions in their own
+  // transaction and then push through here so clients pull immediately
+  // instead of waiting for the 60s safety pull. bump:true is for changes
+  // made outside a transaction that already bumped (logout).
+  function notifyUsers(userIds, {bump = false} = {}) {
+    const ids = [...new Set((userIds || []).filter(Boolean))];
+    if (!ids.length) return;
+    if (bump) bumpVersions(ids);
+    else queueNotify(ids);
+    flushNotifications();
+  }
+  // Close live streams whose authorization just ended (logout: that
+  // session only; device revoke: that device; member removal: the
+  // removed user, who may reconnect if they still hold a membership).
+  // Callers notify first so the final version event is delivered before
+  // the stream ends; EventSource then reconnects and re-authenticates.
+  function closeStreams({userId = null, sessionId = null, deviceId = null} = {}) {
+    let closed = 0;
+    for (const [id, set] of subscribers) {
+      if (userId && id !== userId) continue;
+      for (const entry of [...set]) {
+        if (sessionId && entry.sessionId !== sessionId) continue;
+        if (deviceId && entry.deviceId !== deviceId) continue;
+        entry.cleanup();
+        try { entry.res.end(); } catch {}
+        closed += 1;
+      }
+    }
+    return closed;
   }
   function queueNotify(userIds) {
     for (const id of userIds) pendingNotify.add(id);
@@ -403,6 +444,19 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
 
   // ---- workspaces / access -------------------------------------------------
   const workspaceById = id => (id ? get('SELECT * FROM workspaces WHERE id = ?', id) : null);
+  // Deleted-workspace tombstones (migration 010): a hard-deleted
+  // workspace id is permanently dead, so stale sync state cannot
+  // resurrect it. Guarded for partial/old DBs without the table.
+  let tombstoneTable = null;
+  function isDeletedWorkspace(id) {
+    if (!id || typeof id !== 'string') return false;
+    if (tombstoneTable === null) {
+      tombstoneTable = Boolean(get(
+        "SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'deleted_workspaces'"));
+    }
+    return tombstoneTable
+      && Boolean(get('SELECT 1 AS x FROM deleted_workspaces WHERE id = ?', id));
+  }
   function membership(wsId, userId) {
     return get(
       "SELECT * FROM workspace_memberships WHERE workspace_id = ? AND user_id = ? AND status = 'active'",
@@ -707,7 +761,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
     const viewerTeamIds = myTeamIds(user.id);
     const uNames = userNamesMap(taskRows.flatMap(r => [r.creator_id, r.assignee_id]));
     return {
-      settings: {gcal: false},
+      settings: {},
       user: {id: user.id, name: user.display_name ?? user.displayName ?? userName(user.id)},
       version: syncVersion(user.id),
       workspaces: workspaces.map(ws => workspaceProjection(ws, user.id)),
@@ -1014,18 +1068,23 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
     // owned by someone else is referenced solely via the private plan, so
     // the caller's planning stays invisible to the block owner.
     if (has(input, 'blockId')) {
+      // task.blockId is authoritative and singular: switching blocks (or
+      // unlinking, or moving to a shared block owned by someone else)
+      // removes the caller's explicit links to every other own block, so
+      // the projection never shows the task under two blocks.
       const block = blockId ? get('SELECT * FROM time_blocks WHERE id = ?', blockId) : null;
-      if (block && block.owner_id === user.id) {
+      const ownTarget = block && block.owner_id === user.id ? blockId : null;
+      const stale = run(
+        `DELETE FROM task_block_links WHERE task_id = ?
+         AND block_id IN (SELECT id FROM time_blocks WHERE owner_id = ?)
+         AND block_id IS NOT ?`,
+        taskId, user.id, ownTarget,
+      );
+      if (stale.changes) markChanged(op);
+      if (ownTarget) {
         const before = get('SELECT 1 AS x FROM task_block_links WHERE task_id = ? AND block_id = ?', taskId, blockId);
         run('INSERT OR IGNORE INTO task_block_links (task_id, block_id) VALUES (?, ?)', taskId, blockId);
         if (!before) markChanged(op);
-      } else if (!blockId) {
-        const info = run(
-          `DELETE FROM task_block_links WHERE task_id = ?
-           AND block_id IN (SELECT id FROM time_blocks WHERE owner_id = ?)`,
-          taskId, user.id,
-        );
-        if (info.changes) markChanged(op);
       }
     }
   }
@@ -1324,6 +1383,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       const baseVersion = has(body, 'baseVersion') && Number.isInteger(body.baseVersion) ? body.baseVersion : null;
       const staleBaseVersion = baseVersion !== null && baseVersion > 0 && baseVersion < versionBefore;
       const wsMap = new Map(); // client ref -> workspace row
+      const deletedWsRefs = new Set(); // refs to tombstoned workspaces
       const nestedTeams = [];
 
       // Workspaces
@@ -1334,6 +1394,17 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
           || clientId === 'personal' || clientId === 'me' || clientId === 'private';
         let ws = clientId && (!clientId.startsWith('v5:') || isScopedV5Id(`ws:${user.id}`, clientId))
           ? workspaceById(clientId) : null;
+        if (!ws && !wantsPersonal && clientId
+          && (isDeletedWorkspace(clientId)
+            || isDeletedWorkspace(serverIdFor(`ws:${user.id}`, clientId)))) {
+          // Tombstone wins: this workspace was deleted; a stale/dirty
+          // client copy must never resurrect it. Dependents referencing
+          // it are skipped below via deletedWsRefs/resolveWs.
+          deletedWsRefs.add(clientId);
+          warn(syncCtx, 'workspace_deleted', clientId,
+            'فضای کاری حذف‌شده دوباره ساخته نشد.');
+          continue;
+        }
         if (ws) {
           if (!canAccess(ws, user.id)) throw forbidden('unauthorized_workspace');
           if (wantsPersonal && ws.id !== personal.id) throw forbidden('unauthorized_workspace');
@@ -1379,20 +1450,33 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       }
       const resolveWs = ref => {
         if (typeof ref === 'string' && wsMap.has(ref)) return wsMap.get(ref);
+        if (typeof ref === 'string' && ref
+          && !['personal', 'me', 'private'].includes(ref)
+          && (deletedWsRefs.has(ref) || isDeletedWorkspace(ref)
+            || isDeletedWorkspace(serverIdFor(`ws:${user.id}`, ref)))) {
+          return null; // tombstoned: caller skips the dependent entry
+        }
         return resolveWorkspaceRef(ref, user, personal);
+      };
+      const skipDeletedWs = (entry) => {
+        warn(syncCtx, 'workspace_deleted', entry?.id ?? null,
+          'مورد مربوط به فضای کاری حذف‌شده نادیده گرفته شد.');
       };
 
       // Teams (nested + top-level)
       for (const {ws, team} of nestedTeams) upsertTeam(op, ws, team, user, {sync: true, syncCtx});
       for (const team of arrays.teams) {
         if (!team || typeof team !== 'object') throw bad('invalid_team');
-        upsertTeam(op, resolveWs(pickAlias(team, 'ws', 'workspaceId')), team, user, {sync: true, syncCtx});
+        const teamWs = resolveWs(pickAlias(team, 'ws', 'workspaceId'));
+        if (!teamWs) { skipDeletedWs(team); continue; }
+        upsertTeam(op, teamWs, team, user, {sync: true, syncCtx});
       }
 
       // Projects
       for (const entry of arrays.projects) {
         if (!entry || typeof entry !== 'object') throw bad('invalid_project');
         const ws = resolveWs(pickAlias(entry, 'ws', 'workspaceId'));
+        if (!ws) { skipDeletedWs(entry); continue; }
         const name = cleanName(entry.name, 'invalid_project_name', syncCtx, entry.id ?? null);
         const clientId = cleanId(entry.id);
         let project = findExisting('projects', clientId, [`project:${ws.id}`]);
@@ -1463,6 +1547,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       for (const entry of arrays.blocks) {
         if (!entry || typeof entry !== 'object') throw bad('invalid_block');
         const ws = resolveWs(pickAlias(entry, 'ws', 'workspaceId'));
+        if (!ws) { skipDeletedWs(entry); continue; }
         const title = cleanTitle(entry.title, 'invalid_block_title', syncCtx, entry.id ?? null);
         const clientId = cleanId(entry.id);
         let block = findExisting('time_blocks', clientId, [`block:${user.id}`]);
@@ -1491,6 +1576,9 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
           if (!['personal', 'shared'].includes(v)) throw bad('invalid_visibility');
           visibility = v;
         }
+        // A block can only be shared inside a shared workspace; moving a
+        // shared block into the personal workspace makes it personal.
+        if (ws.kind !== 'shared') visibility = 'personal';
         let projectId = block?.project_id ?? null;
         if (hasAlias(entry, 'project', 'projectId')) {
           projectId = resolveProject(op, pickAlias(entry, 'project', 'projectId'), ws, user,
@@ -1588,9 +1676,14 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
 
       // Tasks
       const taskIdByClientRef = new Map();
+      // Tasks whose payload entry carries an explicit blockId (including
+      // null): that value is authoritative for linking, so the later
+      // block.tasks pass must never re-link or move them.
+      const explicitBlockTaskIds = new Set();
       for (const entry of arrays.tasks) {
         if (!entry || typeof entry !== 'object') throw bad('invalid_task');
         const ws = resolveWs(pickAlias(entry, 'ws', 'workspaceId'));
+        if (!ws) { skipDeletedWs(entry); continue; }
         const clientId = cleanId(entry.id);
         let task = findExisting('tasks', clientId, [`task:${ws.id}`]);
         if (task && !canAccess(workspaceById(task.workspace_id), user.id)) {
@@ -1619,6 +1712,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
           );
           task = get('SELECT * FROM tasks WHERE id = ?', id);
           history(task.id, user.id, 'created');
+          if (onAssignment) onAssignment(task.id, user.id);
           markChanged(op, ws);
         } else {
           const sourceWs = workspaceById(task.workspace_id);
@@ -1645,6 +1739,10 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
           }
           // Other members: shared fields in their payload are ignored; only
           // their own private plan (below) is written.
+          const identityBefore = {
+            assignee_id: task.assignee_id, assignee_name: task.assignee_name,
+            team_id: task.team_id,
+          };
           const changedShared = updateRow(op, 'tasks', task, applied, {ws});
           if (changedShared) {
             if (sourceWs.id !== ws.id) markChanged(op, sourceWs);
@@ -1655,26 +1753,55 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
               history(task.id, user.id, 'assignment_status', applied.assignment_status);
             }
             task = get('SELECT * FROM tasks WHERE id = ?', task.id);
+            // Reassignment (incl. to/from a whole team) notifies the new
+            // assignee(s); title/due edits for the same assignee do not.
+            if (onAssignment && (task.assignee_id !== identityBefore.assignee_id
+              || task.assignee_name !== identityBefore.assignee_name
+              || task.team_id !== identityBefore.team_id)) {
+              onAssignment(task.id, user.id);
+            }
           }
         }
         if (clientId) taskIdByClientRef.set(clientId, task.id);
         taskIdByClientRef.set(task.id, task.id);
+        if (has(entry, 'blockId') && entry.blockId !== undefined) explicitBlockTaskIds.add(task.id);
         writePrivatePlan(op, task.id, entry, user, {dueDate: fields.due_date, syncCtx});
       }
 
-      // Block -> task links from block.tasks (additive; task.blockId is the
-      // authoritative private-planning field, absence here never unlinks).
+      // Block -> task links from block.tasks. task.blockId is the
+      // authoritative private-planning field: a task entry carrying an
+      // explicit blockId (null = unlinked, another id = switched) always
+      // wins over a stale block.tasks list. For tasks without an explicit
+      // blockId in this payload, block.tasks is the owner's link editor:
+      // listed tasks link here, and tasks the caller had linked to this
+      // block but no longer lists are unlinked. Only the caller's own
+      // private plan / explicit links are touched, so another member's
+      // planning against a shared block is never disturbed.
       for (const {entry, block} of blockInputs) {
         if (!Array.isArray(entry.tasks)) continue;
         if (block.owner_id !== user.id) continue;
+        const listed = new Set();
         for (const ref of entry.tasks) {
           if (typeof ref !== 'string') throw bad('invalid_block_tasks');
           const taskId = taskIdByClientRef.get(ref)
             || findExisting('tasks', ref, accessibleWorkspaces(user.id).map(w => `task:${w.id}`))?.id;
           if (!taskId) continue;
+          listed.add(taskId);
+          if (explicitBlockTaskIds.has(taskId)) continue;
           const task = get('SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL', taskId);
           if (!task || !canAccess(workspaceById(task.workspace_id), user.id)) continue;
           writePrivatePlan(op, taskId, {blockId: block.id}, user, {dueDate: task.due_date});
+        }
+        const currentlyLinked = all(
+          `SELECT task_id FROM private_plans WHERE user_id = ? AND block_id = ?
+           UNION SELECT task_id FROM task_block_links WHERE block_id = ?`,
+          user.id, block.id, block.id,
+        ).map(r => r.task_id);
+        for (const taskId of currentlyLinked) {
+          if (listed.has(taskId) || explicitBlockTaskIds.has(taskId)) continue;
+          const task = get('SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL', taskId);
+          if (!task) continue;
+          writePrivatePlan(op, taskId, {blockId: null}, user, {dueDate: task.due_date});
         }
       }
 
@@ -1799,6 +1926,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
         fields.recurrence, fields.status, fields.assignment_status, now, now,
       );
       history(id, user.id, 'created');
+      if (onAssignment) onAssignment(id, user.id);
       markChanged(op, ws);
       writePrivatePlan(op, id, body, user, {dueDate: fields.due_date});
       finishOp(op);
@@ -1853,6 +1981,12 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
         }
       }
       const changed = updateRow(op, 'tasks', task, fields, {ws: targetWs});
+      if (changed && onAssignment && canEditShared
+        && ((fields.assignee_id !== undefined && fields.assignee_id !== task.assignee_id)
+          || (fields.assignee_name !== undefined && fields.assignee_name !== task.assignee_name)
+          || (fields.team_id !== undefined && fields.team_id !== task.team_id))) {
+        onAssignment(task.id, user.id);
+      }
       if (changed) {
         if (targetWs.id !== ws.id) markChanged(op, ws);
         if (fields.status && fields.status !== task.status) {
@@ -1913,6 +2047,9 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       ensurePersonal(user.id);
       const clientId = cleanId(body.id);
       const id = serverIdFor(`ws:${user.id}`, clientId);
+      if (isDeletedWorkspace(id) || (clientId && isDeletedWorkspace(clientId))) {
+        throw new HttpError(409, 'workspace_deleted');
+      }
       let ws = workspaceById(id);
       if (ws) {
         if (!canAccess(ws, user.id)) throw forbidden('unauthorized_workspace');
@@ -1950,6 +2087,13 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       }
       run('DELETE FROM workspace_invitations WHERE workspace_id = ?', ws.id);
       run('DELETE FROM workspace_memberships WHERE workspace_id = ?', ws.id);
+      if (isDeletedWorkspace(ws.id) || tombstoneTable) {
+        run(
+          `INSERT INTO deleted_workspaces (id, owner_user_id, deleted_at) VALUES (?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET deleted_at = excluded.deleted_at`,
+          ws.id, ws.owner_user_id, nowMs(),
+        );
+      }
       run('DELETE FROM workspaces WHERE id = ?', ws.id);
       const op = newOp(user.id); markChanged(op); finishOp(op);
       return {deleted: true, version: syncVersion(user.id)};
@@ -2083,8 +2227,23 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
     };
   }
 
+  function streamSessionValid(sessionId) {
+    try {
+      const row = get(
+        `SELECT s.expires_at, s.revoked_at, d.status AS device_status
+         FROM auth_sessions s JOIN devices d ON d.id = s.device_id
+         WHERE s.id = ?`,
+        sessionId,
+      );
+      return Boolean(row) && !row.revoked_at && row.expires_at > nowMs()
+        && row.device_status === 'active';
+    } catch {
+      return true; // identity tables absent (partial test DBs): do not kill streams
+    }
+  }
+
   // ---- router ------------------------------------------------------------------
-  return async (request, response, ctx = {}) => {
+  const handler = async (request, response, ctx = {}) => {
     const url = ctx.url ?? new URL(request.url, `http://${request.headers?.host || 'localhost'}`);
     const path = url.pathname;
     if (!path.startsWith('/api/v5/') && path !== '/api/v5') return false;
@@ -2113,7 +2272,13 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
           Connection: 'keep-alive',
           'X-Accel-Buffering': 'no',
         });
-        set.add(response);
+        const entry = {
+          res: response,
+          sessionId: user.session?.sessionId || null,
+          deviceId: user.deviceId || null,
+          cleanup: () => {},
+        };
+        set.add(entry);
         // Padding comment flushes intermediate proxy buffers (e.g. a host
         // reverse proxy in front of the docker nginx) so the first event
         // is not held back; named ping events let the client watchdog
@@ -2122,14 +2287,22 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
         response.write(`retry: 3000\nevent: version\ndata: ${JSON.stringify({version: syncVersion(user.id)})}\n\n`);
         const heartbeatMs = Math.max(10, Number(sseHeartbeatMs) || 20000);
         const heartbeat = setInterval(() => {
+          // Re-validate the session on every heartbeat: a stream must not
+          // outlive logout/revocation/expiry even if a close hook was
+          // missed (e.g. revocation from another process).
+          if (entry.sessionId && !streamSessionValid(entry.sessionId)) {
+            entry.cleanup();
+            try { response.end(); } catch {}
+            return;
+          }
           try {
             response.write(`event: ping\ndata: ${JSON.stringify({version: syncVersion(user.id)})}\n\n`);
-          } catch { clearInterval(heartbeat); }
+          } catch { entry.cleanup(); }
         }, heartbeatMs);
         if (heartbeat.unref) heartbeat.unref();
-        const cleanup = () => { clearInterval(heartbeat); set.delete(response); };
-        request.on('close', cleanup);
-        response.on('close', cleanup);
+        entry.cleanup = () => { clearInterval(heartbeat); set.delete(entry); };
+        request.on('close', entry.cleanup);
+        response.on('close', entry.cleanup);
         return true;
       }
       if (rest.length === 1 && rest[0] === 'state') {
@@ -2147,6 +2320,12 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       if (rest.length === 1 && rest[0] === 'sync') {
         if (method !== 'POST') { reply(405, {error: 'method_not_allowed'}); return true; }
         reply(200, syncState(user, await readJsonBody(request, ctx)));
+        if (onSync) {
+          try {
+            const pending = onSync(user.id);
+            if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+          } catch { /* calendar sync must never fail state sync */ }
+        }
         return true;
       }
       if (rest[0] === 'tasks' && rest.length === 1) {
@@ -2218,4 +2397,8 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       return true;
     }
   };
+  // Controls for app.js auth/membership routes (see notifyUsers above).
+  handler.notifyUsers = notifyUsers;
+  handler.closeStreams = closeStreams;
+  return handler;
 }

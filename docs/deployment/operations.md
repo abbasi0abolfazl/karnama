@@ -15,8 +15,9 @@
 - Never expose `backend:8080` directly. Always terminate TLS via a trusted reverse proxy (Caddy/Nginx) forwarding `X-Real-IP` and `X-Forwarded-Proto` to `127.0.0.1:8080`.
 - `APP_ORIGIN` in `.env` must match the exact public HTTPS origin.
 - Auth rate limiting protects `/workspace/bootstrap` (20/5m), `/workspace/invitations/redeem` (30/5m), and `/workspace/devices/pair/redeem` (100/5m) using `X-Real-IP` / rightmost non-proxy `X-Forwarded-For` hop when `TRUST_PROXY=true`.
+- Legacy `/team/*` API is **disabled by default**: every `/team/*` route returns `403 legacy_team_disabled` and legacy bearer tokens are rejected everywhere. V5 never calls it (notifications use `/api/v5/notifications/*`). Set `LEGACY_TEAM_ENABLED=true` in `.env` only if `/legacy` clients must keep working — the old team invite codes are permanent and cannot be revoked, so treat enabling it as reopening that surface; the backend logs a warning at startup while it is on.
 - Keep `.env` permissions `chmod 600 .env`; never commit `.env`, `.sqlite`, or backup files to Git.
 
 ## Optional Integrations
-- **Web Push (VAPID):** Set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` in `.env` and restart `backend`. Works independently without Google or Gemini.
+- **Web Push (VAPID):** Set ALL of `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` in `.env` and restart `backend`. Generate the pair once (`npx web-push generate-vapid-keys`), keep the same pair across deployments, and use a real contact for the subject (e.g. `mailto:you@example.com`). A partial trio fails loud: startup warning, `503` on `/key` and `/api/v5/notifications/key`, and «اعلان روی سرور پیکربندی نشده است» in Settings. Users enable per device in Settings (desktop Chrome, Android, installed iOS PWA); task reminders fire at the private reminder time, habit reminders daily, assignment pushes on create/reassign. Missed notifications send late within 2h, then drop with a log line. Works independently without Google or Gemini.
 - **Google Calendar / Gemini:** Leave blank to disable cleanly. Core functionality has zero dependency on either.

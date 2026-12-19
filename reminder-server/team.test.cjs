@@ -90,6 +90,8 @@ function loadWorker({fetchImpl, env: extraEnv = {}} = {}) {
     VAPID_PUBLIC_KEY: 'B' + 'A'.repeat(86),
     VAPID_PRIVATE_KEY: 'C'.repeat(43),
     DB: db,
+    // Legacy /team/* is opt-in since wave 2.6; this suite exercises it.
+    LEGACY_TEAM_ENABLED: 'true',
     ...extraEnv,
   };
 
@@ -119,6 +121,24 @@ test('CORS preflight includes PATCH and POST methods', async () => {
   const methods = res.headers.get('Access-Control-Allow-Methods') || '';
   for (const m of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) {
     assert.match(methods, new RegExp(`\\b${m}\\b`));
+  }
+});
+
+test('legacy /team/* is 403 legacy_team_disabled unless LEGACY_TEAM_ENABLED=true (worker)', async () => {
+  for (const env of [{LEGACY_TEAM_ENABLED: 'false'}, {LEGACY_TEAM_ENABLED: undefined}]) {
+    const {api} = loadWorker({env});
+    for (const [route, method, body] of [
+      ['/team/auth', 'POST', {displayName: 'عباسی'}],
+      ['/team/me', 'GET', undefined],
+      ['/team/teams', 'POST', {name: 'AI'}],
+      ['/team/join', 'POST', {inviteCode: 'ABCD1234'}],
+      ['/team/delegations', 'GET', undefined],
+      ['/team/invite/ABCD1234', 'GET', undefined],
+    ]) {
+      const res = await api(route, {method, body});
+      assert.equal(res.status, 403, `${method} ${route}`);
+      assert.equal(res.data.error, 'legacy_team_disabled', `${method} ${route}`);
+    }
   }
 });
 

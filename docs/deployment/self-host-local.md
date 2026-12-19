@@ -21,12 +21,24 @@ redesign and deployment review are done.
 
 ### Google Calendar (optional)
 - Set APP_ORIGIN to the exact HTTPS public origin of the private app (local testing may use an authorized loopback callback).
+  It must be a bare origin (`https://karnama.example.com`, no path); a trailing slash is
+  normalized, and a malformed value logs a startup warning and disables Google Calendar
+  (the server still starts; Origin checks fail closed until it is fixed).
 - Create a Google OAuth web client and enable Google Calendar API. Add the exact
   redirect URI: APP_ORIGIN + /calendar/google/callback.
 - Populate GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, CALENDAR_ENCRYPTION_KEY and GOOGLE_STATE_SECRET.
   Generate **independent** high-entropy secrets of at least 32 characters for the two latter variables;
   retain them across restarts and backups. Do not put them in the repository.
-- Restart the private instance, connect in Settings, then sync. A timed, unfinished task
+  If any of the four is missing/short, Settings honestly shows that Google Calendar is
+  not connected to the new version yet; there is no local on/off switch.
+- Restart the private instance and connect in Settings (تقویم گوگل). V5 sync is one-way
+  Karnama -> Google: your own time blocks (personal and shared blocks you created,
+  including recurrence) go to a dedicated app-owned calendar named `chika`; edits patch
+  the mapped event and deletions propagate. Sync runs on connect, after each V5 state
+  sync, and via «همگام‌سازی اکنون» in Settings. Reconnecting the same Google account
+  reuses the calendar and event map, so it creates no duplicates. Other members'
+  blocks and your private task planning are never sent.
+- Legacy behaviour is unchanged: a timed, unfinished legacy task
   is an event in the app-owned chika calendar with 15- and 5-minute popups.
   An undated task is not exported; a date-only task is all-day without a timed alarm.
   Completed non-recurring tasks have no reminders. Recurring series keep future reminders.

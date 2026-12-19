@@ -165,7 +165,9 @@ export function createInvitation(db, { workspaceId, actorUserId, expiresInMs = D
     'INSERT INTO workspace_invitations (id, workspace_id, token_hash, created_by, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)'
   ).run(id, workspaceId, hashToken(token), actorUserId, expiresAt, now);
   audit(db, { workspaceId, actorUserId, eventType: 'invitation_created', targetId: id, now });
-  return { status: 201, invitation: { id, workspaceId, expiresAt }, token };
+  const notifyUserIds = workspaceMemberIds(db, workspaceId);
+  bumpSyncVersions(db, notifyUserIds, now);
+  return { status: 201, invitation: { id, workspaceId, expiresAt }, token, notifyUserIds };
 }
 
 function ownsSharedWorkspace(db, workspaceId, actorUserId) {
@@ -207,7 +209,9 @@ export function revokeInvitation(db, { actorUserId, invitationId }) {
   ).run(now, invitationId);
   if (info.changes === 0) return { status: 404, error: 'invitation_not_found' };
   audit(db, { workspaceId: inv.workspace_id, actorUserId, eventType: 'invitation_revoked', targetId: invitationId, now });
-  return { status: 200, ok: true };
+  const notifyUserIds = workspaceMemberIds(db, inv.workspace_id);
+  bumpSyncVersions(db, notifyUserIds, now);
+  return { status: 200, ok: true, notifyUserIds };
 }
 
 export function invitationInfo(db, { token }) {
@@ -266,9 +270,13 @@ export function redeemInvitation(db, { token, displayName, deviceName = 'مرو�
     ).run(inv.workspace_id, userId, 'member', 'active', now);
     const cred = createDeviceAndSession(db, { userId, deviceName: String(deviceName || 'مرورگر جدید').trim(), now });
     audit(db, { workspaceId: inv.workspace_id, actorUserId: userId, eventType: 'invitation_redeemed', targetId: inv.id, now });
+    // Existing members learn about the new member live, not on next pull.
+    const notifyUserIds = workspaceMemberIds(db, inv.workspace_id);
+    bumpSyncVersions(db, notifyUserIds, now);
     db.exec('COMMIT');
     return {
       status: 201,
+      notifyUserIds,
       user: { id: userId, displayName: name, role: 'member', workspaceId: inv.workspace_id },
       device: { id: cred.deviceId, displayName: String(deviceName || 'مرورگر جدید').trim() },
       sessionToken: cred.sessionToken,
@@ -355,20 +363,128 @@ export function verifyCsrf(request, session) {
   return safeEqualStr(hashToken(header), session.csrfTokenHash) || safeEqualStr(header, session.csrfToken);
 }
 
+// Pairing codes: 12 Crockford-base32 chars = 60 bits of entropy (the old
+// 8-hex code was 32 bits), displayed grouped XXXX-XXXX-XXXX. Only the
+// hash of the normalized (ungrouped) code is stored. Issuing a new code
+// invalidates every previous unused code for the user, so at most one
+// code is ever live per account.
+const PAIRING_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+export const PAIRING_CODE_LENGTH = 12;
+
+export function normalizePairingCode(code) {
+  return String(code || '')
+    .toUpperCase()
+    .replace(/[^0-9A-Z]/g, '')
+    .replace(/O/g, '0')
+    .replace(/[IL]/g, '1');
+}
+
 export function createPairingRequest(db, { userId, authorizingDeviceId, deviceName = 'دستگاه جدید' }) {
   const now = Date.now();
   const id = randomUUID();
-  const code = randomBytes(4).toString('hex').toUpperCase();
+  const bytes = randomBytes(PAIRING_CODE_LENGTH);
+  let raw = '';
+  // 256 is a multiple of 32, so masking is unbiased.
+  for (let i = 0; i < PAIRING_CODE_LENGTH; i++) raw += PAIRING_ALPHABET[bytes[i] & 31];
+  const code = raw.match(/.{4}/g).join('-');
   const expiresAt = now + PAIRING_TTL_MS;
-  db.prepare(
-    'INSERT INTO device_pairing_requests (id, user_id, code_hash, device_name, expires_at, created_at, authorized_at, authorized_device_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-  ).run(id, userId, hashToken(code), String(deviceName || 'دستگاه جدید').trim(), expiresAt, now, now, authorizingDeviceId);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // A fresh code kills every older unused one for this user.
+    db.prepare('DELETE FROM device_pairing_requests WHERE user_id = ? AND redeemed_at IS NULL')
+      .run(userId);
+    // The owner asking for a new code also clears their account attempt
+    // budget, so failed guesses cannot lock the owner out indefinitely.
+    ensurePairingAttemptsTable(db);
+    db.prepare('DELETE FROM pairing_attempts WHERE bucket = ?').run(`account:${userId}`);
+    db.prepare(
+      'INSERT INTO device_pairing_requests (id, user_id, code_hash, device_name, expires_at, created_at, authorized_at, authorized_device_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(id, userId, hashToken(raw), String(deviceName || 'دستگاه جدید').trim(), expiresAt, now, now, authorizingDeviceId);
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
   return { status: 201, pairing: { id, code, expiresAt } };
+}
+
+// Which account a presented code belongs to (any state), for attributing
+// failed attempts to the per-account budget. Null for unknown codes:
+// guessing never identifies an account, so those count per-IP only.
+export function pairingAccountForCode(db, code) {
+  const normalized = normalizePairingCode(code);
+  if (normalized.length !== PAIRING_CODE_LENGTH) return null;
+  const row = db.prepare('SELECT user_id FROM device_pairing_requests WHERE code_hash = ?')
+    .get(hashToken(normalized));
+  return row?.user_id || null;
+}
+
+// --- Pairing attempt budget (per IP + per account, fixed window) -----------
+const pairingAttemptsReady = new WeakSet();
+function ensurePairingAttemptsTable(db) {
+  if (pairingAttemptsReady.has(db)) return;
+  db.exec(`CREATE TABLE IF NOT EXISTS pairing_attempts (
+    bucket TEXT PRIMARY KEY,
+    window_start INTEGER NOT NULL,
+    failures INTEGER NOT NULL DEFAULT 0
+  )`);
+  pairingAttemptsReady.add(db);
+}
+
+function pairingBuckets({ ip, accountId }) {
+  const buckets = [];
+  if (ip) buckets.push(`ip:${ip}`);
+  if (accountId) buckets.push(`account:${accountId}`);
+  return buckets;
+}
+
+export function checkPairingBudget(db, { ip, accountId, limit = 10, windowMs = 900_000, now = Date.now() }) {
+  ensurePairingAttemptsTable(db);
+  const max = Math.max(1, Number(limit) || 10);
+  const window = Math.max(1000, Number(windowMs) || 900_000);
+  for (const bucket of pairingBuckets({ ip, accountId })) {
+    const row = db.prepare('SELECT window_start, failures FROM pairing_attempts WHERE bucket = ?')
+      .get(bucket);
+    if (!row || now - row.window_start >= window) continue;
+    if (row.failures >= max) {
+      return { ok: false, retryAfter: Math.max(1, Math.ceil((row.window_start + window - now) / 1000)) };
+    }
+  }
+  return { ok: true };
+}
+
+export function recordPairingFailure(db, { ip, accountId, windowMs = 900_000, now = Date.now() }) {
+  ensurePairingAttemptsTable(db);
+  const window = Math.max(1000, Number(windowMs) || 900_000);
+  for (const bucket of pairingBuckets({ ip, accountId })) {
+    const row = db.prepare('SELECT window_start, failures FROM pairing_attempts WHERE bucket = ?')
+      .get(bucket);
+    if (!row || now - row.window_start >= window) {
+      db.prepare(
+        `INSERT INTO pairing_attempts (bucket, window_start, failures) VALUES (?, ?, 1)
+         ON CONFLICT(bucket) DO UPDATE SET window_start = excluded.window_start, failures = 1`
+      ).run(bucket, now);
+    } else {
+      db.prepare('UPDATE pairing_attempts SET failures = failures + 1 WHERE bucket = ?')
+        .run(bucket);
+    }
+  }
+}
+
+export function clearPairingAttempts(db, { ip, accountId }) {
+  ensurePairingAttemptsTable(db);
+  for (const bucket of pairingBuckets({ ip, accountId })) {
+    db.prepare('DELETE FROM pairing_attempts WHERE bucket = ?').run(bucket);
+  }
 }
 
 export function authorizeAndRedeemPairing(db, { code, deviceName = 'دستگاه جفت‌شده' }) {
   const now = Date.now();
-  const codeHash = hashToken(String(code || '').trim().toUpperCase());
+  const normalized = normalizePairingCode(code);
+  if (normalized.length !== PAIRING_CODE_LENGTH) {
+    return { status: 400, error: 'invalid_or_expired_pairing' };
+  }
+  const codeHash = hashToken(normalized);
   db.exec('BEGIN IMMEDIATE');
   try {
     const req = db.prepare(
@@ -376,7 +492,7 @@ export function authorizeAndRedeemPairing(db, { code, deviceName = 'دستگاه
     ).get(codeHash);
     if (!req || req.redeemed_at || req.expires_at <= now) {
       db.exec('ROLLBACK');
-      return { status: 400, error: 'invalid_or_expired_pairing' };
+      return { status: 400, error: 'invalid_or_expired_pairing', accountUserId: req?.user_id || null };
     }
     const upd = db.prepare(
       'UPDATE device_pairing_requests SET redeemed_at = ? WHERE id = ? AND redeemed_at IS NULL AND expires_at > ?'
@@ -388,9 +504,12 @@ export function authorizeAndRedeemPairing(db, { code, deviceName = 'دستگاه
     const userId = req.user_id;
     const cred = createDeviceAndSession(db, { userId, deviceName: String(deviceName || 'دستگاه جفت‌شده').trim(), now });
     audit(db, { actorUserId: userId, eventType: 'device_paired', targetId: cred.deviceId, now });
+    bumpSyncVersions(db, [userId], now);
     db.exec('COMMIT');
     return {
       status: 201,
+      userId,
+      notifyUserIds: [userId],
       device: { id: cred.deviceId, displayName: String(deviceName || 'دستگاه جفت‌شده').trim() },
       sessionToken: cred.sessionToken,
       csrfToken: cred.csrfToken,
@@ -416,8 +535,9 @@ export function revokeDevice(db, { actorUserId, actorRole, workspaceId, deviceId
     db.prepare('DELETE FROM device_pairing_requests WHERE authorized_device_id = ? AND redeemed_at IS NULL').run(deviceId);
     db.prepare('DELETE FROM push_devices WHERE device_id = ?').run(deviceId);
     audit(db, { workspaceId, actorUserId, eventType: 'device_revoked', targetId: deviceId, now });
+    bumpSyncVersions(db, [dev.user_id], now);
     db.exec('COMMIT');
-    return { status: 200, ok: true };
+    return { status: 200, ok: true, notifyUserIds: [dev.user_id], revokedDeviceId: deviceId, revokedUserId: dev.user_id };
   } catch (err) {
     try { db.exec('ROLLBACK'); } catch {}
     throw err;
@@ -464,8 +584,10 @@ export function revokeMember(db, { actorUserId, workspaceId, targetUserId }) {
     db.prepare('DELETE FROM push_devices WHERE user_id = ?').run(targetUserId);
     db.prepare('DELETE FROM calendar_oauth_states WHERE user_id = ?').run(targetUserId);
     audit(db, { workspaceId, actorUserId, eventType: 'member_revoked', targetId: targetUserId, now });
+    const notifyUserIds = [...workspaceMemberIds(db, workspaceId), targetUserId];
+    bumpSyncVersions(db, notifyUserIds, now);
     db.exec('COMMIT');
-    return { status: 200, ok: true };
+    return { status: 200, ok: true, notifyUserIds, revokedUserId: targetUserId };
   } catch (err) {
     try { db.exec('ROLLBACK'); } catch {}
     throw err;
@@ -508,8 +630,9 @@ export function generateRecoveryCode(db, { userId }) {
     .run(hashToken(raw), userId);
   if (info.changes === 0) return { status: 404, error: 'user_not_found' };
   audit(db, { actorUserId: userId, eventType: 'recovery_code_generated', targetId: userId, now });
+  bumpSyncVersions(db, [userId], now);
   // Shown once; only the hash is kept.
-  return { status: 200, recoveryCode };
+  return { status: 200, recoveryCode, notifyUserIds: [userId] };
 }
 
 export function redeemRecoveryCode(db, { code, deviceName = 'دستگاه بازیابی' }) {
@@ -556,6 +679,7 @@ export function redeemRecoveryCode(db, { code, deviceName = 'دستگاه باز
     const name = String(deviceName || 'دستگاه بازیابی').trim() || 'دستگاه بازیابی';
     const cred = createDeviceAndSession(db, { userId: user.id, deviceName: name, now });
     audit(db, { actorUserId: user.id, eventType: 'recovery_code_redeemed', targetId: cred.deviceId, now });
+    bumpSyncVersions(db, [user.id], now);
     db.exec('COMMIT');
     // Same shape as invite redeem. Role/workspace prefer the personal
     // workspace the user owns, else their oldest active membership.
@@ -564,6 +688,7 @@ export function redeemRecoveryCode(db, { code, deviceName = 'دستگاه باز
       : activeMemberships[0];
     return {
       status: 201,
+      notifyUserIds: [user.id],
       user: { id: user.id, displayName: user.display_name, role: primary.role, workspaceId: primary.workspace_id },
       device: { id: cred.deviceId, displayName: name },
       sessionToken: cred.sessionToken,
@@ -586,9 +711,9 @@ export function redeemRecoveryCode(db, { code, deviceName = 'دستگاه باز
 // ---------------------------------------------------------------------------
 
 // Mirror of v5.js bumpVersions() without the SSE push (the subscriber map
-// lives in the v5 handler closure and is not reachable from here). The
-// bumped version still reaches clients via the SSE heartbeat version ping
-// and the next state pull.
+// lives in the v5 handler closure). Callers return the bumped user ids as
+// notifyUserIds and app.js pushes them through v5Handler.notifyUsers so
+// clients pull immediately; the bump itself commits with the change.
 function bumpSyncVersions(db, userIds, now) {
   for (const id of new Set(userIds)) {
     db.prepare(
@@ -596,6 +721,17 @@ function bumpSyncVersions(db, userIds, now) {
        ON CONFLICT(user_id) DO UPDATE SET version = version + 1, updated_at = excluded.updated_at`
     ).run(id, now);
   }
+}
+
+// Active members plus the workspace owner (who may have no membership
+// row): everyone whose client must learn about a membership/invite change.
+function workspaceMemberIds(db, workspaceId) {
+  const ws = db.prepare('SELECT owner_user_id FROM workspaces WHERE id = ?').get(workspaceId);
+  const ids = db.prepare(
+    "SELECT user_id FROM workspace_memberships WHERE workspace_id = ? AND status = 'active'"
+  ).all(workspaceId).map(r => r.user_id);
+  if (ws) ids.push(ws.owner_user_id);
+  return [...new Set(ids)];
 }
 
 function workspaceAccess(db, workspaceId, userId) {
@@ -693,9 +829,10 @@ export function removeWorkspaceMember(db, { workspaceId, actorUserId, targetUser
     const remaining = db.prepare(
       "SELECT user_id FROM workspace_memberships WHERE workspace_id = ? AND status = 'active'"
     ).all(workspaceId).map(r => r.user_id);
-    bumpSyncVersions(db, [...remaining, ws.owner_user_id, targetUserId], now);
+    const notifyUserIds = [...new Set([...remaining, ws.owner_user_id, targetUserId])];
+    bumpSyncVersions(db, notifyUserIds, now);
     db.exec('COMMIT');
-    return { status: 200, ok: true };
+    return { status: 200, ok: true, notifyUserIds, removedUserId: targetUserId };
   } catch (err) {
     try { db.exec('ROLLBACK'); } catch {}
     throw err;

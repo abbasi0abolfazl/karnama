@@ -211,7 +211,7 @@ test('SEC4/5: fragment links, immediate URL clear, locked auth dialog, 401 reset
   assert.ok(app.includes("'/#pair='"), 'pair link uses fragment');
   assert.ok(!app.includes("'/?invite='") && !app.includes("'/?pair='"), 'no query-string tokens');
   assert.ok(app.includes('location.hash'), 'landing reads fragment');
-  assert.ok(app.includes('landingParams();\nrender();'), 'landing captured+cleared at startup');
+  assert.ok(app.includes('landingParams();\napplyLandingView();\nrender();'), 'landing captured+cleared at startup');
   assert.ok(app.includes('authDialogLocked'), 'auth dialog lock exists');
   assert.ok(app.includes('if(authDialogLocked&&!force)return;'), 'close blocked while locked');
   assert.ok(app.includes("resetInMemorySession();\n      setSync('نشست منقضی شده"), 'syncNow 401 resets session');

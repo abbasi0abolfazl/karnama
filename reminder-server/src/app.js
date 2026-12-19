@@ -3,6 +3,8 @@ import {createTeamPush} from './reminders/team-push.js';
 import {createCalendarService} from './calendar.js';
 import {formatDelegation, DELEGATION_SELECT, parseValidDate, parseValidTime, parseValidSlot, resolveTeamProject, validateSenderPatchFields, RECIPIENT_FORBIDDEN_FIELDS} from './team-contract.js';
 import {saveReminderSchedule, scheduleStatus, validSubscription} from './reminders/scheduler.js';
+import {createPushSender, vapidStatus, vapidWarning} from './reminders/push.js';
+import {queueAssignmentNotifications} from './reminders/v5-notifications.js';
 import {createV5Handler} from './v5.js';
 import {
   isWorkspaceBootstrapped,
@@ -18,6 +20,10 @@ import {
   clearSessionCookieHeader,
   createPairingRequest,
   authorizeAndRedeemPairing,
+  pairingAccountForCode,
+  checkPairingBudget,
+  recordPairingFailure,
+  clearPairingAttempts,
   revokeDevice,
   revokeMember,
   generateRecoveryCode,
@@ -56,9 +62,32 @@ async function readJsonBody(request, maxBytes = 16_384) {
 
 export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
   const push = createTeamPush(db,config,pushImpl);
+  const pushSender = createPushSender(db,config,{send:pushImpl});
+  // Partial VAPID config is a misconfiguration: say so at startup
+  // instead of silently swallowing every notification.
+  const partialVapid = vapidWarning(config);
+  if (partialVapid && !pushImpl) console.warn(`[karnama] ${partialVapid}`);
+  if (config.legacyTeamEnabled === true) {
+    console.warn('[karnama] WARNING: LEGACY_TEAM_ENABLED=true — legacy /team/* routes '
+      + '(permanent invite codes, bearer-token auth) are reachable. '
+      + 'Unset it unless /legacy clients still need them.');
+  }
   const notify = (d,type,to) => push([to],{type,id:d.id,batchId:d.batchId,fromName:d.fromName,toName:d.toName,title:d.title,teamName:d.teamName}).catch(()=>{});
   const calendar = createCalendarService({db,config,fetchImpl});
-  const v5Handler = createV5Handler({db, sseHeartbeatMs: config.sseHeartbeatMs});
+  const v5Handler = createV5Handler({
+    db,
+    sseHeartbeatMs: config.sseHeartbeatMs,
+    onAssignment: (taskId, actorId) => queueAssignmentNotifications(db, taskId, actorId),
+    // One-way V5 blocks -> Google Calendar after each committed sync;
+    // no-op when calendar is unconfigured or the user is not connected.
+    onSync: userId => calendar.syncUser(userId),
+  });
+  // Auth/membership changes bump sync versions inside auth.js; push the
+  // new versions over SSE immediately so members see invite/membership
+  // changes live instead of on the 60s safety pull.
+  const notifyAuthChange = res => {
+    if (res?.notifyUserIds?.length) v5Handler.notifyUsers(res.notifyUserIds);
+  };
   const aiRateLimits = new Map();
   const authRateLimits = new Map();
   const isTrustedProxyAddr = addr => {
@@ -224,6 +253,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
         deviceName: parsed.data?.deviceName,
       });
       if (res.error) return reply(res.status, { error: res.error });
+      notifyAuthChange(res);
       response.setHeader('Set-Cookie', sessionCookieHeader(res.sessionToken, { secure: isHttps }));
       return reply(201, { user: res.user, device: res.device, csrfToken: res.csrfToken });
     }
@@ -232,9 +262,31 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       if (!rl.ok) { response.setHeader('Retry-After', String(rl.retryAfter)); return reply(429, { error: 'rate_limited' }); }
       const parsed = await readJsonBody(request, 4096);
       if (!parsed.ok) return reply(parsed.status, { error: parsed.error });
-      if (!/^[A-Fa-f0-9]{8}$/.test(parsed.data?.code || '')) return reply(400, { error: 'invalid_or_expired_pairing' });
-      const res = authorizeAndRedeemPairing(db, { code: parsed.data.code, deviceName: parsed.data?.deviceName });
-      if (res.error) return reply(res.status, { error: res.error });
+      // Global attempt budget: failed redemptions count per IP and per
+      // account (when the presented code belongs to one); exhausting
+      // either locks redemption until the window ends, even for the
+      // correct code. The coarse per-IP rate limit above stays as an
+      // outer bound on total attempts.
+      const pairIp = clientKey(request);
+      const pairAccountId = pairingAccountForCode(db, parsed.data?.code);
+      const budget = checkPairingBudget(db, {
+        ip: pairIp, accountId: pairAccountId,
+        limit: config.pairAttemptLimit, windowMs: config.pairAttemptWindowMs,
+      });
+      if (!budget.ok) {
+        response.setHeader('Retry-After', String(budget.retryAfter));
+        return reply(429, { error: 'pairing_locked', retryAfter: budget.retryAfter });
+      }
+      const res = authorizeAndRedeemPairing(db, { code: parsed.data?.code, deviceName: parsed.data?.deviceName });
+      if (res.error) {
+        recordPairingFailure(db, {
+          ip: pairIp, accountId: pairAccountId || res.accountUserId,
+          windowMs: config.pairAttemptWindowMs,
+        });
+        return reply(res.status, { error: res.error });
+      }
+      clearPairingAttempts(db, { ip: pairIp, accountId: res.userId });
+      notifyAuthChange(res);
       response.setHeader('Set-Cookie', sessionCookieHeader(res.sessionToken, { secure: isHttps }));
       return reply(201, { device: res.device, csrfToken: res.csrfToken });
     }
@@ -246,6 +298,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       if (!parsed.ok) return reply(parsed.status, { error: parsed.error });
       const res = redeemRecoveryCode(db, { code: parsed.data?.code, deviceName: parsed.data?.deviceName });
       if (res.error) return reply(res.status, { error: res.error });
+      notifyAuthChange(res);
       response.setHeader('Set-Cookie', sessionCookieHeader(res.sessionToken, { secure: isHttps }));
       return reply(201, { user: res.user, device: res.device, csrfToken: res.csrfToken });
     }
@@ -256,7 +309,81 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       const user = authUser(request);
       if (!user || !user.session) return reply(401, { error: 'unauthorized' });
       const res = generateRecoveryCode(db, { userId: user.id });
+      if (!res.error) notifyAuthChange(res);
       return reply(res.status, res.error ? { error: res.error } : { recoveryCode: res.recoveryCode });
+    }
+    if (path.startsWith('/api/v5/notifications/')) {
+      const user = authUser(request);
+      if (!user || !user.session) return reply(401, {error: 'unauthorized'});
+      if (!verifyCsrf(request, user.session)) return reply(403, {error: 'csrf_invalid'});
+      const vapid = vapidStatus(config);
+      if (path === '/api/v5/notifications/status' && request.method === 'GET') {
+        const devices = pushSender.devicesForUser(user.id);
+        return reply(200, {
+          configured: vapid.configured,
+          partial: vapid.partial,
+          subscribed: devices.some(d => d.device_id === user.deviceId),
+          deviceCount: devices.length,
+        });
+      }
+      if (path === '/api/v5/notifications/key' && request.method === 'GET') {
+        // Fail loud: any incomplete VAPID trio is a 503, never a key
+        // the browser would subscribe with only to never receive push.
+        if (!vapid.configured) return reply(503, {error: 'push_not_configured', missing: vapid.missing});
+        return reply(200, {publicKey: config.vapidPublicKey});
+      }
+      if (path === '/api/v5/notifications/subscription' && request.method === 'POST') {
+        const parsed = await readJsonBody(request, 8192);
+        if (!parsed.ok) return reply(parsed.status, {error: 'invalid_json'});
+        // A subscription is always registered for the session user +
+        // device; naming someone else is rejected, never honored.
+        if ((parsed.data?.userId && parsed.data.userId !== user.id)
+          || (parsed.data?.deviceId && parsed.data.deviceId !== user.deviceId)) {
+          return reply(403, {error: 'subscription_owner_mismatch'});
+        }
+        if (!vapid.configured && !pushImpl) {
+          return reply(503, {error: 'push_not_configured', missing: vapid.missing});
+        }
+        const sub = parsed.data?.subscription;
+        if (!validSubscription(sub)) return reply(400, {error: 'invalid_subscription'});
+        const id = sha256Hex(sub.endpoint);
+        const existing = db.prepare('SELECT user_id FROM push_devices WHERE id = ?').get(id);
+        if (existing && existing.user_id !== user.id) return reply(409, {error: 'push_device_in_use'});
+        db.prepare('INSERT OR REPLACE INTO push_devices (id, user_id, subscription_json, updated_at, device_id) VALUES (?, ?, ?, ?, ?)')
+          .run(id, user.id, JSON.stringify(sub), new Date().toISOString(), user.deviceId || null);
+        return reply(200, {ok: true, subscribed: true});
+      }
+      if (path === '/api/v5/notifications/subscription' && request.method === 'DELETE') {
+        const parsed = await readJsonBody(request, 4096);
+        if (!parsed.ok) return reply(parsed.status, {error: 'invalid_json'});
+        const endpoint = parsed.data?.endpoint;
+        if (typeof endpoint === 'string' && endpoint) {
+          db.prepare('DELETE FROM push_devices WHERE id = ? AND user_id = ? AND device_id = ?')
+            .run(sha256Hex(endpoint), user.id, user.deviceId || null);
+        } else {
+          db.prepare('DELETE FROM push_devices WHERE user_id = ? AND device_id = ?')
+            .run(user.id, user.deviceId || null);
+        }
+        return reply(200, {ok: true, subscribed: false});
+      }
+      if (path === '/api/v5/notifications/test' && request.method === 'POST') {
+        if (!vapid.configured && !pushImpl) {
+          return reply(503, {error: 'push_not_configured', missing: vapid.missing});
+        }
+        const res = await pushSender.sendToUser(user.id, {
+          type: 'v5-test',
+          title: 'اعلان آزمایشی کارنامه',
+          url: '/#view=settings',
+        }, {deviceId: user.deviceId || null, options: {TTL: 300}});
+        if (!res.devices) return reply(409, {error: 'no_subscription'});
+        if (!res.sent) {
+          return reply(res.gone === res.devices ? 410 : 502, {
+            error: res.gone === res.devices ? 'subscription_gone' : 'push_send_failed',
+          });
+        }
+        return reply(200, {ok: true, sent: res.sent});
+      }
+      return reply(404, {error: 'not_found'});
     }
     if (path === '/api/v5' || path.startsWith('/api/v5/')) {
       const user = authUser(request);
@@ -270,6 +397,8 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       if (!verifyCsrf(request, user.session)) return reply(403, { error: 'csrf_invalid' });
       if (path === '/workspace/logout' && request.method === 'POST') {
         db.prepare('UPDATE auth_sessions SET revoked_at = ? WHERE id = ?').run(Date.now(), user.session.sessionId);
+        v5Handler.notifyUsers([user.id], {bump: true});
+        v5Handler.closeStreams({sessionId: user.session.sessionId});
         response.setHeader('Set-Cookie', clearSessionCookieHeader({ secure: isHttps }));
         return reply(200, { ok: true });
       }
@@ -277,6 +406,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
         const parsed = await readJsonBody(request, 4096);
         if (!parsed.ok) return reply(parsed.status, { error: parsed.error });
         const res = createInvitation(db, { workspaceId: parsed.data?.workspaceId || user.workspaceId, actorUserId: user.id, expiresInMs: parsed.data?.expiresInMs });
+        if (!res.error) notifyAuthChange(res);
         return reply(res.status, res.error ? { error: res.error } : { invitation: res.invitation, token: res.token });
       }
       if (path === '/workspace/invitations' && request.method === 'GET') {
@@ -286,6 +416,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       const invDel = /^\/workspace\/invitations\/([^/]+)$/.exec(path);
       if (invDel && request.method === 'DELETE') {
         const res = revokeInvitation(db, { actorUserId: user.id, invitationId: decodeURIComponent(invDel[1]) });
+        if (!res.error) notifyAuthChange(res);
         return reply(res.status, res.error ? { error: res.error } : { ok: true });
       }
       if (path === '/workspace/devices' && request.method === 'GET') {
@@ -301,6 +432,10 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       const devDel = /^\/workspace\/devices\/([^/]+)$/.exec(path);
       if (devDel && request.method === 'DELETE') {
         const res = revokeDevice(db, { actorUserId: user.id, actorRole: user.role, workspaceId: user.workspaceId, deviceId: decodeURIComponent(devDel[1]) });
+        if (!res.error) {
+          notifyAuthChange(res);
+          v5Handler.closeStreams({deviceId: res.revokedDeviceId});
+        }
         return reply(res.status, res.error ? { error: res.error } : { ok: true });
       }
       if (path === '/workspace/members' && request.method === 'GET') {
@@ -321,11 +456,22 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
         if (!workspaceId) return reply(400, { error: 'workspace_id_required' });
         if (!targetUserId) return reply(400, { error: 'user_id_required' });
         const res = removeWorkspaceMember(db, { workspaceId, actorUserId: user.id, targetUserId });
+        if (!res.error) {
+          notifyAuthChange(res);
+          // Removed user's streams end after the version event; if they
+          // still hold another membership, EventSource reconnects and
+          // re-authenticates against the remaining workspaces.
+          v5Handler.closeStreams({userId: res.removedUserId});
+        }
         return reply(res.status, res.error ? { error: res.error } : { ok: true });
       }
       const memDel = /^\/workspace\/members\/([^/]+)$/.exec(path);
       if (memDel && request.method === 'DELETE') {
         const res = revokeMember(db, { actorUserId: user.id, workspaceId: user.workspaceId, targetUserId: decodeURIComponent(memDel[1]) });
+        if (!res.error) {
+          notifyAuthChange(res);
+          v5Handler.closeStreams({userId: res.revokedUserId});
+        }
         return reply(res.status, res.error ? { error: res.error } : { ok: true });
       }
       return reply(404, { error: 'not_found' });
@@ -339,7 +485,10 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
     }
 
     if (path === '/key' && request.method === 'GET') {
-      return config.vapidPublicKey ? reply(200, {publicKey: config.vapidPublicKey}) : reply(503);
+      const vapid = vapidStatus(config);
+      return vapid.configured
+        ? reply(200, {publicKey: config.vapidPublicKey})
+        : reply(503, {error: 'push_not_configured', missing: vapid.missing});
     }
 
     if (path === '/schedule') {
@@ -429,6 +578,15 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       } catch {
         return reply(502, {ok: false, error: 'ai_unavailable'});
       }
+    }
+
+    // Legacy /team/* is disabled by default (wave 2.6): permanent,
+    // non-expiring invite codes and bearer tokens must not stay reachable
+    // on a V5 deployment. LEGACY_TEAM_ENABLED=true re-opens it for
+    // /legacy clients; V5 flows never call these routes (notifications
+    // use /api/v5/notifications/*, assignment push is server-internal).
+    if (path === '/team' || path.startsWith('/team/')) {
+      if (config.legacyTeamEnabled !== true) return reply(403, {error: 'legacy_team_disabled'});
     }
 
     if (path === '/team/auth' && request.method === 'POST') {

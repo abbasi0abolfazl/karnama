@@ -46,8 +46,21 @@ const safeColor=(c,fb='#A8AFBB')=>(typeof c==='string'&&HEX_COLOR_RE.test(c.trim
 const faNum=n=>String(n).replace(/\d/g,d=>'۰۱۲۳۴۵۶۷۸۹'[d]);
 const toEn=s=>String(s).replace(/[۰-۹]/g,d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d));
 const uid=()=> 'id'+Math.random().toString(36).slice(2,9);
-const BASE=new Date(); BASE.setHours(0,0,0,0);
-const NOW_MIN=new Date().getHours()*60+new Date().getMinutes();
+let BASE=new Date(); BASE.setHours(0,0,0,0);
+let NOW_MIN=new Date().getHours()*60+new Date().getMinutes();
+/* Recompute "today" so an open tab rolls over at midnight instead of
+   showing yesterday forever. Returns true when the day changed. */
+function syncClock(){
+  const now=new Date();
+  const day=new Date(now);day.setHours(0,0,0,0);
+  const changed=day.getTime()!==BASE.getTime();
+  BASE=day;
+  NOW_MIN=now.getHours()*60+now.getMinutes();
+  return changed;
+}
+function rolloverCheck(){
+  if(syncClock()){render();pullState();}
+}
 function dstr(off){const d=new Date(BASE);d.setDate(d.getDate()+off);
   return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');}
 function offOf(iso){if(!iso)return null;const p=iso.split('-').map(Number);
@@ -74,9 +87,202 @@ const DOW=['شنبه','یکشنبه','دوشنبه','سه‌شنبه','چهار�
 /* JS getDay: 0=Sun..6=Sat -> index into DOW (Sat first) */
 const dowIdx=d=> (d.getDay()+1)%7;
 
+/* == v5 pure logic (tested) ==
+   Date/recurrence/visibility helpers with no DOM or DB access; the
+   wave2-v5-logic tests extract and exercise this section verbatim. */
+function isoAddDays(isoStr,days){
+  const p=String(isoStr).split('-').map(Number);
+  const d=new Date(Date.UTC(p[0],p[1]-1,p[2]+days));
+  return d.toISOString().slice(0,10);
+}
+function isoDiffDays(fromIso,toIso){
+  const a=String(fromIso).split('-').map(Number),b=String(toIso).split('-').map(Number);
+  return Math.round((Date.UTC(b[0],b[1]-1,b[2])-Date.UTC(a[0],a[1]-1,a[2]))/86400000);
+}
+function isoDowIdx(isoStr){
+  const p=String(isoStr).split('-').map(Number);
+  return (new Date(Date.UTC(p[0],p[1]-1,p[2])).getUTCDay()+1)%7;
+}
+/* Only a block's creator edits/deletes it. Blocks created locally and not
+   yet synced carry no ownerId and are the current user's own. */
+function canEditBlock(block,userId){
+  if(!block)return false;
+  return !block.ownerId||!userId||block.ownerId===userId;
+}
+/* Task recurrence model (stored as a Persian string):
+   'روزانه' | 'هفتگی' | 'روزهای انتخابی: شنبه، دوشنبه' (Saturday-first). */
+function parseTaskRecurrence(rec){
+  if(typeof rec!=='string'||!rec.trim())return null;
+  const r=rec.trim();
+  if(r==='روزانه')return {kind:'daily'};
+  if(r==='هفتگی')return {kind:'weekly'};
+  if(r.startsWith('روزهای انتخابی')){
+    const days=r.split(':').slice(1).join(':').split(/[،,]/)
+      .map(s=>DOW.indexOf(s.trim())).filter(i=>i>=0);
+    return {kind:'weekdays',days:[...new Set(days)].sort((a,b)=>a-b)};
+  }
+  return null;
+}
+function nextRecurrenceDate(rec,fromIso){
+  const p=parseTaskRecurrence(rec);
+  if(!p||!fromIso)return null;
+  if(p.kind==='daily')return isoAddDays(fromIso,1);
+  if(p.kind==='weekly')return isoAddDays(fromIso,7);
+  if(!p.days.length)return null;
+  for(let i=1;i<=7;i++){
+    const d=isoAddDays(fromIso,i);
+    if(p.days.includes(isoDowIdx(d)))return d;
+  }
+  return null;
+}
+/* On save, an untouched weekday selection must not erase the stored days:
+   no boxes checked + an existing weekday recurrence keeps the old string. */
+function resolveRecurrenceOnSave(selected,checkedDayIdx,existingRecurrence){
+  if(selected!=='روزهای انتخابی')return selected||'';
+  const days=[...new Set(checkedDayIdx||[])].sort((a,b)=>a-b);
+  if(days.length)return 'روزهای انتخابی: '+days.map(i=>DOW[i]).join('، ');
+  const prev=parseTaskRecurrence(existingRecurrence);
+  if(prev&&prev.kind==='weekdays'&&prev.days.length)return existingRecurrence;
+  return 'روزهای انتخابی';
+}
+function shiftReminderDate(reminder,deltaDays){
+  if(!reminder||typeof reminder!=='string')return reminder||null;
+  const m=reminder.match(/^(\d{4}-\d{2}-\d{2})(.*)$/);
+  return m?isoAddDays(m[1],deltaDays)+m[2]:reminder;
+}
+/* The next occurrence of a recurring task being completed. Shared fields
+   copy over; the private plan (planned/reminder/privateNote) shifts by the
+   same interval as the due date. Completing late rolls forward to the
+   first occurrence that is not already past. The block link does not
+   carry over: a block is a dated reservation, not part of the series. */
+function buildNextOccurrence(task,todayIso,newId){
+  if(!task||!parseTaskRecurrence(task.recurrence))return null;
+  const base=task.due||task.planned||todayIso;
+  let next=nextRecurrenceDate(task.recurrence,base);
+  if(!next)return null;
+  for(let guard=0;next<todayIso&&guard<400;guard++){
+    const advanced=nextRecurrenceDate(task.recurrence,next);
+    if(!advanced)break;
+    next=advanced;
+  }
+  const delta=isoDiffDays(base,next);
+  return {
+    id:newId,title:task.title,notes:task.notes||'',ws:task.ws,
+    teamId:task.teamId||null,project:task.project||'',assignee:task.assignee||'me',
+    delegated:!!task.delegated,from:task.from||null,inbox:false,done:false,
+    due:task.due?isoAddDays(task.due,delta):null,
+    planned:task.planned?isoAddDays(task.planned,delta):(task.due?null:next),
+    reminder:shiftReminderDate(task.reminder||null,delta),
+    recurrence:task.recurrence,blockId:null,privateNote:task.privateNote||'',
+  };
+}
+/* An identical still-open occurrence already exists (spawned before a
+   re-sync, or by completing, reopening and completing again). */
+function findExistingOccurrence(tasks,candidate){
+  if(!candidate)return null;
+  const key=t=>t.due||t.planned||null;
+  return (tasks||[]).find(t=>t.id!==candidate.id&&!t.done
+    &&t.title===candidate.title&&t.ws===candidate.ws
+    &&(t.assignee||'me')===(candidate.assignee||'me')
+    &&t.recurrence===candidate.recurrence
+    &&key(t)===key(candidate))||null;
+}
+/* Virtual expansion of a (possibly recurring) block over a visible range.
+   Series model: '' | 'روزانه' | 'هفتگی' | 'سفارشی' + weekdays[] (Sat-first).
+   Occurrences never precede the series start date; each carries the
+   series id so editing an occurrence edits the series. */
+function expandBlockOccurrences(block,fromIso,toIso){
+  if(!block||!block.date||!fromIso||!toIso||fromIso>toIso)return [];
+  const occ=date=>Object.assign({},block,{date:date,occurrenceDate:date,seriesDate:block.date});
+  const rec=block.recurrence||'';
+  if(!['روزانه','هفتگی','سفارشی'].includes(rec)){
+    return block.date>=fromIso&&block.date<=toIso?[occ(block.date)]:[];
+  }
+  const out=[];
+  if(rec==='هفتگی'){
+    let d=block.date;
+    for(let guard=0;d<=toIso&&guard<400;guard++){
+      if(d>=fromIso)out.push(occ(d));
+      d=isoAddDays(d,7);
+    }
+    return out;
+  }
+  const weekdays=rec==='سفارشی'
+    ?new Set((block.weekdays||[]).map(Number).filter(i=>i>=0&&i<=6)):null;
+  if(weekdays&&!weekdays.size){
+    return block.date>=fromIso&&block.date<=toIso?[occ(block.date)]:[];
+  }
+  let d=block.date>fromIso?block.date:fromIso;
+  for(let guard=0;d<=toIso&&guard<400;guard++){
+    if(!weekdays||weekdays.has(isoDowIdx(d)))out.push(occ(d));
+    d=isoAddDays(d,1);
+  }
+  return out;
+}
+function blockOccursOn(block,isoStr){
+  return expandBlockOccurrences(block,isoStr,isoStr).length>0;
+}
+/* Tasks shown on a calendar day: due or privately planned that day,
+   respecting the same workspace visibility toggles as blocks. */
+function tasksForDate(tasks,date,visibleWs){
+  return (tasks||[])
+    .filter(t=>(t.due===date||t.planned===date)
+      &&(!visibleWs||visibleWs[t.ws]!==false))
+    .sort((a,b)=>(!!a.done-!!b.done)||String(a.title).localeCompare(String(b.title),'fa'));
+}
+/* Task-form date resolution. The quick-date picker shows the shared due
+   date, or for a personal task its planned date (falling back to due).
+   Editing must never silently overwrite due with planned (or invent a
+   planned date): an untouched picker preserves both fields exactly, and
+   an explicit picker change on a personal task moves the planned date —
+   due only follows when due and planned were the same single date. */
+function resolveTaskFormDates(o){
+  const dateVal=o.dateVal||null,plannedSel=o.plannedSel||null;
+  if(!o.isEdit)return {due:dateVal,planned:plannedSel||(o.shared?null:dateVal)};
+  if(o.shared)return {due:dateVal,planned:plannedSel};
+  if(dateVal===(o.initialDateVal||null)){
+    return {due:o.existingDue||null,planned:plannedSel};
+  }
+  const due=(o.existingDue&&o.existingDue===o.existingPlanned)
+    ?dateVal:(o.existingDue||null);
+  const planned=(plannedSel&&plannedSel!==(o.existingPlanned||null))
+    ?plannedSel:dateVal;
+  return {due:due,planned:planned};
+}
+/* Weekly-review unfinished: open own tasks whose due (or planned) date
+   is today or past. Undated tasks are NOT unfinished-this-week (the old
+   offOf(null)<=0 check swept them in); future-dated are upcoming. */
+function reviewUnfinished(tasks,todayIso){
+  return (tasks||[])
+    .filter(t=>!t.done&&!t.inbox&&t.assignee==='me'
+      &&(t.due||t.planned)&&(t.due||t.planned)<=todayIso)
+    .sort((a,b)=>String(a.due||a.planned).localeCompare(String(b.due||b.planned))
+      ||String(a.title).localeCompare(String(b.title),'fa'));
+}
+/* Overdue open own tasks for Today: due or planned before today, and not
+   already in today's list (planned/due today wins; its row already
+   carries the «گذشته» due marker). Oldest first. */
+function overdueTasks(tasks,todayIso){
+  const earliest=t=>[t.due,t.planned].filter(Boolean).sort()[0]||'9999-12-31';
+  return (tasks||[])
+    .filter(t=>!t.done&&!t.inbox&&t.assignee==='me'
+      &&t.due!==todayIso&&t.planned!==todayIso
+      &&((t.due&&t.due<todayIso)||(t.planned&&t.planned<todayIso)))
+    .sort((a,b)=>earliest(a).localeCompare(earliest(b))
+      ||String(a.title).localeCompare(String(b.title),'fa'));
+}
+/* Habit history is the trailing 7 days ending today (history[6]=today),
+   so weekday labels rotate with the actual dates instead of always
+   starting on Saturday. Short labels are Saturday-first like DOW. */
+function habitHistoryLabels(todayIso){
+  const short=['ش','ی','د','س','چ','پ','ج'];
+  return Array.from({length:7},(_,i)=>short[isoDowIdx(isoAddDays(todayIso,i-6))]);
+}
+/* == end v5 pure logic == */
+
 /* ================= seed data ================= */
 function seed(){
-  return {settings:{gcal:false},workspaces:[{id:'personal',name:'شخصی',color:'#C6F16D',shared:false,members:[{name:'من',role:'مالک'}],teams:[]}],
+  return {settings:{},workspaces:[{id:'personal',name:'شخصی',color:'#C6F16D',shared:false,members:[{name:'من',role:'مالک'}],teams:[]}],
     projects:[],
     tasks:[],blocks:[],habits:[]};
 }
@@ -116,6 +322,14 @@ function lsSet(userId,key,val){
 function lsDel(userId,key){
   if(!userId)return;
   try{localStorage.removeItem(storagePrefix(userId)+':'+key);}catch(e){}
+}
+/* Clear the real per-user dirty flag (and the legacy unscoped key).
+   Used after server-side workspace create/delete: the following
+   loadState() must pull fresh state, never sync the stale local copy
+   back (which would resurrect a deleted workspace). */
+function clearDirty(){
+  lsDel(CURRENT_USER?.id,'dirty');
+  try{localStorage.removeItem('karnama-v5-dirty');}catch(e){}
 }
 function persistDeleted(){
   if(!CURRENT_USER?.id)return;
@@ -160,7 +374,8 @@ function loadUserCache(userId){
 }
 function ensureShape(db){
   if(!db||typeof db!=='object')return seed();
-  db.settings=Object.assign({gcal:false},db.settings||{});
+  db.settings=Object.assign({},db.settings||{});
+  delete db.settings.gcal;
   if(!Array.isArray(db.workspaces)||!db.workspaces.length)db.workspaces=seed().workspaces;
   db.workspaces.forEach(w=>{
     w.color=safeColor(w.color,w.shared?'#B79CFF':'#C6F16D');
@@ -264,11 +479,18 @@ function normalizeSyncState(state){
   return state;
 }
 const ui={
-  view:'today', taskTab:'mine', calTab:'day', calMonthOffset:0, room:null,
+  view:'today', taskTab:'mine', calTab:'day', calMonthOffset:0,
+  calDayOffset:0, calWeekOffset:0, room:null,
   query:'', filters:{ws:'',project:'',status:'',date:'',reminder:'',sort:'due'},
   calVisible:{},
   detailId:null
 };
+/* Notification settings state (see production section for the logic):
+   loading | unsupported | unconfigured | denied | permission | enabled | error */
+const NOTIF={status:'loading',busy:false,refreshing:false,stale:true,serverConfigured:null};
+/* Google Calendar settings state: loading | unconfigured | disconnected |
+   connected | error. Driven only by /calendar/status — no local switch. */
+const GCAL={status:'loading',busy:false,stale:true,email:null,lastSyncAt:null,lastError:null,configError:null};
 const personalWs=()=>DB.workspaces.find(w=>!w.shared)||DB.workspaces[0];
 const personalWsId=()=>personalWs()?.id||'personal';
 const wsById=id=>DB.workspaces.find(w=>w.id===id)||personalWs();
@@ -278,10 +500,19 @@ const blockById=id=>DB.blocks.find(b=>b.id===id);
 const teamById=(wsId,teamId)=>(wsById(wsId).teams||[]).find(t=>t.id===teamId)||null;
 const assigneeLabel=a=>a==='me'?'من':(a==='team'?'کل تیم':a);
 const inboxTasks=()=>DB.tasks.filter(t=>t.inbox&&!t.done);
+/* Block occurrences on a date (recurring series expanded virtually).
+   Workspace visibility toggles apply everywhere consistently: calendar,
+   Today agenda, now/next card and conflict detection. */
+function blocksOn(date){
+  return DB.blocks
+    .filter(b=>ui.calVisible[b.ws]!==false)
+    .flatMap(b=>expandBlockOccurrences(b,date,date))
+    .sort((a,b)=>a.start-b.start);
+}
 function conflictsFor(date){
-  const bs=DB.blocks.filter(b=>b.date===date);
+  const bs=blocksOn(date);
   const set=new Set();
-  bs.forEach((a,i)=>bs.forEach((b,j)=>{if(i<j&&a.start<b.end&&b.start<a.end){set.add(a.id);set.add(b.id);}}));
+  bs.forEach((a,i)=>bs.forEach((b,j)=>{if(i<j&&a.id!==b.id&&a.start<b.end&&b.start<a.end){set.add(a.id);set.add(b.id);}}));
   return set;
 }
 function toast(msg,undoFn){
@@ -410,12 +641,30 @@ function renderFab(){
     '<button type="button" class="fab-add" data-action="new-task" aria-label="افزودن کار">'+ic('plus')+'</button>';
 }
 
+/* A task on the calendar: dashed chip, distinct from a time block.
+   Done tasks are muted; clicking opens the task detail. */
+function calTaskChip(t,date){
+  const kind=t.due===date&&t.planned===date?'مهلت و برنامهٔ من'
+    :t.due===date?'مهلت':'برنامهٔ من';
+  return '<button type="button" class="cal-task'+(t.done?' done':'')+'" data-action="open-task" data-id="'+esc(t.id)+'" aria-label="کار «'+esc(t.title)+'»، '+kind+(t.done?'، انجام‌شده':'')+'">'+
+    '<span class="dot" style="background:'+safeColor(wsById(t.ws).color)+'"></span>'+
+    '<span class="ct">'+(t.done?ic('check','sm'):'')+esc(t.title)+'</span>'+
+    '<span class="cm">'+kind+'</span></button>';
+}
+function calTasksHTML(date){
+  const ts=tasksForDate(DB.tasks,date,ui.calVisible);
+  if(!ts.length)return '';
+  return '<div class="cal-tasks" aria-label="کارهای این روز">'+
+    ts.map(t=>calTaskChip(t,date)).join('')+'</div>';
+}
+
 /* ---- agenda (blocks + free gaps) ---- */
 function agendaHTML(date,opts){
   opts=opts||{};
   const conf=conflictsFor(date);
-  const blocks=DB.blocks.filter(b=>b.date===date&&ui.calVisible[b.ws]).slice().sort((a,b)=>a.start-b.start);
-  if(!blocks.length)return emptyState('برای این روز بلوکی رزرو نشده است','با رزرو یک بازه، زمان‌تان را آگاهانه تقسیم کنید.','رزرو بلوک زمانی','new-block');
+  const blocks=blocksOn(date);
+  const tasksHTML=opts.tasks?calTasksHTML(date):'';
+  if(!blocks.length)return tasksHTML+emptyState('برای این روز بلوکی رزرو نشده است','با رزرو یک بازه، زمان‌تان را آگاهانه تقسیم کنید.','رزرو بلوک زمانی','new-block');
   const DAY_START=8*60,DAY_END=22*60;
   let rows='',cursor=DAY_START;
   const gapRow=(from,to)=>{
@@ -430,19 +679,29 @@ function agendaHTML(date,opts){
     const w=wsById(b.ws);
     const bp=projById(b.project);
     const bColor=safeColor((bp&&bp.color)||w.color,'#A8AFBB');
-    const linked=(b.tasks||[]).map(taskById).filter(Boolean);
+    // Linked tasks belong to a dated reservation: on a recurring
+    // occurrence they show only when their own date is this day (or they
+    // have no date and this is the series' first day).
+    const linkedIds=new Set([...(b.tasks||[]),
+      ...DB.tasks.filter(t=>t.blockId===b.id).map(t=>t.id)]);
+    const linked=[...linkedIds].map(taskById).filter(Boolean)
+      .filter(t=>t.planned===date||t.due===date||(!t.planned&&!t.due&&date===b.seriesDate));
+    const editable=canEditBlock(b,CURRENT_USER?.id);
+    const cardInner='<span class="bt">'+esc(b.title)+(conf.has(b.id)?'<span class="conflict-tag">'+ic('alert','sm')+'تداخل</span>':'')+'</span>'+
+      '<span class="bm"><span>'+esc(w.name)+(b.visibility==='shared'?' · مشترک':w.shared?' · خصوصی':' · خصوصی')+'</span>'+(bp?'<span>'+ic('folder','sm')+' پروژهٔ '+esc(bp.name)+'</span>':'')+(b.recurrence?'<span>'+esc(b.recurrence)+'</span>':'')+
+      (!editable?'<span>ساختهٔ عضو دیگر — فقط سازنده ویرایش می‌کند</span>':'')+
+      (linked.length?'<span>'+faNum(linked.length)+' کار مرتبط: '+linked.map(t=>esc(t.title)).join('، ')+'</span>':'')+'</span>';
     rows+='<div class="ag-row"><div class="ag-time"><span class="t">'+timeLabel(b.start)+' – '+timeLabel(b.end)+'</span><br>'+durLabel(b.end-b.start)+'</div>'+
       '<div class="ag-rail"><span class="node" style="border-color:'+bColor+'"></span><span class="line"></span></div>'+
-      '<div class="ag-body"><button type="button" class="block-card" style="border-inline-start-color:'+bColor+'" data-action="edit-block" data-id="'+esc(b.id)+'" aria-label="ویرایش بلوک «'+esc(b.title)+'»">'+
-      '<span class="bt">'+esc(b.title)+(conf.has(b.id)?'<span class="conflict-tag">'+ic('alert','sm')+'تداخل</span>':'')+'</span>'+
-      '<span class="bm"><span>'+esc(w.name)+(w.shared?' · مشترک':' · خصوصی')+'</span>'+(bp?'<span>'+ic('folder','sm')+' پروژهٔ '+esc(bp.name)+'</span>':'')+(b.recurrence?'<span>'+esc(b.recurrence)+'</span>':'')+
-      (linked.length?'<span>'+faNum(linked.length)+' کار مرتبط: '+linked.map(t=>esc(t.title)).join('، ')+'</span>':'')+'</span>'+
-      '</button></div></div>';
+      '<div class="ag-body">'+(editable
+        ?'<button type="button" class="block-card" style="border-inline-start-color:'+bColor+'" data-action="edit-block" data-id="'+esc(b.id)+'" aria-label="ویرایش بلوک «'+esc(b.title)+'»">'+cardInner+'</button>'
+        :'<div class="block-card" style="border-inline-start-color:'+bColor+'" aria-label="بلوک مشترک «'+esc(b.title)+'»">'+cardInner+'</div>')+
+      '</div></div>';
   });
   if(cursor<DAY_END)rows+=gapRow(cursor,DAY_END);
   let busy=0,mergedEnd=-1;
   blocks.forEach(b=>{const s=Math.max(b.start,mergedEnd);if(b.end>s)busy+=b.end-s;mergedEnd=Math.max(mergedEnd,b.end);});
-  return '<div class="agenda">'+rows+'</div>'+
+  return tasksHTML+'<div class="agenda">'+rows+'</div>'+
     '<p class="small muted" style="margin-top:4px">'+durLabel(busy)+' از روز رزرو شده است.'+(conf.size?' <span style="color:var(--danger);font-weight:700">یک تداخل زمانی نیازمند تصمیم شماست.</span>':'')+'</p>';
 }
 
@@ -462,7 +721,7 @@ function habitRow(h,full){
   const done=h.type==='bool'?!!h.value:h.value>=h.target;
   let hist='';
   if(full){
-    const labels=['ش','ی','د','س','چ','پ','ج'];
+    const labels=habitHistoryLabels(dstr(0));
     hist='<div class="hist" aria-label="تاریخچهٔ هفت روز گذشته">'+(h.history||[0,0,0,0,0,0,0]).map((v,i)=>{
       if(h.type==='bool')return '<span class="d"><span class="hdot'+(v?' on':'')+'"></span>'+labels[i]+'</span>';
       const hp=Math.min(100,Math.round(v/(h.target||1)*100));
@@ -477,6 +736,7 @@ function habitRow(h,full){
     '</div>'+
     '<div class="progress" role="progressbar" aria-valuenow="'+pct+'" aria-valuemin="0" aria-valuemax="100" aria-label="پیشرفت امروز '+esc(h.name)+'"><i style="width:'+pct+'%"></i></div>'+
     '<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap"><span class="week-note">هدف هفتگی: <b>'+faNum(h.weeklyDone)+' از '+faNum(h.weeklyTarget)+' روز</b></span>'+
+    (h.reminder?'<span class="week-note">'+ic('bell','sm')+' یادآور ساعت '+esc(faNum(String(h.reminder).match(/\d{1,2}:\d{2}/)?.[0]||h.reminder))+'</span>':'')+
     (done?'<span class="week-note"><b>هدف امروز محقق شد</b></span>':'<span class="week-note">'+faNum(pct)+'٪ هدف امروز</span>')+'</div>'+
     hist+'</div>';
 }
@@ -484,7 +744,7 @@ function habitRow(h,full){
 /* ================= views ================= */
 function viewToday(){
   const today=dstr(0);
-  const blocks=DB.blocks.filter(b=>b.date===today).sort((a,b)=>a.start-b.start);
+  const blocks=blocksOn(today);
   const current=blocks.find(b=>NOW_MIN>=b.start&&NOW_MIN<b.end);
   const next=blocks.find(b=>b.start>NOW_MIN);
   const conf=conflictsFor(today);
@@ -494,6 +754,10 @@ function viewToday(){
     '<div style="margin-inline-start:auto;align-self:center"><button type="button" class="btn ghost sm" data-action="go" data-view="calendar">'+ic('cal','sm')+'تقویم یکپارچه</button></div></section>';
   const todays=DB.tasks.filter(t=>!t.inbox&&t.assignee==='me'&&(t.planned===today||t.due===today));
   const open=todays.filter(t=>!t.done),done=todays.filter(t=>t.done);
+  const overdue=overdueTasks(DB.tasks,today);
+  const overdueHTML=overdue.length?'<section aria-label="کارهای عقب‌افتاده"><div class="sec-head"><h2 class="sec">'+ic('alert')+'عقب‌افتاده <span class="tag">'+faNum(overdue.length)+'</span></h2>'+
+    '<button type="button" class="more" data-action="go" data-view="tasks">همهٔ کارها</button></div>'+
+    '<div class="card" style="padding:8px 14px">'+overdue.map(t=>taskRow(t)).join('')+'</div></section>':'';
   const inbox=inboxTasks();
   const triage=inbox.length?'<section class="triage" aria-label="کارهای دریافتی نیازمند تصمیم"><div class="sec-head"><h2 class="sec">'+ic('inbox')+'دریافتی‌های جدید <span class="tag">'+faNum(inbox.length)+'</span></h2>'+
     '<button type="button" class="more" data-action="go-inbox">همهٔ دریافتی‌ها</button></div>'+
@@ -501,13 +765,13 @@ function viewToday(){
       '<div style="font-weight:800;font-size:16px">'+esc(t.title)+'</div>'+(t.notes?'<div class="small muted">'+esc(t.notes)+'</div>':'')+
       '<div class="triage-actions"><button type="button" class="btn primary sm" data-action="accept-task" data-id="'+esc(t.id)+'">'+ic('check','sm')+'پذیرش و افزودن به کارهای من</button>'+
       '<button type="button" class="btn ghost sm" data-action="return-task" data-id="'+esc(t.id)+'">بازگرداندن برای شفاف‌سازی</button></div></div>').join('')+'</section>':'';
-  return '<div class="page-head"><div><h1>'+fullLabel(BASE)+'</h1><div class="sub">نمای جامع خصوصی شما از همهٔ فضاها · '+faNum(open.length)+' کار باز برای امروز</div></div>'+
+  return '<div class="page-head"><div><h1>'+fullLabel(BASE)+'</h1><div class="sub">نمای جامع خصوصی شما از همهٔ فضاها · '+faNum(open.length)+' کار باز برای امروز'+(overdue.length?' · '+faNum(overdue.length)+' عقب‌افتاده':'')+'</div></div>'+
     headActions()+'</div>'+
     nowHTML+
     '<div class="today-grid"><section aria-label="برنامهٔ زمانی امروز"><div class="sec-head"><h2 class="sec">'+ic('clock')+'برنامهٔ زمانی امروز</h2>'+
     '<button type="button" class="more" data-action="new-block">+ بلوک جدید</button></div>'+agendaHTML(today)+'</section>'+
     '<div class="col-stack">'+
-      triage+
+      triage+overdueHTML+
       '<section aria-label="کارهای امروز"><div class="sec-head"><h2 class="sec">'+ic('tasks')+'کارهای امروز</h2><button type="button" class="more" data-action="go" data-view="tasks">همهٔ کارها</button></div>'+
       '<div class="card" style="padding:8px 14px">'+
       (todays.length?open.map(t=>taskRow(t)).join('')+(done.length?'<div class="group-label">انجام‌شده</div>'+done.map(t=>taskRow(t)).join(''):'')
@@ -597,11 +861,6 @@ function jalaliParts(isoStr){
   const g=t=>Number(parts.find(x=>x.type===t)?.value||0);
   return {y:g('year'),m:g('month'),d:g('day')};
 }
-function isoAddDays(isoStr,days){
-  const p=isoStr.split('-').map(Number);
-  const d=new Date(Date.UTC(p[0],p[1]-1,p[2]+days));
-  return d.toISOString().slice(0,10);
-}
 function jalaliMonthInfo(baseIso,monthOffset){
   let cur=baseIso;
   let jp=jalaliParts(cur);
@@ -647,22 +906,42 @@ function viewCalendar(){
   const tabs='<div class="segmented" role="tablist" aria-label="نمای تقویم">'+
     [['day','روز'],['week','هفته'],['month','ماه']].map(([id,lb])=>'<button type="button" role="tab" aria-selected="'+(ui.calTab===id)+'" class="'+(ui.calTab===id?'active':'')+'" data-action="cal-tab" data-tab="'+id+'">'+lb+'</button>').join('')+'</div>';
   const toggles='<div class="ws-toggles" role="group" aria-label="نمایش فضاهای کاری در تقویم">'+DB.workspaces.map(w=>
-    '<button type="button" class="ws-toggle" data-action="cal-ws" data-id="'+esc(w.id)+'" aria-pressed="'+!!ui.calVisible[w.id]+'"><span class="dot" style="background:'+safeColor(w.color)+'"></span>'+esc(w.name)+'</button>').join('')+'</div>';
+    '<button type="button" class="ws-toggle" data-action="cal-ws" data-id="'+esc(w.id)+'" aria-pressed="'+(ui.calVisible[w.id]!==false)+'"><span class="dot" style="background:'+safeColor(w.color)+'"></span>'+esc(w.name)+'</button>').join('')+'</div>';
+  const navBtns=(kind,offset,prevLabel,nextLabel)=>'<div style="display:flex;gap:8px;align-items:center">'+
+    '<button type="button" class="btn ghost sm" data-action="cal-'+kind+'-nav" data-dir="-1" aria-label="'+prevLabel+'">'+ic('chevR','sm')+prevLabel+'</button>'+
+    (offset?'<button type="button" class="btn ghost sm" data-action="cal-today">امروز</button>':'')+
+    '<button type="button" class="btn ghost sm" data-action="cal-'+kind+'-nav" data-dir="1" aria-label="'+nextLabel+'">'+nextLabel+ic('chevL','sm')+'</button></div>';
   let body='';
   if(ui.calTab==='day'){
-    body='<div class="card"><div class="sec-head"><h2 class="sec">'+fullLabel(BASE)+' (امروز)</h2><button type="button" class="more" data-action="new-block">+ بلوک جدید</button></div>'+agendaHTML(dstr(0))+'</div>';
+    const off=ui.calDayOffset||0,date=dstr(off);
+    body='<div class="card"><div class="sec-head"><h2 class="sec">'+fullLabel(new Date(date+'T12:00:00'))+(off===0?' (امروز)':'')+'</h2>'+
+      navBtns('day',off,'روز قبل','روز بعد')+
+      '<button type="button" class="more" data-action="reserve-gap" data-date="'+date+'" data-start="540" data-end="600">+ بلوک جدید</button></div>'+
+      agendaHTML(date,{tasks:true})+'</div>';
   }else if(ui.calTab==='week'){
-    const startOff=-dowIdx(BASE);
+    const weekOff=ui.calWeekOffset||0;
+    const startOff=-dowIdx(BASE)+7*weekOff;
     let cols='';
     for(let i=0;i<7;i++){
       const off=startOff+i,date=dstr(off),d=new Date(date+'T12:00:00');
       const conf=conflictsFor(date);
-      const bs=DB.blocks.filter(b=>b.date===date&&ui.calVisible[b.ws]).sort((a,b)=>a.start-b.start);
+      const bs=blocksOn(date);
+      const ts=tasksForDate(DB.tasks,date,ui.calVisible);
       cols+='<div class="day-col'+(off===0?' today':'')+'"><div class="dh"><div class="dn">'+DOW[i]+'</div><div class="dd">'+faNum(new Intl.DateTimeFormat('fa-IR',{day:'numeric'}).format(d))+'</div></div>'+
-        bs.map(b=>'<button type="button" class="cal-block'+(conf.has(b.id)?' conf':'')+'" style="border-inline-start-color:'+safeColor(wsById(b.ws).color)+'" data-action="edit-block" data-id="'+esc(b.id)+'" aria-label="بلوک '+esc(b.title)+' ساعت '+timeLabel(b.start)+(conf.has(b.id)?'، دارای تداخل':'')+'"><span class="ct">'+esc(b.title)+(conf.has(b.id)?' <span class="conflict-tag">'+ic('alert','sm')+'تداخل</span>':'')+'</span><br><span class="cm">'+timeLabel(b.start)+' – '+timeLabel(b.end)+'</span></button>').join('')+
+        bs.map(b=>{
+          const inner='<span class="ct">'+esc(b.title)+(conf.has(b.id)?' <span class="conflict-tag">'+ic('alert','sm')+'تداخل</span>':'')+'</span><br><span class="cm">'+timeLabel(b.start)+' – '+timeLabel(b.end)+(b.visibility==='shared'?' · مشترک':'')+'</span>';
+          const style='border-inline-start-color:'+safeColor(wsById(b.ws).color);
+          return canEditBlock(b,CURRENT_USER?.id)
+            ?'<button type="button" class="cal-block'+(conf.has(b.id)?' conf':'')+'" style="'+style+'" data-action="edit-block" data-id="'+esc(b.id)+'" aria-label="بلوک '+esc(b.title)+' ساعت '+timeLabel(b.start)+(conf.has(b.id)?'، دارای تداخل':'')+'">'+inner+'</button>'
+            :'<div class="cal-block'+(conf.has(b.id)?' conf':'')+'" style="'+style+'" aria-label="بلوک مشترک '+esc(b.title)+' ساعت '+timeLabel(b.start)+'">'+inner+'</div>';
+        }).join('')+
+        ts.map(t=>calTaskChip(t,date)).join('')+
         '<button type="button" class="day-add" data-action="reserve-gap" data-date="'+date+'" data-start="540" data-end="600" aria-label="افزودن بلوک در '+DOW[i]+'">+ بلوک</button></div>';
     }
-    body='<div class="week-grid">'+cols+'</div><p class="small muted" style="margin-top:12px">برای رزرو زمان در هر روز، روی «+ بلوک» همان روز بزنید. تداخل‌ها با نشان هشدار مشخص شده‌اند، نه فقط با رنگ.</p>';
+    const rangeLabel=fmtDay.format(new Date(dstr(startOff)+'T12:00:00'))+' تا '+fmtDay.format(new Date(dstr(startOff+6)+'T12:00:00'));
+    body='<div class="sec-head" style="margin-bottom:12px"><h2 class="sec">'+rangeLabel+(weekOff===0?' (این هفته)':'')+'</h2>'+
+      navBtns('week',weekOff,'هفتهٔ قبل','هفتهٔ بعد')+'</div>'+
+      '<div class="week-grid">'+cols+'</div><p class="small muted" style="margin-top:12px">برای رزرو زمان در هر روز، روی «+ بلوک» همان روز بزنید. کارها با برچسب خط‌چین از بلوک‌ها جدا شده‌اند. تداخل‌ها با نشان هشدار مشخص شده‌اند، نه فقط با رنگ.</p>';
   }else{
     const todayIso=dstr(0);
     const mi=jalaliMonthInfo(todayIso,ui.calMonthOffset||0);
@@ -670,19 +949,33 @@ function viewCalendar(){
     for(let i=0;i<mi.firstDow;i++)cells+='<div></div>';
     mi.days.forEach(({iso:date,day})=>{
       const conf=conflictsFor(date);
-      const bs=DB.blocks.filter(b=>b.date===date&&ui.calVisible[b.ws]).sort((a,b)=>a.start-b.start);
-      cells+='<button type="button" class="month-cell'+(date===todayIso?' today':'')+'" data-action="reserve-gap" data-date="'+date+'" data-start="540" data-end="600" aria-label="'+faNum(day)+' '+esc(mi.monthName)+'، '+faNum(bs.length)+' بلوک؛ برای افزودن بلوک بزنید"><span class="md">'+faNum(day)+'</span>'+
-        bs.slice(0,3).map(b=>'<span class="ev" style="border-inline-start-color:'+safeColor(wsById(b.ws).color)+(conf.has(b.id)?';outline:1px solid var(--danger)':'')+'">'+esc(b.title)+'</span>').join('')+
-        (bs.length>3?'<span class="more-ev">+'+faNum(bs.length-3)+' مورد دیگر</span>':'')+
-        '<span class="evdot">'+bs.slice(0,4).map(b=>'<span class="dot" style="background:'+safeColor(wsById(b.ws).color)+'"></span>').join('')+'</span></button>';
+      const bs=blocksOn(date);
+      const ts=tasksForDate(DB.tasks,date,ui.calVisible);
+      const items=[
+        ...bs.map(b=>({kind:'block',b:b})),
+        ...ts.map(t=>({kind:'task',t:t})),
+      ];
+      cells+='<div class="month-cell'+(date===todayIso?' today':'')+'">'+
+        '<button type="button" class="month-day" data-action="reserve-gap" data-date="'+date+'" data-start="540" data-end="600" aria-label="'+faNum(day)+' '+esc(mi.monthName)+'، '+faNum(bs.length)+' بلوک و '+faNum(ts.length)+' کار؛ برای افزودن بلوک بزنید"><span class="md">'+faNum(day)+'</span></button>'+
+        items.slice(0,3).map(it=>{
+          if(it.kind==='block'){
+            const b=it.b;
+            const style='border-inline-start-color:'+safeColor(wsById(b.ws).color)+(conf.has(b.id)?';outline:1px solid var(--danger)':'');
+            return canEditBlock(b,CURRENT_USER?.id)
+              ?'<button type="button" class="ev" style="'+style+'" data-action="edit-block" data-id="'+esc(b.id)+'" aria-label="بلوک '+esc(b.title)+'">'+esc(b.title)+'</button>'
+              :'<span class="ev" style="'+style+'">'+esc(b.title)+'</span>';
+          }
+          const t=it.t;
+          return '<button type="button" class="ev ev-task'+(t.done?' done':'')+'" data-action="open-task" data-id="'+esc(t.id)+'" aria-label="کار «'+esc(t.title)+'»'+(t.done?'، انجام‌شده':'')+'">'+(t.done?'✓ ':'')+esc(t.title)+'</button>';
+        }).join('')+
+        (items.length>3?'<span class="more-ev">+'+faNum(items.length-3)+' مورد دیگر</span>':'')+
+        '<span class="evdot">'+bs.slice(0,4).map(b=>'<span class="dot" style="background:'+safeColor(wsById(b.ws).color)+'"></span>').join('')+'</span></div>';
     });
-    const navBtns='<div style="display:flex;gap:8px;align-items:center">'+
-      '<button type="button" class="btn ghost sm" data-action="cal-month-nav" data-dir="-1" aria-label="ماه قبل">'+ic('chevR','sm')+'ماه قبل</button>'+
-      (ui.calMonthOffset?'<button type="button" class="btn ghost sm" data-action="cal-month-today">امروز</button>':'')+
-      '<button type="button" class="btn ghost sm" data-action="cal-month-nav" data-dir="1" aria-label="ماه بعد">ماه بعد'+ic('chevL','sm')+'</button></div>';
-    body='<div class="sec-head" style="margin-bottom:12px"><h2 class="sec">'+esc(mi.monthName)+' '+faNum(mi.year)+'</h2>'+navBtns+'</div><div class="month-grid">'+cells+'</div><p class="small muted" style="margin-top:12px">روی هر روز بزنید تا بلوک تازه‌ای در آن روز رزرو کنید.</p>';
+    body='<div class="sec-head" style="margin-bottom:12px"><h2 class="sec">'+esc(mi.monthName)+' '+faNum(mi.year)+'</h2>'+
+      navBtns('month',ui.calMonthOffset||0,'ماه قبل','ماه بعد')+'</div><div class="month-grid">'+cells+'</div>'+
+      '<p class="small muted" style="margin-top:12px">روی شمارهٔ هر روز بزنید تا بلوک تازه‌ای در آن روز رزرو کنید؛ روی کار یا بلوک بزنید تا باز شود. کارها خط‌چین‌اند و انجام‌شده‌ها کم‌رنگ.</p>';
   }
-  return '<div class="page-head"><div><h1>تقویم یکپارچه</h1><div class="sub">تقویم خصوصی شما؛ بلوک‌های همهٔ فضاها کنار هم، با نمایش زمان آزاد و تداخل‌ها. هیچ عضوی از فضاها این نما را نمی‌بیند.</div></div>'+
+  return '<div class="page-head"><div><h1>تقویم یکپارچه</h1><div class="sub">تقویم خصوصی شما؛ بلوک‌ها و کارهای همهٔ فضاها کنار هم، با نمایش زمان آزاد و تداخل‌ها. هیچ عضوی از فضاها این نما را نمی‌بیند. تاگل فضاها روی برنامهٔ امروز، کارت اکنون/بعدی و تشخیص تداخل هم اثر می‌گذارد.</div></div>'+
     '<button type="button" class="btn primary" data-action="new-block">'+ic('plus','sm')+'بلوک جدید</button></div>'+
     '<div class="cal-bar">'+tabs+toggles+'</div>'+body;
 }
@@ -799,7 +1092,12 @@ function viewWorkspace(){
   const room=wsById(ui.room);
   const roomTasks=DB.tasks.filter(t=>t.ws===room.id);
   const roomProjects=DB.projects.filter(pr=>pr.ws===room.id);
-  const roomBlocks=DB.blocks.filter(b=>b.ws===room.id).sort((a,b)=>a.date.localeCompare(b.date)||a.start-b.start);
+  // Upcoming occurrences (recurring series expanded over the next month),
+  // plus undated/past one-off blocks of this room at the end.
+  const roomBlocks=DB.blocks.filter(b=>b.ws===room.id)
+    .flatMap(b=>expandBlockOccurrences(b,dstr(0),isoAddDays(dstr(0),30)))
+    .sort((a,b)=>a.date.localeCompare(b.date)||a.start-b.start)
+    .slice(0,20);
   const confToday=conflictsFor(dstr(0));
   const head='<div class="page-head"><div><h1>فضاهای کاری</h1><div class="sub">فضای شخصی خانهٔ خصوصی شماست؛ فضای مشترک با اعضا به اشتراک گذاشته می‌شود و تیم‌ها داخل همان فضا تعریف می‌شوند.</div></div></div>'+
     '<div class="toolbar"><div class="segmented" role="tablist" aria-label="انتخاب فضای کاری">'+DB.workspaces.map(w=>
@@ -841,8 +1139,10 @@ function viewWorkspace(){
       (roomTasks.length?roomTasks.map(t=>taskRow(t,{showAssignee:true})).join(''):emptyState('هنوز کار مشترکی نیست','اولین کار این فضا را ثبت کنید.','کار جدید','new-task-room'))+'</div></section>'+
       '<section aria-label="تقویم مشترک"><div class="sec-head"><h2 class="sec">بلوک‌های مشترک پیش رو</h2><button type="button" class="more" data-action="new-block-room">+ بلوک مشترک</button></div>'+
       '<div class="card" style="padding:8px 16px">'+(roomBlocks.length?roomBlocks.map(b=>
-        '<div class="review-item"><span class="dot" style="background:'+safeColor(room.color)+'"></span><span class="grow"><b>'+esc(b.title)+'</b> '+(b.date===dstr(0)&&confToday.has(b.id)?'<span class="conflict-tag">'+ic('alert','sm')+'تداخل با تقویم شخصی شما</span>':'')+'<br><span class="small muted">'+dateLabel(b.date)+' · '+timeLabel(b.start)+' تا '+timeLabel(b.end)+(b.recurrence?' · '+esc(b.recurrence):'')+'</span></span>'+
-        '<button type="button" class="btn ghost sm" data-action="edit-block" data-id="'+esc(b.id)+'">ویرایش</button></div>').join('')
+        '<div class="review-item"><span class="dot" style="background:'+safeColor(room.color)+'"></span><span class="grow"><b>'+esc(b.title)+'</b> '+(b.date===dstr(0)&&confToday.has(b.id)?'<span class="conflict-tag">'+ic('alert','sm')+'تداخل با تقویم شخصی شما</span>':'')+'<br><span class="small muted">'+dateLabel(b.date)+' · '+timeLabel(b.start)+' تا '+timeLabel(b.end)+(b.recurrence?' · '+esc(b.recurrence):'')+(b.visibility==='shared'?' · مشترک':' · خصوصی — فقط شما می‌بینید')+'</span></span>'+
+        (canEditBlock(b,CURRENT_USER?.id)
+          ?'<button type="button" class="btn ghost sm" data-action="edit-block" data-id="'+esc(b.id)+'">ویرایش</button>'
+          :'<span class="small muted">فقط سازنده ویرایش می‌کند</span>')+'</div>').join('')
         :emptyState('بلوک مشترکی ثبت نشده','','',''))+'</div></section>'+
     '</div><div class="col-stack">'+
       '<section aria-label="اعضای فضا"><div class="sec-head"><h2 class="sec">اعضا</h2></div><div class="card" style="padding:8px 16px">'+
@@ -854,7 +1154,7 @@ function viewWorkspace(){
 }
 
 function viewReview(){
-  const unfinished=DB.tasks.filter(t=>!t.done&&!t.inbox&&t.assignee==='me'&&(offOf(t.due||t.planned)<=0));
+  const unfinished=reviewUnfinished(DB.tasks,dstr(0));
   const upcoming=DB.tasks.filter(t=>!t.done&&t.due&&offOf(t.due)>=1&&offOf(t.due)<=7).sort((a,b)=>a.due.localeCompare(b.due));
   const maxOpen=Math.max(1,...DB.workspaces.map(w=>DB.tasks.filter(t=>t.ws===w.id&&!t.done).length));
   return '<div class="page-head"><div><h1>مرور هفتگی</h1><div class="sub">برای هر مورد همین‌جا تصمیم بگیرید؛ این نما برای اقدام است، نه فقط آمار.</div></div></div>'+
@@ -882,11 +1182,10 @@ function viewReview(){
 }
 
 function viewSettings(){
-  const s=DB.settings;
   return '<div class="page-head"><div><h1>تنظیمات</h1><div class="sub">کارنامه محلی و خودمیزبان است؛ اتصال‌های بیرونی همیشه اختیاری‌اند.</div></div></div>'+
   '<div class="card" style="max-width:760px;padding:8px 20px">'+
-    '<div class="set-row"><div class="grow"><b>تقویم گوگل (اختیاری)</b><div class="small muted">در صورت فعال‌سازی، بلوک‌های تقویم گوگل در تقویم یکپارچه نمایش داده می‌شوند. ورود با گوگل هرگز اجباری نیست و بدون آن همه‌چیز کار می‌کند.</div></div>'+
-    '<button type="button" class="switch" role="switch" aria-checked="'+!!s.gcal+'" data-action="toggle-gcal" aria-label="فعال‌سازی تقویم گوگل"></button></div>'+
+    '<div class="set-row" id="notifRow">'+notifRowInnerHTML()+'</div>'+
+    '<div class="set-row" id="gcalRow">'+gcalRowInnerHTML()+'</div>'+
     '<div class="set-row"><div class="grow"><b>برون‌بری داده‌ها</b><div class="small muted">همهٔ کارها، بلوک‌ها و عادت‌ها در یک فایل JSON دانلود می‌شود.</div></div>'+
     '<button type="button" class="btn ghost" data-action="export">'+ic('download','sm')+'دانلود JSON</button></div>'+
     '<div class="set-row"><div class="grow"><b>وارد کردن داده‌ها</b><div class="small muted">فایل JSON برون‌بری‌شده را بازیابی کنید؛ داده‌ها با سرور همگام می‌شوند.</div></div>'+
@@ -1109,7 +1408,7 @@ function taskFormHTML(t,isEdit){
         opt('recurrence','هفتگی','هر هفته',recBase==='هفتگی')+
         opt('recurrence','روزهای انتخابی','روزهای انتخابی',recBase==='روزهای انتخابی')+
         '<div class="picker-sec" id="tf-rec-days" '+(recBase==='روزهای انتخابی'?'':'hidden')+'><div class="day-toggles">'+
-          DOW.map((d,i)=>'<button type="button" data-action="tf-rec-day" data-day="'+i+'" aria-pressed="false">'+d+'</button>').join('')+
+          DOW.map((d,i)=>'<button type="button" data-action="tf-rec-day" data-day="'+i+'" aria-pressed="'+((parseTaskRecurrence(t.recurrence)?.days||[]).includes(i))+'">'+d+'</button>').join('')+
         '</div></div>'+
       '</div>'+
       selRow('dest','user','tf-dest-val',destText,'مقصد و مسئول')+
@@ -1139,7 +1438,7 @@ function taskFormHTML(t,isEdit){
   '</section>'+
   '<div class="voice-privacy">برای تبدیل گفتار فارسی، مرورگر ممکن است صدا را به سرویس تشخیص گفتار ارسال کند.</div>'+
   '<details class="sheet-more"><summary>'+ic('dots','sm')+'گزینه‌های بیشتر</summary><div class="more-body">'+
-    '<div class="field"><label class="f" for="tf-block">اتصال به بلوک زمانی</label><select id="tf-block" name="blockId"><option value="">بدون بلوک</option>'+DB.blocks.filter(b=>b.date>=dstr(0)).map(b=>'<option value="'+esc(b.id)+'"'+(b.id===t.blockId?' selected':'')+'>'+esc(b.title)+' · '+dateLabel(b.date)+' '+timeLabel(b.start)+'</option>').join('')+'</select></div>'+
+    '<div class="field"><label class="f" for="tf-block">اتصال به بلوک زمانی</label><select id="tf-block" name="blockId"><option value="">بدون بلوک</option>'+DB.blocks.filter(b=>b.date>=dstr(0)||b.recurrence||b.id===t.blockId).map(b=>'<option value="'+esc(b.id)+'"'+(b.id===t.blockId?' selected':'')+'>'+esc(b.title)+' · '+dateLabel(b.date)+' '+timeLabel(b.start)+(b.recurrence?' · '+esc(b.recurrence):'')+'</option>').join('')+'</select></div>'+
     '<div class="panel-sec private" style="margin-top:4px"><h3>'+ic('lock','sm')+'برنامه‌ریزی خصوصی من — فقط خودم می‌بینم</h3>'+
       '<div class="field"><label class="f" for="tf-planned">تاریخ برنامه‌ریزی من</label><select id="tf-planned" name="planned">'+dateOptions(t.planned)+'</select></div>'+
       '<div class="field" style="margin-bottom:0"><label class="f" for="tf-pnote">یادداشت خصوصی</label><textarea id="tf-pnote" name="privateNote" maxlength="5000" placeholder="فقط برای خودتان؛ هم‌تیمی‌ها هرگز نمی‌بینند.">'+esc(t.privateNote)+'</textarea></div>'+
@@ -1153,6 +1452,12 @@ function taskFormHTML(t,isEdit){
 function openTaskForm(existing,prefillWs,opts){
   opts=opts||{};
   const t=existing||{id:'',title:'',notes:'',ws:prefillWs||personalWsId(),teamId:null,project:'',assignee:'me',due:dstr(0),planned:dstr(0),reminder:null,recurrence:'',blockId:null,privateNote:''};
+  // Snapshot for due/planned preservation: the picker starts at the shared
+  // due date, or the personal planned date (falling back to due).
+  const initialDateVal=existing
+    ?(wsById(t.ws).shared?(t.due||null):(t.planned||t.due||null)):null;
+  const existingDue=existing?(t.due||null):null;
+  const existingPlanned=existing?(t.planned||null):null;
   modalParse=null;
   modalManual={date:!!existing,time:!!existing};
   openDialog(taskFormHTML(t,!!existing),'task-dialog');
@@ -1195,24 +1500,32 @@ function openTaskForm(existing,prefillWs,opts){
     const assignee=shared?String(fd.get('assignee')||'me'):'me';
     const dateVal=String(fd.get('quickDate')||'')||null;
     const plannedSel=String(fd.get('planned')||'')||null;
-    let recurrence=String(fd.get('recurrence')||'');
-    if(recurrence==='روزهای انتخابی'){
-      const days=[...document.querySelectorAll('[data-action="tf-rec-day"][aria-pressed="true"]')].map(b=>DOW[+b.dataset.day]);
-      if(days.length)recurrence='روزهای انتخابی: '+days.join('، ');
-    }
+    const recDays=[...document.querySelectorAll('[data-action="tf-rec-day"][aria-pressed="true"]')].map(b=>+b.dataset.day);
+    const recurrence=resolveRecurrenceOnSave(String(fd.get('recurrence')||''),recDays,existing?existing.recurrence:'');
     let project=String(fd.get('project')||'');
     if(project&&(!projById(project)||projById(project).ws!==ws))project='';
+    const dates=resolveTaskFormDates({isEdit:!!existing,shared:shared,
+      dateVal:dateVal,plannedSel:plannedSel,initialDateVal:initialDateVal,
+      existingDue:existingDue,existingPlanned:existingPlanned});
     const data={title:title,notes:String(fd.get('notes')||''),ws:ws,teamId:teamId,project:project,
-      assignee:assignee,due:dateVal,
-      planned:plannedSel||(shared?null:dateVal),
-      reminder:dateVal?(String(fd.get('reminder')||'').trim()||null):null,
+      assignee:assignee,due:dates.due,planned:dates.planned,
+      reminder:(dates.due||dates.planned)?(String(fd.get('reminder')||'').trim()||null):null,
       recurrence:recurrence,
       blockId:String(fd.get('blockId')||'')||null,privateNote:String(fd.get('privateNote')||'')};
-    if(existing){Object.assign(existing,data);existing.delegated=assignee!=='me';syncTaskTwins(existing);save();closeDialog();render();if(ui.detailId===existing.id)openDetail(existing.id);toast('تغییرات کار ذخیره شد.');}
+    // Keep every block's task list in step with the authoritative
+    // task.blockId, so an unlink/switch here is not undone by a stale
+    // block.tasks list in the same sync payload.
+    const syncBlockTaskLists=taskId=>{
+      DB.blocks.forEach(b=>{
+        b.tasks=(b.tasks||[]).filter(x=>x!==taskId);
+        if(data.blockId===b.id)b.tasks.push(taskId);
+      });
+    };
+    if(existing){Object.assign(existing,data);existing.delegated=assignee!=='me';syncTaskTwins(existing);syncBlockTaskLists(existing.id);save();closeDialog();render();if(ui.detailId===existing.id)openDetail(existing.id);toast('تغییرات کار ذخیره شد.');}
     else{
       const nt=Object.assign({id:uid(),from:null,inbox:false,delegated:assignee!=='me',done:false},data);
       syncTaskTwins(nt);
-      DB.tasks.unshift(nt);save();closeDialog();render();
+      DB.tasks.unshift(nt);syncBlockTaskLists(nt.id);save();closeDialog();render();
       const team=teamId?teamById(ws,teamId):null;
       toast(assignee==='team'?'کار به کل تیم «'+(team?team.name:'')+'» واگذار شد.':
         assignee!=='me'?'کار به '+assignee+' واگذار شد.':
@@ -1345,7 +1658,7 @@ function openWorkspaceForm(){
     const {status,data}=await api('/api/v5/workspaces',{method:'POST',body:JSON.stringify({name:name,color:fd.get('color')})});
     if(status>=300){toast('ساختن فضای کاری ناموفق بود.');return;}
     closeDialog();
-    localStorage.removeItem('karnama-v5-dirty');
+    clearDirty();
     await loadState();
     if(data.workspace&&data.workspace.id)ui.room=data.workspace.id;
     ui.view='workspace';render();
@@ -1359,7 +1672,7 @@ async function deleteCurrentWorkspace(){
   const {status,data}=await api('/api/v5/workspaces/'+encodeURIComponent(room.id),{method:'DELETE'});
   if(status===409){toast('این فضا خالی نیست؛ اول کارها، پروژه‌ها، تیم‌ها و اعضایش را تعیین تکلیف کنید.');return;}
   if(status>=300){toast('حذف فضا ناموفق بود.');return;}
-  ui.room=null;localStorage.removeItem('karnama-v5-dirty');
+  ui.room=null;clearDirty();
   await loadState();ui.view='workspace';render();
   toast('فضای «'+room.name+'» حذف شد.');
 }
@@ -1448,17 +1761,28 @@ function deleteProject(id){
 }
 function blockFormHTML(b,isEdit){
   const linked=new Set(b.tasks||[]);
+  const wsShared=wsById(b.ws).shared;
+  // New blocks in a shared workspace default to shared (that is what
+  // «بلوک مشترک» means); existing blocks keep their stored visibility so
+  // a legacy personal block is never silently shared by an edit.
+  const vis=b.visibility||(!isEdit&&wsShared?'shared':'personal');
   return closeX+'<h2>'+(isEdit?'ویرایش بلوک زمانی':'بلوک زمانی جدید')+'</h2><p class="small muted">بلوک، زمان رزروشده است؛ از کار و عادت مستقل است و می‌تواند به کارها متصل شود.</p>'+
   '<form id="blockForm"><input type="hidden" name="id" value="'+esc(b.id||'')+'">'+
   '<div class="field" style="margin-top:14px"><label class="f" for="bf-title">عنوان بلوک *</label><input type="text" id="bf-title" name="title" required maxlength="500" value="'+esc(b.title)+'" placeholder="مثلاً: کار متمرکز"></div>'+
   '<div class="grid2"><div class="field"><label class="f" for="bf-ws">فضا</label><select id="bf-ws" name="ws">'+DB.workspaces.map(w=>'<option value="'+esc(w.id)+'"'+(w.id===b.ws?' selected':'')+'>'+esc(w.name)+(w.shared?' · مشترک':' · خصوصی')+'</option>').join('')+'</select></div>'+
   '<div class="field"><label class="f" for="bf-project">پروژه (اختیاری)</label><select id="bf-project" name="project">'+projectOptions(b.ws,b.project)+'</select></div></div>'+
-  '<div class="field"><label class="f" for="bf-date">تاریخ</label><select id="bf-date" name="date">'+dateOptions(b.date).replace('بدون تاریخ','امروز')+'</select></div>'+
+  '<div class="field" id="bf-vis-wrap" '+(wsShared?'':'hidden')+'><label class="f" for="bf-visibility">دیده‌شدن بلوک</label><select id="bf-visibility" name="visibility">'+
+    '<option value="shared"'+(vis==='shared'?' selected':'')+'>مشترک — همهٔ اعضای این فضا می‌بینند</option>'+
+    '<option value="personal"'+(vis==='personal'?' selected':'')+'>خصوصی — فقط خودم می‌بینم</option></select>'+
+    '<div class="small muted" style="margin-top:6px">بلوک مشترک در اتاق فضا و تقویم اعضا دیده می‌شود؛ فقط سازنده‌اش می‌تواند ویرایش یا حذفش کند. کارهای مرتبط و برنامه‌ریزی خصوصی شما هرگز به اعضا نشان داده نمی‌شود.</div></div>'+
+  '<div class="field"><label class="f" for="bf-date">تاریخ</label><input type="date" id="bf-date" name="date" required value="'+esc(b.date||dstr(0))+'">'+
+  '<div class="small muted" id="bf-date-label" style="margin-top:6px">'+fullLabel(new Date((b.date||dstr(0))+'T12:00:00'))+'</div></div>'+
   '<div class="grid2"><div class="field"><label class="f" for="bf-start">شروع</label><input type="time" id="bf-start" name="start" required value="'+String(Math.floor(b.start/60)).padStart(2,'0')+':'+String(b.start%60).padStart(2,'0')+'"></div>'+
   '<div class="field"><label class="f" for="bf-end">پایان</label><input type="time" id="bf-end" name="end" required value="'+String(Math.floor(b.end/60)).padStart(2,'0')+':'+String(b.end%60).padStart(2,'0')+'"></div></div>'+
   '<div class="field"><label class="f" for="bf-rec">تکرار</label><select id="bf-rec" name="recurrence">'+[['','بدون تکرار'],['روزانه','روزانه'],['هفتگی','هفتگی'],['سفارشی','روزهای مشخص هفته']].map(([v,l])=>'<option value="'+v+'"'+(v===b.recurrence?' selected':'')+'>'+l+'</option>').join('')+'</select></div>'+
   '<div class="field" id="bf-days-wrap" '+(b.recurrence==='سفارشی'?'':'hidden')+'><label class="f">روزهای تکرار</label><div class="day-toggles" id="bf-days">'+
     DOW.map((d,i)=>'<button type="button" data-day="'+i+'" aria-pressed="'+((b.weekdays||[]).includes(i))+'">'+d+'</button>').join('')+'</div></div>'+
+  '<div class="small muted" id="bf-rec-note" '+(b.recurrence?'':'hidden')+' style="margin:-4px 0 12px">ویرایش روی همهٔ تکرارها اعمال می‌شود؛ یک تکرار جداگانه ویرایش یا حذف نمی‌شود.</div>'+
   '<div class="field"><label class="f">کارهای مرتبط</label><div class="link-list">'+
     (DB.tasks.filter(t=>!t.done).map(t=>'<label><input type="checkbox" name="linked" value="'+esc(t.id)+'"'+(linked.has(t.id)||t.blockId===b.id?' checked':'')+'>'+esc(t.title)+' <span class="tag">'+esc(wsById(t.ws).name)+'</span></label>').join('')||'<span class="muted small">کار بازی وجود ندارد.</span>')+
   '</div></div>'+
@@ -1468,12 +1792,27 @@ function blockFormHTML(b,isEdit){
 }
 function openBlockForm(existing,prefill){
   prefill=prefill||{};
+  if(existing&&!canEditBlock(existing,CURRENT_USER?.id)){
+    toast('این بلوک مشترک را عضو دیگری ساخته است؛ فقط سازنده‌اش می‌تواند ویرایش یا حذفش کند.');
+    return;
+  }
   const b=existing||{id:'',title:'',ws:prefill.ws||personalWsId(),date:prefill.date||dstr(0),
     start:prefill.start!=null?prefill.start:9*60,end:prefill.end!=null?prefill.end:10*60,
-    recurrence:'',weekdays:[],tasks:[]};
+    recurrence:'',weekdays:[],tasks:[],visibility:prefill.visibility||null};
   openDialog(blockFormHTML(b,!!existing));
-  $('#bf-ws').addEventListener('change',e=>{$('#bf-project').innerHTML=projectOptions(e.target.value,'');});
-  $('#bf-rec').addEventListener('change',e=>{$('#bf-days-wrap').hidden=e.target.value!=='سفارشی';});
+  $('#bf-date').addEventListener('change',e=>{
+    const lab=$('#bf-date-label');
+    if(lab&&e.target.value)lab.textContent=fullLabel(new Date(e.target.value+'T12:00:00'));
+  });
+  $('#bf-ws').addEventListener('change',e=>{
+    $('#bf-project').innerHTML=projectOptions(e.target.value,'');
+    const wrap=$('#bf-vis-wrap');
+    if(wrap)wrap.hidden=!wsById(e.target.value).shared;
+  });
+  $('#bf-rec').addEventListener('change',e=>{
+    $('#bf-days-wrap').hidden=e.target.value!=='سفارشی';
+    const note=$('#bf-rec-note');if(note)note.hidden=!e.target.value;
+  });
   $('#bf-days').addEventListener('click',e=>{
     const btn=e.target.closest('[data-day]');if(!btn)return;
     btn.setAttribute('aria-pressed',btn.getAttribute('aria-pressed')!=='true');
@@ -1487,11 +1826,13 @@ function openBlockForm(existing,prefill){
     if(end<=start){toast('زمان پایان باید بعد از شروع باشد.');return;}
     const days=[...document.querySelectorAll('#bf-days [aria-pressed=true]')].map(x=>+x.dataset.day);
     const linked=fd.getAll('linked').map(String);
-    const data={title:title,ws:String(fd.get('ws')),project:String(fd.get('project')||''),date:String(fd.get('date'))||dstr(0),start:start,end:end,
-      recurrence:String(fd.get('recurrence')||''),weekdays:days,tasks:linked};
+    const wsId=String(fd.get('ws'));
+    const visibility=wsById(wsId).shared&&String(fd.get('visibility')||'')==='shared'?'shared':'personal';
+    const data={title:title,ws:wsId,project:String(fd.get('project')||''),date:String(fd.get('date'))||dstr(0),start:start,end:end,
+      recurrence:String(fd.get('recurrence')||''),weekdays:days,tasks:linked,visibility:visibility};
     let blk;
     if(existing){Object.assign(existing,data);blk=existing;}
-    else{blk=Object.assign({id:uid()},data);DB.blocks.push(blk);}
+    else{blk=Object.assign({id:uid(),ownerId:CURRENT_USER?.id||null},data);DB.blocks.push(blk);}
     syncBlockTwins(blk);
     DB.tasks.forEach(t=>{if(linked.includes(t.id))t.blockId=blk.id;else if(t.blockId===blk.id)t.blockId=null;});
     save();closeDialog();render();
@@ -1507,6 +1848,8 @@ function openHabitForm(){
   '<div class="field"><label class="f" for="hf-target">هدف روزانه</label><input type="number" id="hf-target" name="target" min="1" value="1"></div></div>'+
   '<div class="grid2"><div class="field"><label class="f" for="hf-unit">واحد (برای مقدار عددی)</label><input type="text" id="hf-unit" name="unit" maxlength="32" placeholder="صفحه، لیوان، تکرار…"></div>'+
   '<div class="field"><label class="f" for="hf-weekly">هدف هفتگی (روز)</label><input type="number" id="hf-weekly" name="weekly" min="1" max="7" value="5"></div></div>'+
+  '<div class="field"><label class="f" for="hf-reminder">ساعت یادآور (اختیاری)</label><input type="time" id="hf-reminder" name="reminder">'+
+  '<div class="small muted" style="margin-top:6px">یادآور عادت هر روز در همین ساعت ارسال می‌شود؛ اگر اعلان‌ها در تنظیمات فعال باشند و عادت آن روز انجام نشده باشد.</div></div>'+
   '<div class="form-actions"><button type="submit" class="btn primary">ساختن عادت</button><button type="button" class="btn ghost" data-action="close-dialog">انصراف</button></div></form>');
   $('#habitForm').addEventListener('submit',e=>{
     e.preventDefault();const fd=new FormData(e.target);
@@ -1516,6 +1859,7 @@ function openHabitForm(){
       unit:type==='duration'?'دقیقه':String(fd.get('unit')||''),
       target:type==='bool'?1:Math.max(1,+fd.get('target')||1),value:0,
       weeklyTarget:Math.min(7,Math.max(1,+fd.get('weekly')||5)),weeklyDone:0,
+      reminder:String(fd.get('reminder')||'').trim()||null,
       history:[0,0,0,0,0,0,0]});
     save();closeDialog();render();toast('عادت «'+name+'» ساخته شد.');
   });
@@ -1594,8 +1938,11 @@ function closeDetail(){
 const VIEWS={today:viewToday,tasks:viewTasks,calendar:viewCalendar,habits:viewHabits,
   projects:viewProjects,workspace:viewWorkspace,review:viewReview,settings:viewSettings};
 function render(){
+  syncClock();
   renderNav();
   $('#main').innerHTML=VIEWS[ui.view]();
+  if(ui.view==='settings'&&NOTIF.stale)queueMicrotask(()=>refreshNotificationStatus());
+  if(ui.view==='settings'&&GCAL.stale)queueMicrotask(()=>refreshGcalStatus());
   renderFab();
   const s=$('#taskSearch');
   if(s)s.addEventListener('input',()=>{
@@ -1611,11 +1958,38 @@ function render(){
   });
 }
 function go(view){ui.view=view;closeDialog();render();window.scrollTo({top:0});}
+/* Completing a recurring task creates its next occurrence exactly once:
+   only on the open->done transition, and never when an identical open
+   occurrence already exists (reopen + complete again, re-sync). Returns
+   the spawned task or null. Caller saves/renders. */
+function completeTask(t){
+  if(!t||t.done)return null;
+  setTaskDone(t,true);
+  const candidate=buildNextOccurrence(t,dstr(0),uid());
+  if(!candidate||findExistingOccurrence(DB.tasks,candidate))return null;
+  syncTaskTwins(candidate);
+  DB.tasks.unshift(candidate);
+  return candidate;
+}
+function uncompleteTask(t,spawned){
+  setTaskDone(t,false);
+  if(spawned){
+    DB.tasks=DB.tasks.filter(x=>x.id!==spawned.id);
+    trackDelete('tasks',spawned.id);
+  }
+}
 function toggleTask(id){
   const t=taskById(id);if(!t)return;
-  setTaskDone(t,!t.done);save();render();
+  if(t.done){
+    setTaskDone(t,false);save();render();
+    if(ui.detailId===id)openDetail(id);
+    return;
+  }
+  const spawned=completeTask(t);
+  save();render();
   if(ui.detailId===id)openDetail(id);
-  if(t.done)toast('«'+t.title+'» انجام شد.',()=>{setTaskDone(t,false);save();render();if(ui.detailId===id)openDetail(id);});
+  toast('«'+t.title+'» انجام شد.'+(spawned?' تکرار بعدی برای '+dateLabel(spawned.due||spawned.planned)+' ساخته شد.':''),
+    ()=>{uncompleteTask(t,spawned);save();render();if(ui.detailId===id)openDetail(id);});
 }
 function deleteTask(id){
   const idx=DB.tasks.findIndex(t=>t.id===id);if(idx<0)return;
@@ -1730,8 +2104,13 @@ document.addEventListener('click',e=>{
       break;}
     case 'cal-month-nav':{
       ui.calMonthOffset=(ui.calMonthOffset||0)+(+el.dataset.dir||0);render();break;}
+    case 'cal-day-nav':{
+      ui.calDayOffset=(ui.calDayOffset||0)+(+el.dataset.dir||0);render();break;}
+    case 'cal-week-nav':{
+      ui.calWeekOffset=(ui.calWeekOffset||0)+(+el.dataset.dir||0);render();break;}
+    case 'cal-today':
     case 'cal-month-today':{
-      ui.calMonthOffset=0;render();break;}
+      ui.calMonthOffset=0;ui.calDayOffset=0;ui.calWeekOffset=0;render();break;}
     case 'task-tab':ui.taskTab=el.dataset.tab;render();break;
     case 'open-filters':openFilters();break;
     case 'clear-filter':{
@@ -1740,12 +2119,13 @@ document.addEventListener('click',e=>{
       ui.filters={ws:'',project:'',status:'',date:'',reminder:'',sort:'due'};
       closeDialog();render();break;
     case 'cal-tab':ui.calTab=el.dataset.tab;render();break;
-    case 'cal-ws':ui.calVisible[id]=!ui.calVisible[id];render();break;
+    case 'cal-ws':ui.calVisible[id]=!(ui.calVisible[id]!==false);render();break;
     case 'new-block':openBlockForm(null);break;
     case 'new-block-room':openBlockForm(null,{ws:ui.room});break;
     case 'edit-block':openBlockForm(blockById(id));break;
     case 'delete-block':{
       const idx=DB.blocks.findIndex(b=>b.id===id);if(idx<0)break;
+      if(!canEditBlock(DB.blocks[idx],CURRENT_USER?.id)){toast('فقط سازندهٔ این بلوک می‌تواند حذفش کند.');break;}
       const removed=DB.blocks.splice(idx,1)[0];
       DB.tasks.forEach(t=>{if(t.blockId===id)t.blockId=null;});
       trackDelete('blocks',removed.id);
@@ -1805,18 +2185,23 @@ document.addEventListener('click',e=>{
       break;}
     case 'close-task':{
       const t=taskById(id);if(!t)break;
-      setTaskDone(t,true);save();render();
-      toast('«'+t.title+'» بسته شد.',()=>{setTaskDone(t,false);save();render();});
+      const spawned=completeTask(t);
+      save();render();
+      toast('«'+t.title+'» بسته شد.'+(spawned?' تکرار بعدی برای '+dateLabel(spawned.due||spawned.planned)+' ساخته شد.':''),
+        ()=>{uncompleteTask(t,spawned);save();render();});
       break;}
     case 'plan-tomorrow':{
       const t=taskById(id);if(!t)break;
       const old=t.planned;t.planned=dstr(1);save();render();
       toast('«'+t.title+'» به‌صورت خصوصی برای فردا برنامه‌ریزی شد.',()=>{t.planned=old;save();render();});
       break;}
-    case 'toggle-gcal':
-      DB.settings.gcal=!DB.settings.gcal;save();render();
-      toast(DB.settings.gcal?'اتصال تقویم گوگل از تنظیمات سرور مدیریت می‌شود؛ بدون آن هم کارنامه کامل کار می‌کند.':'تقویم گوگل غیرفعال شد؛ کارنامه بدون آن کامل کار می‌کند.');
-      break;
+    case 'notif-enable':enableNotifications();break;
+    case 'notif-disable':disableNotifications();break;
+    case 'notif-test':testNotification();break;
+    case 'gcal-connect':connectGcal();break;
+    case 'gcal-disconnect':disconnectGcal();break;
+    case 'gcal-sync':syncGcalNow();break;
+    case 'gcal-refresh':GCAL.stale=true;refreshGcalStatus();break;
     case 'export':{
       const blob=new Blob([JSON.stringify(DB,null,2)],{type:'application/json'});
       const url=URL.createObjectURL(blob);
@@ -1851,6 +2236,290 @@ const api=async(path,opts={})=>{
   let data={};try{data=await r.json();}catch(e){}
   return {status:r.status,data};
 };
+/* ================= notifications (Web Push) =================
+   Capability checks only, never UA gating: desktop Chrome, Android and
+   an installed iOS PWA all take the same path. The subscription is
+   registered server-side tied to the session user + device. */
+function notificationsSupported(){
+  return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+}
+function notifRowInnerHTML(){
+  const rule='یادآور کار دقیقاً در ساعت یادآوری خصوصی‌ای که برای کار تنظیم کرده‌اید ارسال می‌شود؛ یادآور عادت هر روز در ساعت تنظیم‌شده و کار واگذارشدهٔ جدید همان لحظه به صندوق دریافتی‌تان اعلان می‌شود.';
+  const head='<div class="grow"><b>'+ic('bell','sm')+' اعلان‌ها</b><div class="small muted">';
+  const btn=(action,label,cls,disabled)=>'<button type="button" class="btn '+(cls||'ghost')+'" data-action="'+action+'"'+(disabled||NOTIF.busy?' disabled':'')+'>'+label+'</button>';
+  switch(NOTIF.status){
+    case 'unsupported':
+      return head+'این مرورگر اعلان وب را پشتیبانی نمی‌کند. در آیفون، کارنامه را به صفحهٔ اصلی اضافه کنید و از همان‌جا بازش کنید تا اعلان فعال شود. '+rule+'</div></div>';
+    case 'unconfigured':
+      return head+'اعلان روی سرور پیکربندی نشده است. مدیر سرور باید هر سه متغیر VAPID را تنظیم و سرور را دوباره راه‌اندازی کند. '+rule+'</div></div>';
+    case 'denied':
+      return head+'اجازهٔ اعلان در مرورگر رد شده است؛ از تنظیمات مرورگر یا تنظیمات سایت، اجازهٔ اعلان کارنامه را فعال کنید و بعد به این صفحه برگردید. '+rule+'</div></div>';
+    case 'enabled':
+      return head+'اعلان روی این دستگاه فعال است. '+rule+'</div></div>'+
+        btn('notif-test','ارسال اعلان آزمایشی')+' '+btn('notif-disable','غیرفعال کردن','danger-ghost');
+    case 'permission':
+      return head+'اعلان روی این دستگاه هنوز فعال نشده است. '+rule+'</div></div>'+
+        btn('notif-enable','فعال‌سازی اعلان','primary');
+    case 'error':
+      return head+'بررسی وضعیت اعلان ناموفق بود؛ اتصال را بررسی کنید. '+rule+'</div></div>'+
+        btn('notif-enable','تلاش دوباره','primary');
+    default:
+      return head+'در حال بررسی وضعیت اعلان… '+rule+'</div></div>';
+  }
+}
+function updateNotifRow(){
+  const el=document.getElementById('notifRow');
+  if(el)el.innerHTML=notifRowInnerHTML();
+}
+/* ---- Google Calendar (one-way: own V5 blocks -> dedicated calendar) ---- */
+function gcalRowInnerHTML(){
+  const head='<div class="grow"><b>تقویم گوگل (اختیاری)</b>';
+  const btn=(action,label,cls)=>'<button type="button" class="btn '+(cls||'ghost')+'" data-action="'+action+'"'+(GCAL.busy?' disabled':'')+'>'+label+'</button>';
+  if(GCAL.status==='loading'){
+    return head+'<div class="small muted">در حال بررسی وضعیت اتصال…</div></div>';
+  }
+  if(GCAL.status==='unconfigured'){
+    const why=GCAL.configError==='app_origin_invalid'
+      ?'تنظیم APP_ORIGIN روی سرور معتبر نیست؛ مدیر سرور باید آن را به مبدأ دقیق عمومی اصلاح کند.'
+      :'تنظیمات گوگل روی سرور کامل نیست (GOOGLE_CLIENT_ID و GOOGLE_CLIENT_SECRET و GOOGLE_STATE_SECRET و CALENDAR_ENCRYPTION_KEY).';
+    return head+'<div class="small muted">تقویم گوگل هنوز به نسخهٔ جدید وصل نیست. '+why+' بدون آن هم کارنامه کامل کار می‌کند و ورود با گوگل هرگز اجباری نیست.</div></div>';
+  }
+  if(GCAL.status==='connected'){
+    const last=GCAL.lastSyncAt
+      ?'آخرین همگام‌سازی: '+new Intl.DateTimeFormat('fa-IR',{dateStyle:'medium',timeStyle:'short'}).format(new Date(GCAL.lastSyncAt))
+      :'هنوز همگام‌سازی نشده است.';
+    const err=GCAL.lastError?'<div class="small" style="color:var(--danger)">آخرین تلاش ناموفق بود ('+esc(GCAL.lastError)+')؛ با «همگام‌سازی اکنون» دوباره تلاش کنید.</div>':'';
+    return head+'<div class="small muted">متصل با '+(GCAL.email?esc(GCAL.email):'حساب گوگل')+'. بلوک‌های زمانی خودتان یک‌طرفه به تقویم اختصاصی «chika» در گوگل فرستاده می‌شوند؛ ویرایش و حذف هم منتقل می‌شود. '+last+'</div>'+err+'</div>'+
+      btn('gcal-sync','همگام‌سازی اکنون')+' '+btn('gcal-disconnect','قطع اتصال','danger-ghost');
+  }
+  if(GCAL.status==='error'){
+    return head+'<div class="small muted">بررسی وضعیت تقویم گوگل ناموفق بود؛ اتصال شبکه را بررسی کنید.</div></div>'+
+      btn('gcal-refresh','تلاش دوباره');
+  }
+  return head+'<div class="small muted">با اتصال، بلوک‌های زمانی خودتان یک‌طرفه به یک تقویم اختصاصی در گوگل فرستاده می‌شوند. ورود با گوگل هرگز اجباری نیست و بدون آن همه‌چیز کار می‌کند.</div></div>'+
+    btn('gcal-connect','اتصال به گوگل','primary');
+}
+function updateGcalRow(){
+  const el=document.getElementById('gcalRow');
+  if(el)el.innerHTML=gcalRowInnerHTML();
+}
+async function refreshGcalStatus(){
+  if(!CURRENT_USER?.id)return;
+  try{
+    const {status,data}=await api('/calendar/status');
+    if(status!==200)throw new Error('status_'+status);
+    GCAL.configError=data.configError||null;
+    GCAL.email=data.email||null;
+    GCAL.lastSyncAt=data.lastSyncAt||null;
+    GCAL.lastError=data.lastError||null;
+    GCAL.status=!data.configured?'unconfigured':data.connected?'connected':'disconnected';
+  }catch(e){
+    GCAL.status='error';
+  }
+  GCAL.stale=false;
+  updateGcalRow();
+}
+async function connectGcal(){
+  if(GCAL.busy)return;
+  GCAL.busy=true;updateGcalRow();
+  try{
+    const {status,data}=await api('/calendar/google/start',{
+      method:'POST',
+      body:JSON.stringify({
+        returnUrl:location.origin+'/#view=settings',
+        timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone||'Asia/Tehran',
+      }),
+    });
+    if(status===200&&data.authUrl){location.href=data.authUrl;return;}
+    toast(data.configError==='app_origin_invalid'
+      ?'تنظیم APP_ORIGIN روی سرور معتبر نیست؛ اتصال گوگل ممکن نیست.'
+      :'اتصال به گوگل ممکن نشد؛ تنظیمات سرور را بررسی کنید.');
+  }catch(e){
+    toast('اتصال به گوگل ناموفق بود؛ شبکه را بررسی کنید.');
+  }
+  GCAL.busy=false;
+  refreshGcalStatus();
+}
+async function disconnectGcal(){
+  if(GCAL.busy)return;
+  GCAL.busy=true;updateGcalRow();
+  try{
+    const {status}=await api('/calendar/connection',{method:'DELETE'});
+    toast(status===200?'اتصال تقویم گوگل قطع شد. رویدادهای قبلی در گوگل می‌مانند؛ تقویم اختصاصی را در گوگل می‌توانید حذف کنید.'
+      :'قطع اتصال ناموفق بود.');
+  }catch(e){
+    toast('قطع اتصال ناموفق بود؛ شبکه را بررسی کنید.');
+  }
+  GCAL.busy=false;
+  refreshGcalStatus();
+}
+async function syncGcalNow(){
+  if(GCAL.busy)return;
+  GCAL.busy=true;updateGcalRow();
+  try{
+    const {status,data}=await api('/calendar/sync-v5',{method:'POST',body:'{}'});
+    toast(status===200?'بلوک‌ها با تقویم گوگل همگام شدند.'
+      :'همگام‌سازی با گوگل ناموفق بود'+(data.error?' ('+data.error+')':'')+'.');
+  }catch(e){
+    toast('همگام‌سازی با گوگل ناموفق بود؛ شبکه را بررسی کنید.');
+  }
+  GCAL.busy=false;
+  refreshGcalStatus();
+}
+function urlBase64ToUint8Array(base64String){
+  const padding='='.repeat((4-base64String.length%4)%4);
+  const base64=(base64String+padding).replace(/-/g,'+').replace(/_/g,'/');
+  const raw=atob(base64);
+  const out=new Uint8Array(raw.length);
+  for(let i=0;i<raw.length;i++)out[i]=raw.charCodeAt(i);
+  return out;
+}
+async function ensureServiceWorkerRegistration(){
+  let reg=await navigator.serviceWorker.getRegistration();
+  if(!reg)reg=await navigator.serviceWorker.register('/sw.js');
+  return navigator.serviceWorker.ready;
+}
+async function registerPushSubscription(subscription){
+  const {status,data}=await api('/api/v5/notifications/subscription',{
+    method:'POST',
+    body:JSON.stringify({subscription:subscription.toJSON?subscription.toJSON():subscription}),
+  });
+  return {status,data};
+}
+async function refreshNotificationStatus(){
+  if(NOTIF.refreshing||!CURRENT_USER?.id)return;
+  NOTIF.stale=false;
+  if(!notificationsSupported()){NOTIF.status='unsupported';updateNotifRow();return;}
+  NOTIF.refreshing=true;
+  try{
+    const {status,data}=await api('/api/v5/notifications/status');
+    if(status!==200)throw new Error('status_'+status);
+    NOTIF.serverConfigured=!!data.configured;
+    if(!data.configured){NOTIF.status='unconfigured';return;}
+    if(Notification.permission==='denied'){NOTIF.status='denied';return;}
+    const reg=await navigator.serviceWorker.getRegistration();
+    const sub=reg?await reg.pushManager.getSubscription():null;
+    if(Notification.permission==='granted'&&sub){
+      if(data.subscribed){NOTIF.status='enabled';}
+      else{
+        // Browser subscription exists but the server row is missing
+        // (rotated endpoint, restored DB): re-register silently.
+        const res=await registerPushSubscription(sub);
+        NOTIF.status=res.status===200?'enabled':'permission';
+      }
+    }else{
+      NOTIF.status='permission';
+    }
+  }catch(e){
+    NOTIF.status='error';
+  }finally{
+    NOTIF.refreshing=false;
+    updateNotifRow();
+  }
+}
+async function enableNotifications(){
+  if(NOTIF.busy)return;
+  if(!notificationsSupported()){NOTIF.status='unsupported';updateNotifRow();return;}
+  NOTIF.busy=true;updateNotifRow();
+  try{
+    // Permission request first, inside the click gesture (iOS requires it).
+    const permission=await Notification.requestPermission();
+    if(permission!=='granted'){
+      NOTIF.status=permission==='denied'?'denied':'permission';
+      toast(permission==='denied'
+        ?'اجازهٔ اعلان رد شد؛ از تنظیمات مرورگر می‌توانید آن را فعال کنید.'
+        :'برای فعال‌سازی، اجازهٔ اعلان لازم است.');
+      return;
+    }
+    const keyRes=await api('/api/v5/notifications/key');
+    if(keyRes.status===503){
+      NOTIF.status='unconfigured';
+      toast('اعلان روی سرور پیکربندی نشده است.');
+      return;
+    }
+    if(keyRes.status!==200||!keyRes.data.publicKey)throw new Error('key_'+keyRes.status);
+    const reg=await ensureServiceWorkerRegistration();
+    let sub=await reg.pushManager.getSubscription();
+    if(!sub){
+      sub=await reg.pushManager.subscribe({
+        userVisibleOnly:true,
+        applicationServerKey:urlBase64ToUint8Array(keyRes.data.publicKey),
+      });
+    }
+    const res=await registerPushSubscription(sub);
+    if(res.status===503){
+      NOTIF.status='unconfigured';
+      toast('اعلان روی سرور پیکربندی نشده است.');
+      return;
+    }
+    if(res.status!==200){
+      // Do not leave an orphan browser subscription the server rejects.
+      try{await sub.unsubscribe();}catch(e){}
+      throw new Error('register_'+res.status);
+    }
+    NOTIF.status='enabled';
+    toast('اعلان‌ها روی این دستگاه فعال شد.');
+  }catch(e){
+    NOTIF.status='error';
+    toast('فعال‌سازی اعلان ناموفق بود؛ دوباره تلاش کنید.');
+  }finally{
+    NOTIF.busy=false;
+    updateNotifRow();
+  }
+}
+async function disableNotifications(){
+  if(NOTIF.busy)return;
+  NOTIF.busy=true;updateNotifRow();
+  try{
+    const reg=await navigator.serviceWorker.getRegistration();
+    const sub=reg?await reg.pushManager.getSubscription():null;
+    await api('/api/v5/notifications/subscription',{
+      method:'DELETE',
+      body:JSON.stringify({endpoint:sub?sub.endpoint:null}),
+    });
+    if(sub)await sub.unsubscribe();
+    NOTIF.status='permission';
+    toast('اعلان روی این دستگاه غیرفعال شد.');
+  }catch(e){
+    toast('غیرفعال کردن اعلان ناموفق بود؛ دوباره تلاش کنید.');
+  }finally{
+    NOTIF.busy=false;
+    updateNotifRow();
+  }
+}
+async function testNotification(){
+  if(NOTIF.busy)return;
+  NOTIF.busy=true;updateNotifRow();
+  try{
+    const {status}=await api('/api/v5/notifications/test',{method:'POST',body:'{}'});
+    if(status===200)toast('اعلان آزمایشی ارسال شد.');
+    else if(status===503){NOTIF.status='unconfigured';toast('اعلان روی سرور پیکربندی نشده است.');}
+    else if(status===409||status===410){
+      NOTIF.status='permission';
+      toast('اشتراک اعلان این دستگاه معتبر نیست؛ اعلان را دوباره فعال کنید.');
+    }
+    else toast('ارسال اعلان آزمایشی ناموفق بود؛ دوباره تلاش کنید.');
+  }catch(e){
+    toast('ارسال اعلان آزمایشی ناموفق بود؛ اتصال را بررسی کنید.');
+  }finally{
+    NOTIF.busy=false;
+    updateNotifRow();
+  }
+}
+/* On sign-in, silently re-register an existing granted subscription
+   (covers endpoint rotation the SW could not register, restored DBs).
+   Never requests permission on its own. */
+async function syncPushSubscription(){
+  try{
+    if(!CURRENT_USER?.id||!notificationsSupported())return;
+    if(Notification.permission!=='granted')return;
+    const reg=await navigator.serviceWorker.getRegistration();
+    const sub=reg?await reg.pushManager.getSubscription():null;
+    if(sub)await registerPushSubscription(sub);
+    NOTIF.stale=true;
+    if(ui.view==='settings')refreshNotificationStatus();
+  }catch(e){/* next open retries */}
+}
 /* The sidebar status is hidden on mobile/tablet, so an error also goes to
    a fixed banner that is visible at every width until sync succeeds. */
 function setSync(t,isError){
@@ -2052,8 +2721,11 @@ function stopLiveUpdates(){
   if(sseWatchdog){clearInterval(sseWatchdog);sseWatchdog=null;}
 }
 setInterval(pullState,60000);
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')pullState();});
-window.addEventListener('focus',pullState);
+setInterval(rolloverCheck,30000);
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState==='visible'){rolloverCheck();pullState();}
+});
+window.addEventListener('focus',()=>{rolloverCheck();pullState();});
 function inviteLink(token){return location.origin+'/#invite='+encodeURIComponent(token);}
 function pairLink(code){return location.origin+'/#pair='+encodeURIComponent(code);}
 function qrSvg(text){
@@ -2135,6 +2807,8 @@ function resetInMemorySession(){
   DB=seed();
   PENDING_DELETED=emptyDeleted();
   ui.detailId=null;ui.room=null;ui.calVisible={};
+  NOTIF.status='loading';NOTIF.stale=true;NOTIF.busy=false;
+  GCAL.status='loading';GCAL.stale=true;GCAL.busy=false;GCAL.email=null;
   closeDetail();
   authDialogLocked=false;
   closeDialog(true);
@@ -2160,14 +2834,16 @@ function landingParams(){
     // backward compatibility with previously shared links.
     const h=new URLSearchParams(location.hash.replace(/^#\/?/,''));
     const q=new URLSearchParams(location.search);
-    LANDING={invite:h.get('invite')||q.get('invite')||'',pair:h.get('pair')||q.get('pair')||''};
-  }catch(e){LANDING={invite:'',pair:''};}
+    LANDING={invite:h.get('invite')||q.get('invite')||'',pair:h.get('pair')||q.get('pair')||'',
+      view:h.get('view')||q.get('view')||'',tab:h.get('tab')||q.get('tab')||'',
+      gcal:q.get('gcal')||'',gcalReason:q.get('reason')||''};
+  }catch(e){LANDING={invite:'',pair:'',view:'',tab:'',gcal:'',gcalReason:''};}
   // Clear token/code from the URL immediately, whatever the auth state.
   try{history.replaceState(null,'',location.pathname);}catch(e){}
   return LANDING;
 }
 function clearLandingParams(){
-  LANDING={invite:'',pair:''};
+  LANDING={invite:'',pair:'',view:'',tab:'',gcal:'',gcalReason:''};
   try{history.replaceState(null,'',location.pathname);}catch(e){}
 }
 /* Account recovery: reachable only from the generic auth screen, so the
@@ -2234,7 +2910,7 @@ function showAuth(bootstrapped,force){
       '<p class="small" id="authErr" role="alert"></p>'+
       '<div class="dialog-actions"><button class="btn primary" type="submit">افزودن این دستگاه</button></div></form>';
   }else if(bootstrapped){
-    form='<h2>ورود به کارنامه</h2><p class="small muted">با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.</p><form id="authForm"><label class="f">نام نمایشی<input name="displayName" required maxlength="60" autocomplete="name"></label><label class="f">کد دعوت<input name="token" dir="ltr"></label><label class="f">یا کد جفت‌سازی (۸ نویسه)<input name="pairCode" dir="ltr" maxlength="8"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ورود</button></div></form>'+
+    form='<h2>ورود به کارنامه</h2><p class="small muted">با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.</p><form id="authForm"><label class="f">نام نمایشی<input name="displayName" required maxlength="60" autocomplete="name"></label><label class="f">کد دعوت<input name="token" dir="ltr"></label><label class="f">یا کد جفت‌سازی (۱۲ نویسه)<input name="pairCode" dir="ltr" maxlength="17" placeholder="XXXX-XXXX-XXXX" autocomplete="one-time-code" style="text-align:center;letter-spacing:2px"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ورود</button></div></form>'+
       '<div style="margin-top:14px;text-align:center"><button type="button" class="btn ghost sm" data-action="auth-recovery">'+ic('lock','sm')+'بازیابی حساب با کد بازیابی</button></div>';
   }else{
     form='<h2>راه‌اندازی کارنامه</h2><p class="small muted">حساب مالک را بسازید. فقط فضای شخصی خصوصی شما ساخته می‌شود؛ فضای مشترک را هر وقت خواستید خودتان می‌سازید. رمز راه‌اندازی در فایل محیط سرور شما تعریف شده است.</p><form id="authForm"><label class="f">نام شما<input name="displayName" required maxlength="60" autocomplete="name"></label><label class="f">رمز راه‌اندازی<input name="bootstrapSecret" type="password" required dir="ltr"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ساخت حساب مالک</button></div></form>';
@@ -2267,15 +2943,54 @@ function showAuth(bootstrapped,force){
     e.preventDefault();const fd=new FormData(e.target);const err=document.getElementById('authErr');
     let res;
     if(!bootstrapped)res=await api('/workspace/bootstrap',{method:'POST',body:JSON.stringify({displayName:fd.get('displayName'),bootstrapSecret:fd.get('bootstrapSecret'),deviceName:navigator.userAgent.slice(0,60)})});
-    else if(fd.get('pairCode'))res=await api('/workspace/devices/pair/redeem',{method:'POST',body:JSON.stringify({code:String(fd.get('pairCode')).trim().toUpperCase(),deviceName:navigator.userAgent.slice(0,60)})});
+    else if(fd.get('pairCode'))res=await api('/workspace/devices/pair/redeem',{method:'POST',body:JSON.stringify({code:String(fd.get('pairCode')).replace(/[^0-9A-Za-z]/g,'').toUpperCase(),deviceName:navigator.userAgent.slice(0,60)})});
     else res=await api('/workspace/invitations/redeem',{method:'POST',body:JSON.stringify({token:String(fd.get('token')||'').trim(),displayName:fd.get('displayName'),deviceName:navigator.userAgent.slice(0,60)})});
-    if(res.status>=300){err.textContent=res.data&&res.data.error==='already_bootstrapped'?'حساب مالک قبلاً ساخته شده است؛ با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.':res.data&&res.data.error==='legacy_migration_required'?'حساب قبلی در سرور وجود دارد و راه‌اندازی دوباره ممکن نیست؛ با مدیر سرور تماس بگیرید.':landing.invite?'پیوستن ناموفق بود؛ این دعوت معتبر نیست یا منقضی شده است.':landing.pair?'افزودن دستگاه ناموفق بود؛ کد جفت‌سازی منقضی شده است، از دستگاه اصلی کد تازه بگیرید.':'ورود ناموفق بود؛ کد یا رمز را بررسی کنید.';return;}
+    if(res.status>=300){err.textContent=res.data&&res.data.error==='pairing_locked'?'تلاش‌های ناموفق زیاد بوده است؛ چند دقیقه صبر کنید و دوباره تلاش کنید.':res.data&&res.data.error==='already_bootstrapped'?'حساب مالک قبلاً ساخته شده است؛ با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.':res.data&&res.data.error==='legacy_migration_required'?'حساب قبلی در سرور وجود دارد و راه‌اندازی دوباره ممکن نیست؛ با مدیر سرور تماس بگیرید.':landing.invite?'پیوستن ناموفق بود؛ این دعوت معتبر نیست یا منقضی شده است.':landing.pair?'افزودن دستگاه ناموفق بود؛ کد جفت‌سازی منقضی شده است، از دستگاه اصلی کد تازه بگیرید.':'ورود ناموفق بود؛ کد یا رمز را بررسی کنید.';return;}
     resetInMemorySession();
     CSRF=res.data.csrfToken||null;
     clearLandingParams();
     authDialogLocked=false;
     closeDialog(true);
     await loadState();
+  });
+}
+/* Notification deep links: /#view=tasks&tab=inbox, /#view=today,
+   /#view=habits, /#view=settings (see sw.js showV5Notification). */
+function applyDeepLink(view,tab){
+  if(view&&VIEWS[view])ui.view=view;
+  if(tab==='inbox'){ui.view='tasks';ui.taskTab='inbox';}
+  else if(tab==='mine'){ui.taskTab='mine';}
+}
+function applyLandingView(){
+  const landing=landingParams();
+  if(landing.view||landing.tab)applyDeepLink(landing.view,landing.tab);
+  if(landing.gcal){
+    // Return from the Google OAuth callback: land in Settings with the
+    // real outcome, and force a fresh status read.
+    ui.view='settings';
+    GCAL.stale=true;
+    const msg=landing.gcal==='connected'
+      ?'تقویم گوگل متصل شد و بلوک‌هایتان در حال همگام‌سازی است.'
+      :landing.gcal==='cancelled'
+        ?'اتصال به گوگل لغو شد.'
+        :'اتصال به گوگل ناموفق بود'+(landing.gcalReason?' ('+landing.gcalReason+')':'')+'.';
+    queueMicrotask(()=>toast(msg));
+  }
+}
+if('serviceWorker' in navigator&&navigator.serviceWorker.addEventListener){
+  navigator.serviceWorker.addEventListener('message',e=>{
+    const msg=e.data||{};
+    if(msg.type==='karnama-navigate'){
+      try{
+        const hash=String(msg.url||'').split('#')[1]||'';
+        const params=new URLSearchParams(hash.replace(/^\/?/,''));
+        applyDeepLink(params.get('view'),params.get('tab'));
+      }catch(err){}
+      render();
+      pullState();
+    }else if(msg.type==='karnama-push'){
+      pullState();
+    }
   });
 }
 async function loadState(){
@@ -2291,6 +3006,7 @@ async function loadState(){
   }
   CURRENT_USER=st.data.user;
   startLiveUpdates();
+  syncPushSubscription();
   loadUserCache(CURRENT_USER.id);
   const ai=document.getElementById('accountInfo');
   if(ai)ai.textContent=CURRENT_USER.displayName+(CURRENT_USER.role==='owner'?' · مالک':' · عضو');
@@ -2337,7 +3053,7 @@ document.addEventListener('click',async e=>{
       const code=(data.pairing&&data.pairing.code)||'';
       const link=pairLink(code);
       openDialog('<h2>افزودن دستگاه جدید</h2>'+
-      '<p class="small muted">با دوربین گوشی کد QR را اسکن کنید، یا کد را در دستگاه جدید وارد کنید. هر دو کوتاه‌عمرند.</p>'+
+      '<p class="small muted">با دوربین گوشی کد QR را اسکن کنید، یا کد را در دستگاه جدید وارد کنید. هر دو کوتاه‌عمرند و ساخت کد تازه، کد قبلی را باطل می‌کند.</p>'+
       '<div style="display:flex;justify-content:center;margin:14px 0"><div style="background:#fff;padding:10px;border-radius:14px;width:min(240px,70vw)">'+qrSvg(link)+'</div></div>'+
       '<div class="field"><label class="f">کد جفت‌سازی</label><input type="text" readonly dir="ltr" value="'+esc(code)+'" onclick="this.select()" style="text-align:center;font-size:20px;letter-spacing:3px;font-weight:800"></div>'+
       '<div class="field"><label class="f">لینک جفت‌سازی</label><input type="text" readonly dir="ltr" value="'+esc(link)+'" onclick="this.select()"></div>'+
@@ -2350,6 +3066,7 @@ document.addEventListener('click',async e=>{
 });
 
 landingParams();
+applyLandingView();
 render();
 loadState();
 if('serviceWorker' in navigator){

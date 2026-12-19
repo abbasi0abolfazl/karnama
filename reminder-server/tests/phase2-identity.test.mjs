@@ -42,7 +42,13 @@ async function req(baseUrl, path, { method = 'GET', body, cookie, csrfToken, ori
 
 test('Phase 2: owner bootstrap, public registration disable, invite, CSRF, pairing, device & member revocation', async () => {
   const db = openDatabase(':memory:');
-  const srv = await startTestServer(db);
+  // VAPID trio so push registration can use the V5 notifications route
+  // (legacy /team/push is disabled by default since wave 2.6).
+  const srv = await startTestServer(db, {
+    vapidPublicKey: 'B' + 'A'.repeat(86),
+    vapidPrivateKey: 'C'.repeat(43),
+    vapidSubject: 'mailto:owner@example.com',
+  });
   try {
     assert.equal((await req(srv.baseUrl, '/team/auth', {method:'POST', body:{displayName:'Not invited'}})).status,403);
     // 1. Invalid bootstrap secret rejected
@@ -92,7 +98,10 @@ test('Phase 2: owner bootstrap, public registration disable, invite, CSRF, pairi
     assert.equal((await req(srv.baseUrl,'/calendar/google/start',{method:'POST',cookie:ownerCookie,body:{}})).status,403);
     assert.equal((await req(srv.baseUrl,'/ai/parse-task',{method:'POST',cookie:ownerCookie,body:{text:'test'}})).status,403);
     assert.equal((await req(srv.baseUrl,'/workspace/status',{cookie:ownerCookie})).data.csrfToken,ownerCsrf);
-    assert.equal((await req(srv.baseUrl,'/team/teams',{method:'POST',cookie:ownerCookie,csrfToken:ownerCsrf,body:{name:'Team'}})).status,201);
+    // Legacy /team/* is disabled by default even for a valid session+CSRF.
+    const legacyTeam = await req(srv.baseUrl,'/team/teams',{method:'POST',cookie:ownerCookie,csrfToken:ownerCsrf,body:{name:'Team'}});
+    assert.equal(legacyTeam.status,403);
+    assert.equal(legacyTeam.data.error,'legacy_team_disabled');
     // 6. Bootstrap created only the personal workspace; owner explicitly
     // creates a shared workspace, then invites into it.
     assert.equal(boot.data.workspace.kind, 'personal');
@@ -164,8 +173,8 @@ test('Phase 2: owner bootstrap, public registration disable, invite, CSRF, pairi
     const pending = await req(srv.baseUrl,'/workspace/devices/pair',{method:'POST',cookie:memberCookie,csrfToken:memberCsrf,body:{}});
     assert.equal(pending.status,201);
     const pushSub = name => ({endpoint:'https://fcm.googleapis.com/fcm/send/'+name, keys:{p256dh:'A'.repeat(87),auth:'B'.repeat(22)}});
-    assert.equal((await req(srv.baseUrl,'/team/push',{method:'POST',cookie:memberCookie,csrfToken:memberCsrf,body:{subscription:pushSub('phone')}})).status,200);
-    assert.equal((await req(srv.baseUrl,'/team/push',{method:'POST',cookie:tabletCookie,csrfToken:pairRedeem.data.csrfToken,body:{subscription:pushSub('tablet')}})).status,200);
+    assert.equal((await req(srv.baseUrl,'/api/v5/notifications/subscription',{method:'POST',cookie:memberCookie,csrfToken:memberCsrf,body:{subscription:pushSub('phone')}})).status,200);
+    assert.equal((await req(srv.baseUrl,'/api/v5/notifications/subscription',{method:'POST',cookie:tabletCookie,csrfToken:pairRedeem.data.csrfToken,body:{subscription:pushSub('tablet')}})).status,200);
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM push_devices WHERE user_id=?').get(memberId).n,2);
     const phoneDeviceId = redeem.data.device.id;
     assert.equal((await req(srv.baseUrl,'/workspace/devices/'+phoneDeviceId,{method:'DELETE',cookie:ownerCookie,csrfToken:ownerCsrf})).status,200);
@@ -206,8 +215,13 @@ test('Phase 2: unauthenticated pairing redemption is bounded', async () => {
   const db = openDatabase(':memory:');
   const srv = await startTestServer(db);
   try {
-    for (let i=0;i<100;i++) assert.equal((await req(srv.baseUrl,'/workspace/devices/pair/redeem',{method:'POST',body:{code:'00000000'}})).status,400);
-    assert.equal((await req(srv.baseUrl,'/workspace/devices/pair/redeem',{method:'POST',body:{code:'00000000'}})).status,429);
+    // Wave 2.6 attempt budget: 10 failed redemptions per IP inside the
+    // window, then redemption locks with 429 + Retry-After.
+    for (let i=0;i<10;i++) assert.equal((await req(srv.baseUrl,'/workspace/devices/pair/redeem',{method:'POST',body:{code:'0000-0000-0000'}})).status,400);
+    const locked = await req(srv.baseUrl,'/workspace/devices/pair/redeem',{method:'POST',body:{code:'0000-0000-0000'}});
+    assert.equal(locked.status,429);
+    assert.equal(locked.data.error,'pairing_locked');
+    assert.ok(Number(locked.data.retryAfter) > 0);
   } finally { await srv.close(); db.close(); }
 });
 
