@@ -20,6 +20,10 @@ import {
   authorizeAndRedeemPairing,
   revokeDevice,
   revokeMember,
+  generateRecoveryCode,
+  redeemRecoveryCode,
+  listWorkspaceMembers,
+  removeWorkspaceMember,
 } from './auth.js';
 
 function sha256Hex(input) {
@@ -167,6 +171,14 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
     if (path === '/calendar/google/callback' && request.method === 'GET') return sendWebResponse(await calendar.callback(url));
 
     const isHttps = String(config.appOrigin || '').startsWith('https://');
+    // Sliding session renewal: authenticateSession extends expires_at once
+    // past half the TTL; re-issue the cookie (same attributes as login) so
+    // the browser Max-Age slides with it. Login-style routes below set
+    // their own Set-Cookie afterwards and overwrite this one.
+    const earlySession = authenticateSession(db, request);
+    if (earlySession?.sessionRenewed && earlySession.viaCookie) {
+      response.setHeader('Set-Cookie', sessionCookieHeader(earlySession.sessionToken, { secure: isHttps }));
+    }
     if (path === '/workspace/status' && request.method === 'GET') {
       const bootstrapped = isWorkspaceBootstrapped(db);
       const user = authUser(request);
@@ -226,9 +238,26 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       response.setHeader('Set-Cookie', sessionCookieHeader(res.sessionToken, { secure: isHttps }));
       return reply(201, { device: res.device, csrfToken: res.csrfToken });
     }
+    if (path === '/auth/recover' && request.method === 'POST') {
+      // Unauthenticated, rate-limited like invite redeem.
+      const rl = allowAuthAttempt('recover', request, config.inviteRateLimit || 30);
+      if (!rl.ok) { response.setHeader('Retry-After', String(rl.retryAfter)); return reply(429, { error: 'rate_limited' }); }
+      const parsed = await readJsonBody(request, 4096);
+      if (!parsed.ok) return reply(parsed.status, { error: parsed.error });
+      const res = redeemRecoveryCode(db, { code: parsed.data?.code, deviceName: parsed.data?.deviceName });
+      if (res.error) return reply(res.status, { error: res.error });
+      response.setHeader('Set-Cookie', sessionCookieHeader(res.sessionToken, { secure: isHttps }));
+      return reply(201, { user: res.user, device: res.device, csrfToken: res.csrfToken });
+    }
     // All cookie-authenticated mutations, not just workspace routes.
     const session = authenticateSession(db, request);
     if (session && !verifyCsrf(request, session)) return reply(403, { error: 'csrf_invalid' });
+    if (path === '/auth/recovery-code' && request.method === 'POST') {
+      const user = authUser(request);
+      if (!user || !user.session) return reply(401, { error: 'unauthorized' });
+      const res = generateRecoveryCode(db, { userId: user.id });
+      return reply(res.status, res.error ? { error: res.error } : { recoveryCode: res.recoveryCode });
+    }
     if (path === '/api/v5' || path.startsWith('/api/v5/')) {
       const user = authUser(request);
       if (!user || !user.session) return reply(401, { error: 'unauthorized' });
@@ -275,9 +304,24 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
         return reply(res.status, res.error ? { error: res.error } : { ok: true });
       }
       if (path === '/workspace/members' && request.method === 'GET') {
-        if (user.role !== 'owner') return reply(403, { error: 'owner_required' });
-        const members = db.prepare('SELECT wm.user_id AS userId, u.display_name AS displayName, wm.role, wm.status, wm.joined_at AS joinedAt, wm.revoked_at AS revokedAt FROM workspace_memberships wm JOIN users u ON u.id = wm.user_id WHERE wm.workspace_id = ? ORDER BY wm.joined_at ASC').all(user.workspaceId);
-        return reply(200, { members });
+        // Per-workspace list: any active member of THAT workspace may read
+        // it. (The old no-param form returned the session/personal
+        // workspace's members and is gone; workspaceId is required.)
+        const workspaceId = url.searchParams.get('workspaceId') || '';
+        if (!workspaceId) return reply(400, { error: 'workspace_id_required' });
+        const res = listWorkspaceMembers(db, { workspaceId, actorUserId: user.id });
+        return reply(res.status, res.error ? { error: res.error } : { members: res.members });
+      }
+      if (path === '/workspace/members' && request.method === 'DELETE') {
+        // Per-workspace removal (owner only, one workspace, sessions kept).
+        // The legacy DELETE /workspace/members/:userId below remains the
+        // global revoke (all devices/sessions) for backward compatibility.
+        const workspaceId = url.searchParams.get('workspaceId') || '';
+        const targetUserId = url.searchParams.get('userId') || '';
+        if (!workspaceId) return reply(400, { error: 'workspace_id_required' });
+        if (!targetUserId) return reply(400, { error: 'user_id_required' });
+        const res = removeWorkspaceMember(db, { workspaceId, actorUserId: user.id, targetUserId });
+        return reply(res.status, res.error ? { error: res.error } : { ok: true });
       }
       const memDel = /^\/workspace\/members\/([^/]+)$/.exec(path);
       if (memDel && request.method === 'DELETE') {

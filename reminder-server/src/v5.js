@@ -10,14 +10,27 @@
 //                                        numbers ending today; weeklyDone
 //                                        counts days meeting the daily target;
 //                                        assignee 'team' = whole team (team
-//                                        members see it as inbox).
-//                                        Auto-provisions the caller's personal
-//                                        workspace (شخصی) + دانشگاه/تدریس/تحقیق
-//                                        projects on first use.
+//                                        members see it as inbox). Reminder
+//                                        fields come only from the viewer's
+//                                        own private plan, never the shared
+//                                        task row. Auto-provisions the
+//                                        caller's personal workspace (شخصی)
+//                                        on first use, with no default
+//                                        projects.
 //   POST   /api/v5/sync                  Transactional reconcile of client
 //                                        state. Absence never deletes; only
 //                                        deleted:{tasks,blocks,habits,projects}
-//                                        soft-deletes. Private fields
+//                                        soft-deletes. Short/edited alias
+//                                        fields (done, project, due, ws,
+//                                        assignee, block start/end) win over
+//                                        stale long twins when present.
+//                                        Stale references (revoked assignee,
+//                                        deleted team/project) and overlong
+//                                        text are sanitized per-entry and
+//                                        reported in warnings:[{type,id?,
+//                                        message}] instead of failing the
+//                                        whole sync; authorization failures
+//                                        still fail. Private fields
 //                                        (planned/reminder/privateNote/blockId)
 //                                        are written to the caller's own
 //                                        private_plans row only. baseVersion is
@@ -68,11 +81,11 @@ import {createHash, randomUUID} from 'node:crypto';
 
 const MAX_BODY_BYTES = 1_048_576;
 const PERSONAL_NAME = 'شخصی';
-const DEFAULT_PROJECTS = [
-  {name: 'دانشگاه', color: '#7c9eff'},
-  {name: 'تدریس', color: '#ffb86b'},
-  {name: 'تحقیق', color: '#8be0a4'},
-];
+// Prototype seed project ids (v5-app.js seed state). A stale client cache
+// carrying these must never (re)create default projects server-side; a
+// user-created project that happens to share a seed name has a different
+// id and is unaffected.
+const SEED_PROJECT_IDS = new Set(['p-uni', 'p-teach', 'p-research']);
 const ASSIGNMENT_STATUSES = ['none', 'pending', 'accepted', 'clarification'];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX_COLOR_RE = /^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i;
@@ -94,6 +107,24 @@ const notFound = (error = 'not_found') => new HttpError(404, error);
 
 const has = (obj, key) => obj != null && Object.prototype.hasOwnProperty.call(obj, key);
 const nowMs = () => Date.now();
+// Alias precedence: the short/edited field is authoritative whenever its
+// key is present (even null, which clears); the long twin is only a
+// fallback for payloads that send long fields alone (granular API).
+const pickAlias = (obj, short, long) => (
+  has(obj, short) && obj[short] !== undefined ? obj[short] : obj[long]
+);
+const hasAlias = (obj, short, long) => (
+  (has(obj, short) && obj[short] !== undefined) || (has(obj, long) && obj[long] !== undefined)
+);
+// Sync tolerance context: {warnings: [], suppress?: boolean}. Granular
+// routes pass null and stay strict (400 on invalid references).
+function warn(syncCtx, type, id, message) {
+  if (!syncCtx || syncCtx.suppress) return;
+  const entry = id ? {type, id, message} : {type, message};
+  if (!syncCtx.warnings.some(w => w.type === type && w.id === entry.id && w.message === message)) {
+    syncCtx.warnings.push(entry);
+  }
+}
 
 export function tehranToday(date = new Date()) {
   return new Intl.DateTimeFormat('en-CA', {
@@ -115,7 +146,7 @@ function cleanDate(value, error = 'invalid_date') {
   if (!isValidDate(value)) throw bad(error);
   return value;
 }
-function cleanString(value, {max = 500, required = false, error = 'invalid_string'} = {}) {
+function cleanString(value, {max = 500, required = false, error = 'invalid_string', syncCtx = null, warnId = null, label = 'متن'} = {}) {
   if (value === null || value === undefined) {
     if (required) throw bad(error);
     return null;
@@ -123,14 +154,20 @@ function cleanString(value, {max = 500, required = false, error = 'invalid_strin
   if (typeof value !== 'string') throw bad(error);
   const trimmed = value.trim();
   if (required && !trimmed) throw bad(error);
-  if (trimmed.length > max) throw bad(error);
+  if (trimmed.length > max) {
+    // Whole-state sync must not wedge on one overlong field: truncate so
+    // the user's data survives, and tell them via warnings.
+    if (!syncCtx) throw bad(error);
+    warn(syncCtx, 'truncated', warnId, `${label} بیش از حد طولانی بود و کوتاه شد.`);
+    return [...trimmed].slice(0, max).join('');
+  }
   return trimmed || null;
 }
-function cleanTitle(value, error = 'invalid_title') {
-  return cleanString(value, {max: 500, required: true, error});
+function cleanTitle(value, error = 'invalid_title', syncCtx = null, warnId = null) {
+  return cleanString(value, {max: 500, required: true, error, syncCtx, warnId, label: 'عنوان'});
 }
-function cleanName(value, error = 'invalid_name') {
-  return cleanString(value, {max: 120, required: true, error});
+function cleanName(value, error = 'invalid_name', syncCtx = null, warnId = null) {
+  return cleanString(value, {max: 120, required: true, error, syncCtx, warnId, label: 'نام'});
 }
 function cleanColor(value) {
   if (value === null || value === undefined || value === '') return null;
@@ -238,6 +275,32 @@ function reminderTimeOfDay(stored) {
     timeZone: 'Asia/Tehran', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
   }).format(new Date(ms));
 }
+// 'HH:MM' (Persian/Arabic digits allowed) -> normalized 'HH:MM', else null.
+function reminderTimeInput(value) {
+  if (typeof value !== 'string') return null;
+  const v = value.trim()
+    .replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+  if (!/^\d{1,2}:\d{2}$/.test(v)) return null;
+  const min = cleanMinutes(v, 'invalid_reminder');
+  if (min >= 1440) throw bad('invalid_reminder');
+  return minutesToTime(min);
+}
+// Tehran calendar date of a stored reminder, or null for time-of-day ones.
+function reminderDatePart(stored) {
+  if (!stored) return null;
+  if (isValidDate(stored)) return stored;
+  const ms = reminderToMs(stored);
+  return ms === null ? null : tehranToday(new Date(ms));
+}
+// Same reminder value/instant, regardless of string format.
+function sameReminder(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const ma = reminderToMs(a);
+  const mb = reminderToMs(b);
+  return ma !== null && mb !== null && ma === mb;
+}
 function cleanId(value, error = 'invalid_id') {
   if (value === null || value === undefined || value === '') return null;
   if (typeof value !== 'string' || value.length > 200) throw bad(error);
@@ -317,6 +380,25 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       try { db.exec('ROLLBACK'); } catch {}
       throw err;
     }
+  }
+
+  // Legacy shared-task reminders: granular create used to store the
+  // creator's reminder on the task row, where it leaked to every member.
+  // Move any such value into the creator's private plan (only if they have
+  // no reminder there yet) and clear the shared row. Idempotent; runs once
+  // per handler creation.
+  if (get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'tasks'")
+    && get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'private_plans'")) {
+    tx(() => {
+      run(
+        `INSERT INTO private_plans (task_id, user_id, planned_date, reminder_at, private_note, block_id, updated_at)
+         SELECT id, creator_id, NULL, reminder_at, NULL, NULL, ? FROM tasks WHERE reminder_at IS NOT NULL
+         ON CONFLICT(task_id, user_id) DO UPDATE SET reminder_at = excluded.reminder_at
+         WHERE private_plans.reminder_at IS NULL`,
+        nowMs(),
+      );
+      run('UPDATE tasks SET reminder_at = NULL WHERE reminder_at IS NOT NULL');
+    });
   }
 
   // ---- workspaces / access -------------------------------------------------
@@ -415,12 +497,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       'INSERT INTO workspaces (id, name, owner_user_id, bootstrap_completed, created_at, kind, color) VALUES (?, ?, ?, 0, ?, ?, ?)',
       id, PERSONAL_NAME, userId, now, 'personal', '#8be0a4',
     );
-    for (const p of DEFAULT_PROJECTS) {
-      run(
-        'INSERT INTO projects (id, workspace_id, name, color, archived, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?)',
-        randomUUID(), id, p.name, p.color, userId, now, now,
-      );
-    }
+    // No default projects: the user creates their own.
     ws = workspaceById(id);
     return ws;
   }
@@ -470,7 +547,10 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       : row.assignee_name;
     const mine = row.assignee_id === userId;
     const teamMine = row.assignee_name === 'team' && row.team_id && myTeamIdsSet.has(row.team_id);
-    const storedReminder = privatePlan?.reminder_at ?? row.reminder_at ?? null;
+    // Reminders are private planning: only the viewer's own plan counts.
+    // The shared task row never carries one (legacy values are migrated
+    // to the creator's plan at handler creation).
+    const storedReminder = privatePlan?.reminder_at ?? null;
     return {
       id: row.id,
       title: row.title,
@@ -675,39 +755,65 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
   // Resolve project ref (id or name) inside a workspace. A bare name that
   // does not exist yet auto-creates the project (prototype state stores
   // project names); an unknown server-style id resolves to null.
-  function resolveProject(op, ref, ws, user, {autoCreate = true} = {}) {
+  function resolveProject(op, ref, ws, user, {autoCreate = true, syncCtx = null, warnId = null} = {}) {
     if (ref === null || ref === undefined || ref === '') return null;
-    if (typeof ref !== 'string' || ref.length > 200) throw bad('invalid_project');
+    if (typeof ref !== 'string' || ref.length > 200) {
+      if (!syncCtx) throw bad('invalid_project');
+      warn(syncCtx, 'project_missing', warnId, 'پروژهٔ این کار پیدا نشد و از کار جدا شد.');
+      return null;
+    }
     const candidates = [ref, mapClientId(`project:${ws.id}`, ref)];
     for (const id of candidates) {
-      const row = get('SELECT * FROM projects WHERE id = ? AND deleted_at IS NULL', id);
+      const row = get('SELECT * FROM projects WHERE id = ?', id);
       if (row) {
-        if (row.workspace_id !== ws.id) throw bad('invalid_project');
+        if (row.deleted_at) {
+          warn(syncCtx, 'project_missing', warnId, 'پروژهٔ این کار حذف شده بود و از کار جدا شد.');
+          return null;
+        }
+        if (row.workspace_id !== ws.id) {
+          if (!syncCtx) throw bad('invalid_project');
+          warn(syncCtx, 'project_missing', warnId, 'پروژهٔ این کار در فضای دیگری است و از کار جدا شد.');
+          return null;
+        }
         return row;
       }
+    }
+    if (SEED_PROJECT_IDS.has(ref)) {
+      // Anti-resurrection: a seed id with no server project behind it
+      // never auto-creates a default project.
+      warn(syncCtx, 'seed_project_skipped', warnId, 'پروژهٔ پیش‌فرض قدیمی دوباره ساخته نشد.');
+      return null;
     }
     const byName = get(
       'SELECT * FROM projects WHERE workspace_id = ? AND name = ? AND deleted_at IS NULL ORDER BY created_at ASC',
       ws.id, ref,
     );
     if (byName) return byName;
-    if (!autoCreate || UUID_RE.test(ref) || ref.startsWith('v5:')) return null;
+    if (!autoCreate || UUID_RE.test(ref) || ref.startsWith('v5:')) {
+      warn(syncCtx, 'project_missing', warnId, 'پروژهٔ این کار پیدا نشد و از کار جدا شد.');
+      return null;
+    }
     const now = nowMs();
     const id = mapClientId(`project:${ws.id}`, ref);
     run(
       'INSERT INTO projects (id, workspace_id, name, color, archived, created_by, created_at, updated_at) VALUES (?, ?, ?, NULL, 0, ?, ?, ?)',
-      id, ws.id, cleanName(ref, 'invalid_project'), user.id, now, now,
+      id, ws.id, cleanName(ref, 'invalid_project', syncCtx, warnId), user.id, now, now,
     );
     markChanged(op, ws);
     return get('SELECT * FROM projects WHERE id = ?', id);
   }
-  function resolveTeam(ref, ws) {
+  function resolveTeam(ref, ws, {syncCtx = null, warnId = null} = {}) {
     if (ref === null || ref === undefined || ref === '') return null;
-    if (typeof ref !== 'string' || ref.length > 200) throw bad('invalid_team');
+    const missing = () => {
+      if (!syncCtx) throw bad('invalid_team');
+      warn(syncCtx, 'team_missing', warnId, 'تیم این کار پیدا نشد و از کار جدا شد.');
+      return null;
+    };
+    if (typeof ref !== 'string' || ref.length > 200) return missing();
     for (const id of [ref, mapClientId(`team:${ws.id}`, ref)]) {
-      const row = get('SELECT * FROM workspace_teams WHERE id = ? AND deleted_at IS NULL', id);
+      const row = get('SELECT * FROM workspace_teams WHERE id = ?', id);
       if (row) {
-        if (row.workspace_id !== ws.id) throw bad('invalid_team');
+        if (row.deleted_at || row.workspace_id !== ws.id) return missing();
         return row;
       }
     }
@@ -716,45 +822,60 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       ws.id, ref,
     );
     if (byName) return byName;
-    throw bad('invalid_team');
+    return missing();
   }
-  // Returns {assigneeId, assigneeName}. Unresolved names are kept as
-  // assignee_name (delegated to someone outside the workspace).
-  function resolveAssignee(input, ws, user, existing = null, teamId = null) {
+  // Returns {assigneeId, assigneeName}. Precedence: assignee ('me' /
+  // 'team' / member name / null) wins over stale assigneeId/assigneeName
+  // twins whenever present; long fields alone (granular API) still work.
+  // Unresolved names in a personal workspace are kept as assignee_name
+  // (delegated to someone outside). In sync, a revoked/non-member
+  // assignee is sanitized to the creator instead of wedging the sync;
+  // granular routes stay strict.
+  function resolveAssignee(input, ws, user, existing = null, teamId = null, {syncCtx = null, warnId = null} = {}) {
+    const hasShort = has(input, 'assignee') && input.assignee !== undefined;
     const hasId = has(input, 'assigneeId') && input.assigneeId !== undefined;
-    const hasName = has(input, 'assignee') && input.assignee !== undefined;
-    if (!hasId && !hasName) {
-      if (existing) return {assigneeId: existing.assignee_id, assigneeName: existing.assignee_name, changed: false};
+    const hasLongName = has(input, 'assigneeName') && input.assigneeName !== undefined;
+    if (!hasShort && !hasId && !hasLongName) {
+      if (existing) return {assigneeId: existing.assignee_id, assigneeName: existing.assignee_name};
       return ws.kind === 'personal'
-        ? {assigneeId: user.id, assigneeName: null, changed: true}
-        : {assigneeId: null, assigneeName: null, changed: true};
+        ? {assigneeId: user.id, assigneeName: null}
+        : {assigneeId: null, assigneeName: null};
     }
     const members = membersOf(ws);
-    if (hasId && input.assigneeId) {
+    const sanitize = () => {
+      if (!syncCtx) throw bad('invalid_assignee');
+      warn(syncCtx, 'assignee_sanitized', warnId,
+        'مسئول این کار دیگر عضو این فضا نیست؛ کار به سازنده‌اش برگشت.');
+      return {assigneeId: existing?.creator_id ?? user.id, assigneeName: null};
+    };
+    if (!hasShort && hasId && (input.assigneeId || !hasLongName || !input.assigneeName)) {
+      if (!input.assigneeId) return {assigneeId: null, assigneeName: null};
       const member = members.find(m => m.id === input.assigneeId);
-      if (!member) throw bad('invalid_assignee');
-      return {assigneeId: member.id, assigneeName: null, changed: true};
+      if (!member) return sanitize();
+      return {assigneeId: member.id, assigneeName: null};
     }
-    const name = hasName ? cleanString(input.assignee, {max: 120, error: 'invalid_assignee'}) : null;
-    if (!name) return {assigneeId: null, assigneeName: null, changed: true};
+    const rawName = hasShort ? input.assignee : input.assigneeName;
+    if (rawName !== null && typeof rawName !== 'string') return sanitize();
+    if (typeof rawName === 'string' && rawName.trim().length > 120) return sanitize();
+    const name = cleanString(rawName, {max: 120, error: 'invalid_assignee'});
+    if (!name) return {assigneeId: null, assigneeName: null};
     if (name === 'me' || name === (user.display_name ?? user.displayName)) {
-      return {assigneeId: user.id, assigneeName: null, changed: true};
+      return {assigneeId: user.id, assigneeName: null};
     }
     if (name === 'team') {
       // Whole-team assignment requires an actual team; direct member
       // assignment does not.
-      if (!teamId) throw bad('invalid_assignee');
-      return {assigneeId: null, assigneeName: 'team', changed: true};
+      if (!teamId) return sanitize();
+      return {assigneeId: null, assigneeName: 'team'};
     }
     const member = members.find(m => m.name === name);
-    if (member) return {assigneeId: member.id, assigneeName: null, changed: true};
-    if (existing && existing.assignee_name === name) {
-      // Stale sync copy of an already-stored assignee (e.g. member since
-      // removed): keep server value instead of failing the whole sync.
-      return {assigneeId: existing.assignee_id, assigneeName: existing.assignee_name, changed: false};
+    if (member) return {assigneeId: member.id, assigneeName: null};
+    if (existing && existing.assignee_name === name && !existing.assignee_id) {
+      // Already-stored external assignee name: keep server value.
+      return {assigneeId: existing.assignee_id, assigneeName: existing.assignee_name};
     }
-    if (ws.kind === 'shared') throw bad('invalid_assignee');
-    return {assigneeId: null, assigneeName: name, changed: true};
+    if (ws.kind === 'shared') return sanitize();
+    return {assigneeId: null, assigneeName: name};
   }
   function resolveBlockRef(ref, user) {
     if (ref === null || ref === undefined || ref === '') return null;
@@ -767,25 +888,109 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
     if (row.owner_id !== user.id && !(row.visibility === 'shared' && canAccess(ws, user.id))) return null;
     return row;
   }
+  // Resolve a reminder input against the stored private-plan value.
+  // Projection sends reminder 'HH:MM' + reminderAt (full stored value);
+  // an untouched round-trip must reproduce the stored value exactly, so
+  // a time-of-day that still matches the stored reminder (or a reminderAt
+  // matching it) never re-dates. Editing only the time keeps the stored
+  // date context (unless planned was changed in the same payload).
+  // reminder:null clears, except a date-only reminderAt (whose projected
+  // reminder is null) is preserved. reminderAt alone (granular) works.
+  function resolveReminderInput(input, existing, planned, plannedChanged, dueDate) {
+    const stored = existing?.reminder_at ?? null;
+    const hasShort = has(input, 'reminder') && input.reminder !== undefined;
+    const hasLong = has(input, 'reminderAt') && input.reminderAt !== undefined;
+    if (!hasShort && !hasLong) return stored;
+    if (!hasShort) {
+      if (!input.reminderAt) return null;
+      const cleaned = cleanReminder(input.reminderAt, planned || dueDate || tehranToday());
+      if (sameReminder(cleaned, stored)) return stored;
+      // Preserve a valid client datetime string verbatim for stability.
+      return typeof input.reminderAt === 'string'
+        && reminderToMs(input.reminderAt.trim()) === reminderToMs(cleaned)
+        ? input.reminderAt.trim() : cleaned;
+    }
+    if (!input.reminder) {
+      if (hasLong && isValidDate(input.reminderAt)) {
+        return sameReminder(input.reminderAt, stored) ? stored : input.reminderAt;
+      }
+      return null;
+    }
+    const time = reminderTimeInput(input.reminder);
+    if (time) {
+      // Time-only input whose date context (planned) was edited in the
+      // same payload, with no full reminderAt twin: follow the new date.
+      if (plannedChanged && planned && !hasLong && reminderDatePart(stored) !== planned) {
+        return `${planned}T${time}:00+03:30`;
+      }
+      if (stored && reminderTimeOfDay(stored) === time
+        && (!hasLong || !input.reminderAt || sameReminder(input.reminderAt, stored)
+          || reminderTimeOfDay(input.reminderAt) === time)) {
+        // Untouched time (reminderAt absent/stale-but-same-time/matching):
+        // keep the full stored datetime. A reminderAt carrying a
+        // different date with the same time is a date edit, handled below
+        // only when it does not match the stored value.
+        if (!hasLong || !input.reminderAt || sameReminder(input.reminderAt, stored)) return stored;
+      }
+      if (hasLong && input.reminderAt && reminderTimeOfDay(input.reminderAt) === time
+        && !sameReminder(input.reminderAt, stored)) {
+        const cleaned = cleanReminder(input.reminderAt);
+        if (sameReminder(cleaned, stored)) return stored;
+        return typeof input.reminderAt === 'string'
+          && reminderToMs(input.reminderAt.trim()) === reminderToMs(cleaned)
+          ? input.reminderAt.trim() : cleaned;
+      }
+      if (stored && reminderTimeOfDay(stored) === time && !plannedChanged) return stored;
+      const dateContext = (plannedChanged && planned) || reminderDatePart(stored)
+        || planned || dueDate || tehranToday();
+      return `${dateContext}T${time}:00+03:30`;
+    }
+    const cleaned = cleanReminder(input.reminder, planned || dueDate || tehranToday());
+    if (sameReminder(cleaned, stored)) return stored;
+    return typeof input.reminder === 'string'
+      && reminderToMs(input.reminder.trim()) === reminderToMs(cleaned)
+      ? input.reminder.trim() : cleaned;
+  }
   // Write the caller's private fields for a task. Only keys present in input
   // are touched; explicit null clears.
-  function writePrivatePlan(op, taskId, input, user, {dueDate = null} = {}) {
-    const keys = ['planned', 'plannedDate', 'reminder', 'privateNote', 'blockId'];
+  function writePrivatePlan(op, taskId, input, user, {dueDate = null, syncCtx = null} = {}) {
+    const keys = ['planned', 'plannedDate', 'reminder', 'reminderAt', 'privateNote', 'blockId'];
     if (!keys.some(k => has(input, k) && input[k] !== undefined)) return;
     const existing = get('SELECT * FROM private_plans WHERE task_id = ? AND user_id = ?', taskId, user.id);
-    const planned = has(input, 'planned') || has(input, 'plannedDate')
-      ? cleanDate(input.planned ?? input.plannedDate, 'invalid_planned_date')
+    const planned = hasAlias(input, 'planned', 'plannedDate')
+      ? cleanDate(pickAlias(input, 'planned', 'plannedDate'), 'invalid_planned_date')
       : (existing?.planned_date ?? null);
-    const reminder = has(input, 'reminder')
-      ? cleanReminder(input.reminder, planned || dueDate || tehranToday())
-      : (existing?.reminder_at ?? null);
+    const plannedChanged = hasAlias(input, 'planned', 'plannedDate')
+      && planned !== (existing?.planned_date ?? null);
+    let reminder;
+    try {
+      reminder = resolveReminderInput(input, existing, planned, plannedChanged, dueDate);
+    } catch (err) {
+      if (!syncCtx || !(err instanceof HttpError)) throw err;
+      warn(syncCtx, 'invalid_reminder', input.id ?? taskId,
+        'یادآور این کار معتبر نبود و مقدار قبلی حفظ شد.');
+      reminder = existing?.reminder_at ?? null;
+    }
     const privateNote = has(input, 'privateNote')
-      ? cleanString(input.privateNote, {max: 5000, error: 'invalid_private_note'})
+      ? cleanString(input.privateNote, {
+        max: 5000, error: 'invalid_private_note', syncCtx, warnId: input.id ?? taskId, label: 'یادداشت خصوصی',
+      })
       : (existing?.private_note ?? null);
     let blockId = existing?.block_id ?? null;
     if (has(input, 'blockId')) {
-      const block = resolveBlockRef(input.blockId, user);
-      blockId = block?.id ?? null;
+      try {
+        const block = resolveBlockRef(input.blockId, user);
+        blockId = block?.id ?? null;
+        if (input.blockId && !block) {
+          warn(syncCtx, 'block_missing', input.id ?? taskId,
+            'بلوک این کار پیدا نشد و پیوندش برداشته شد.');
+        }
+      } catch (err) {
+        if (!syncCtx || !(err instanceof HttpError)) throw err;
+        warn(syncCtx, 'block_missing', input.id ?? taskId,
+          'بلوک این کار پیدا نشد و پیوندش برداشته شد.');
+        blockId = null;
+      }
     }
     const now = nowMs();
     if (!existing) {
@@ -842,46 +1047,65 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
     }
     return null;
   }
-  function normalizeTaskFields(op, input, ws, user, existing = null) {
-    const title = has(input, 'title') || !existing ? cleanTitle(input.title) : existing.title;
+  function normalizeTaskFields(op, input, ws, user, existing = null, {syncCtx = null} = {}) {
+    const warnId = input.id ?? existing?.id ?? null;
+    const title = has(input, 'title') || !existing
+      ? cleanTitle(input.title, 'invalid_title', syncCtx, warnId) : existing.title;
     const notes = has(input, 'notes')
-      ? (cleanString(input.notes, {max: 10000, error: 'invalid_notes'}) ?? '')
+      ? (cleanString(input.notes, {
+        max: 10000, error: 'invalid_notes', syncCtx, warnId, label: 'توضیحات',
+      }) ?? '')
       : (existing?.notes ?? '');
     let projectId = existing?.project_id ?? null;
-    if (has(input, 'projectId') || has(input, 'project')) {
-      projectId = resolveProject(op, input.projectId ?? input.project, ws, user)?.id ?? null;
+    if (hasAlias(input, 'project', 'projectId')) {
+      projectId = resolveProject(op, pickAlias(input, 'project', 'projectId'), ws, user,
+        {syncCtx, warnId})?.id ?? null;
     }
     let teamId = existing?.team_id ?? null;
-    if (has(input, 'teamId') || has(input, 'team')) {
-      teamId = resolveTeam(input.teamId ?? input.team, ws)?.id ?? null;
+    if (hasAlias(input, 'teamId', 'team')) {
+      teamId = resolveTeam(pickAlias(input, 'teamId', 'team'), ws, {syncCtx, warnId})?.id ?? null;
     }
-    const assignee = resolveAssignee(input, ws, user, existing, teamId);
-    const dueDate = has(input, 'due') || has(input, 'dueDate')
-      ? cleanDate(input.due ?? input.dueDate, 'invalid_due_date')
+    const assignee = resolveAssignee(input, ws, user, existing, teamId, {syncCtx, warnId});
+    const dueDate = hasAlias(input, 'due', 'dueDate')
+      ? cleanDate(pickAlias(input, 'due', 'dueDate'), 'invalid_due_date')
       : (existing?.due_date ?? null);
     const recurrence = has(input, 'recurrence')
       ? cleanRecurrence(input.recurrence)
       : (existing?.recurrence ?? null);
     let status = existing?.status ?? 'open';
-    if (has(input, 'done')) {
+    if (has(input, 'done') && input.done !== undefined) {
       if (typeof input.done !== 'boolean') throw bad('invalid_done');
       status = input.done ? 'done' : 'open';
-    }
-    if (has(input, 'status')) {
+    } else if (has(input, 'status') && input.status !== undefined) {
       if (!['open', 'done'].includes(input.status)) throw bad('invalid_status');
       status = input.status;
     }
+    // Assignment status: a changed assignee resets it (pending for anyone
+    // other than the creator/the caller, none for creator/me/unassigned),
+    // regardless of a stale client assignmentStatus twin. With an
+    // unchanged assignee, only the assignee (or a team member) may move
+    // it via sync; the creator's stale copy cannot revert an acceptance.
+    const creatorId = existing?.creator_id ?? user.id;
+    const identityChanged = !existing
+      || assignee.assigneeId !== existing.assignee_id
+      || assignee.assigneeName !== existing.assignee_name;
     let assignmentStatus;
-    if (has(input, 'assignmentStatus') && input.assignmentStatus !== undefined) {
-      if (!ASSIGNMENT_STATUSES.includes(input.assignmentStatus)) throw bad('invalid_assignment_status');
-      assignmentStatus = input.assignmentStatus;
-    } else if (!existing || assignee.changed) {
-      assignmentStatus = (assignee.assigneeId && assignee.assigneeId !== user.id) || assignee.assigneeName
+    if (identityChanged) {
+      assignmentStatus = assignee.assigneeName
+        || (assignee.assigneeId && assignee.assigneeId !== creatorId && assignee.assigneeId !== user.id)
         ? 'pending' : 'none';
-      // Reassignment by someone other than the creator keeps it simple:
-      // assigned to a third party is pending until they accept.
-      if (assignee.assigneeId && existing && assignee.assigneeId === existing.creator_id) {
-        assignmentStatus = 'none';
+    } else if (has(input, 'assignmentStatus') && input.assignmentStatus !== undefined) {
+      if (!ASSIGNMENT_STATUSES.includes(input.assignmentStatus)) {
+        if (!syncCtx) throw bad('invalid_assignment_status');
+        warn(syncCtx, 'invalid_assignment_status', warnId,
+          'وضعیت واگذاری این کار معتبر نبود و مقدار قبلی حفظ شد.');
+        assignmentStatus = existing.assignment_status;
+      } else if (syncCtx
+        && assignee.assigneeId !== user.id
+        && !(assignee.assigneeName === 'team' && teamId && myTeamIds(user.id).has(teamId))) {
+        assignmentStatus = existing.assignment_status;
+      } else {
+        assignmentStatus = input.assignmentStatus;
       }
     } else {
       assignmentStatus = existing.assignment_status;
@@ -922,9 +1146,11 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
     }
     return false;
   }
-  function normalizeHabitFields(input, existing = null) {
+  function normalizeHabitFields(input, existing = null, {syncCtx = null} = {}) {
     const pick = (key, col, fallback = null) => (has(input, key) ? input[key] : (existing?.[col] ?? fallback));
-    const name = has(input, 'name') || !existing ? cleanName(input.name, 'invalid_habit_name') : existing.name;
+    const name = has(input, 'name') || !existing
+      ? cleanName(input.name, 'invalid_habit_name', syncCtx, input.id ?? existing?.id ?? null)
+      : existing.name;
     const type = cleanString(pick('type', 'type', 'count'), {max: 32, error: 'invalid_habit_type'}) ?? 'count';
     const unit = cleanString(pick('unit', 'unit'), {max: 32, error: 'invalid_habit_unit'});
     const target = cleanNumber(pick('target', 'target'), {min: 0, error: 'invalid_habit_target'});
@@ -942,9 +1168,17 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
     const startDate = has(input, 'startDate') ? cleanDate(input.startDate) : (existing?.start_date ?? null);
     const endDate = has(input, 'endDate') ? cleanDate(input.endDate) : (existing?.end_date ?? null);
     if (startDate && endDate && endDate < startDate) throw bad('invalid_habit_dates');
-    const reminder = has(input, 'reminder')
-      ? cleanReminder(input.reminder)
-      : (existing?.reminder_at ?? null);
+    let reminder = existing?.reminder_at ?? null;
+    if (has(input, 'reminder')) {
+      try {
+        const cleaned = cleanReminder(input.reminder);
+        reminder = sameReminder(cleaned, reminder) ? reminder : cleaned;
+      } catch (err) {
+        if (!syncCtx || !(err instanceof HttpError)) throw err;
+        warn(syncCtx, 'invalid_reminder', input.id ?? existing?.id ?? null,
+          'یادآور این عادت معتبر نبود و مقدار قبلی حفظ شد.');
+      }
+    }
     let archived = existing?.archived ?? 0;
     if (has(input, 'archived')) {
       if (typeof input.archived !== 'boolean') throw bad('invalid_archived');
@@ -964,10 +1198,10 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       archived,
     };
   }
-  function upsertTeam(op, ws, input, user, {sync = false} = {}) {
+  function upsertTeam(op, ws, input, user, {sync = false, syncCtx = null} = {}) {
     if (!input || typeof input !== 'object') throw bad('invalid_team');
     if (ws.kind === 'personal') throw bad('teams_require_shared_workspace');
-    const name = cleanName(input.name, 'invalid_team_name');
+    const name = cleanName(input.name, 'invalid_team_name', syncCtx, input.id ?? null);
     const clientId = cleanId(input.id);
     let team = findExisting('workspace_teams', clientId, [`team:${ws.id}`]);
     if (team && team.workspace_id !== ws.id) throw forbidden('unauthorized_workspace');
@@ -1011,20 +1245,27 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
     }
     // Membership replacement only by workspace owner / team creator (or on
     // creation); other members' sync payloads cannot reshuffle teams.
-    const wantsMembers = has(input, 'members') || has(input, 'memberNames');
+    // A present members list is authoritative (removals work); the stale
+    // memberNames twin is never unioned in. memberNames alone is used
+    // only when members is absent.
+    const wantsMembers = Array.isArray(input.members) || Array.isArray(input.memberNames);
     if (wantsMembers) {
       const members = membersOf(ws);
       const wanted = new Set();
-      const rawMembers = Array.isArray(input.members) ? input.members : [];
-      for (const entry of rawMembers) {
-        const ref = typeof entry === 'string' ? entry : (entry?.id ?? entry?.name);
-        const member = members.find(m => m.id === ref || m.name === ref);
-        if (member) wanted.add(member.id);
-      }
-      if (Array.isArray(input.memberNames)) {
+      if (Array.isArray(input.members)) {
+        for (const entry of input.members) {
+          const ref = typeof entry === 'string' ? entry : (entry?.id ?? entry?.name);
+          const member = members.find(m => m.id === ref || m.name === ref);
+          if (member) wanted.add(member.id);
+          else warn(syncCtx, 'team_member_missing', team.id,
+            'یکی از اعضای تیم دیگر عضو این فضا نیست و از تیم حذف شد.');
+        }
+      } else {
         for (const ref of input.memberNames) {
           const member = members.find(m => m.name === ref);
           if (member) wanted.add(member.id);
+          else warn(syncCtx, 'team_member_missing', team.id,
+            'یکی از اعضای تیم دیگر عضو این فضا نیست و از تیم حذف شد.');
         }
       }
       const current = new Set(all('SELECT user_id FROM workspace_team_members WHERE team_id = ?', team.id).map(r => r.user_id));
@@ -1049,8 +1290,20 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_sync');
     const state = has(body, 'state') ? body.state : body;
     if (!state || typeof state !== 'object' || Array.isArray(state)) throw bad('invalid_sync_state');
-    const deleted = body.deleted ?? state.deleted ?? {};
-    if (!deleted || typeof deleted !== 'object' || Array.isArray(deleted)) throw bad('invalid_deleted');
+    const rawDeleted = body.deleted ?? state.deleted ?? {};
+    if (!rawDeleted || typeof rawDeleted !== 'object' || Array.isArray(rawDeleted)) throw bad('invalid_deleted');
+    const deleted = {...rawDeleted};
+    // deletedProjects/deletedTasks/... aliases merge into deleted:{...}.
+    for (const [alias, key] of [
+      ['deletedProjects', 'projects'], ['deletedTasks', 'tasks'],
+      ['deletedBlocks', 'blocks'], ['deletedHabits', 'habits'],
+    ]) {
+      const extra = body[alias] ?? state[alias];
+      if (extra !== undefined) {
+        if (!Array.isArray(extra)) throw bad('invalid_deleted');
+        deleted[key] = [...(Array.isArray(deleted[key]) ? deleted[key] : []), ...extra];
+      }
+    }
     const arrays = {};
     for (const key of ['workspaces', 'projects', 'tasks', 'blocks', 'habits', 'teams']) {
       const value = state[key] ?? [];
@@ -1065,6 +1318,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
     }
     return tx(() => {
       const op = newOp(user.id);
+      const syncCtx = {warnings: []};
       const personal = ensurePersonal(user.id);
       const versionBefore = syncVersion(user.id);
       const baseVersion = has(body, 'baseVersion') && Number.isInteger(body.baseVersion) ? body.baseVersion : null;
@@ -1086,7 +1340,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
         } else if (wantsPersonal) {
           ws = personal;
         } else {
-          const name = cleanName(entry.name, 'invalid_workspace_name');
+          const name = cleanName(entry.name, 'invalid_workspace_name', syncCtx, entry.id ?? null);
           ws = !clientId
             ? accessibleWorkspaces(user.id).find(w => w.kind === 'shared' && w.name === name)
             : null;
@@ -1108,7 +1362,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
         }
         // Rename/recolor: workspace owner only; members' stale copies ignored.
         if (isWsOwner(ws, user.id)) {
-          const name = has(entry, 'name') ? cleanName(entry.name, 'invalid_workspace_name') : ws.name;
+          const name = has(entry, 'name') ? cleanName(entry.name, 'invalid_workspace_name', syncCtx, entry.id ?? null) : ws.name;
           const color = has(entry, 'color') ? cleanColor(entry.color) : ws.color;
           if (name !== ws.name || color !== ws.color) {
             run('UPDATE workspaces SET name = ?, color = ? WHERE id = ?', name, color, ws.id);
@@ -1129,22 +1383,36 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       };
 
       // Teams (nested + top-level)
-      for (const {ws, team} of nestedTeams) upsertTeam(op, ws, team, user, {sync: true});
+      for (const {ws, team} of nestedTeams) upsertTeam(op, ws, team, user, {sync: true, syncCtx});
       for (const team of arrays.teams) {
         if (!team || typeof team !== 'object') throw bad('invalid_team');
-        upsertTeam(op, resolveWs(team.ws ?? team.workspaceId), team, user, {sync: true});
+        upsertTeam(op, resolveWs(pickAlias(team, 'ws', 'workspaceId')), team, user, {sync: true, syncCtx});
       }
 
       // Projects
       for (const entry of arrays.projects) {
         if (!entry || typeof entry !== 'object') throw bad('invalid_project');
-        const ws = resolveWs(entry.ws ?? entry.workspaceId);
-        const name = cleanName(entry.name, 'invalid_project_name');
+        const ws = resolveWs(pickAlias(entry, 'ws', 'workspaceId'));
+        const name = cleanName(entry.name, 'invalid_project_name', syncCtx, entry.id ?? null);
         const clientId = cleanId(entry.id);
         let project = findExisting('projects', clientId, [`project:${ws.id}`]);
+        if (clientId && SEED_PROJECT_IDS.has(clientId)) {
+          // Anti-resurrection: seed entries never create or modify a
+          // project. If a same-name/mapped project already exists the
+          // seed copy is a duplicate; otherwise it is a stale default.
+          const existingSeed = project && !project.deleted_at && project.workspace_id === ws.id
+            ? project
+            : get(
+              'SELECT * FROM projects WHERE workspace_id = ? AND name = ? AND deleted_at IS NULL ORDER BY created_at ASC',
+              ws.id, name,
+            );
+          if (!existingSeed) {
+            warn(syncCtx, 'seed_project_skipped', clientId,
+              'پروژهٔ پیش‌فرض قدیمی دوباره ساخته نشد.');
+          }
+          continue;
+        }
         if (!project) {
-          // Merge prototype seed projects (p-uni/…) into the auto-provisioned
-          // defaults instead of duplicating them by name.
           project = get(
             'SELECT * FROM projects WHERE workspace_id = ? AND name = ? AND deleted_at IS NULL ORDER BY created_at ASC',
             ws.id, name,
@@ -1194,8 +1462,8 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       const blockInputs = [];
       for (const entry of arrays.blocks) {
         if (!entry || typeof entry !== 'object') throw bad('invalid_block');
-        const ws = resolveWs(entry.ws ?? entry.workspaceId);
-        const title = cleanTitle(entry.title, 'invalid_block_title');
+        const ws = resolveWs(pickAlias(entry, 'ws', 'workspaceId'));
+        const title = cleanTitle(entry.title, 'invalid_block_title', syncCtx, entry.id ?? null);
         const clientId = cleanId(entry.id);
         let block = findExisting('time_blocks', clientId, [`block:${user.id}`]);
         if (block && block.owner_id !== user.id) {
@@ -1208,8 +1476,11 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
           throw forbidden('unauthorized_block');
         }
         const date = has(entry, 'date') ? cleanDate(entry.date, 'invalid_block_date') : (block?.date ?? null);
-        const startRaw = entry.startMin ?? entry.startTime ?? entry.start;
-        const endRaw = entry.endMin ?? entry.endTime ?? entry.end;
+        // Short/edited start/end win over stale startMin/endMin twins.
+        const startRaw = [entry.start, entry.startMin, entry.startTime]
+          .find(v => v !== undefined && v !== null && v !== '');
+        const endRaw = [entry.end, entry.endMin, entry.endTime]
+          .find(v => v !== undefined && v !== null && v !== '');
         const startMin = startRaw !== undefined ? cleanMinutes(startRaw, 'invalid_block_time') : (block?.start_min ?? 9 * 60);
         const endMin = endRaw !== undefined ? cleanMinutes(endRaw, 'invalid_block_time') : (block?.end_min ?? startMin + 60);
         if (endMin <= startMin) throw bad('invalid_block_time');
@@ -1221,8 +1492,9 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
           visibility = v;
         }
         let projectId = block?.project_id ?? null;
-        if (has(entry, 'projectId') || has(entry, 'project')) {
-          projectId = resolveProject(op, entry.projectId ?? entry.project, ws, user)?.id ?? null;
+        if (hasAlias(entry, 'project', 'projectId')) {
+          projectId = resolveProject(op, pickAlias(entry, 'project', 'projectId'), ws, user,
+            {syncCtx, warnId: entry.id ?? null})?.id ?? null;
         }
         const fields = {
           workspace_id: ws.id,
@@ -1270,7 +1542,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
         const clientId = cleanId(entry.id);
         let habit = findExisting('habits', clientId, [`habit:${user.id}`]);
         if (habit && habit.user_id !== user.id) throw forbidden('unauthorized_habit');
-        const fields = normalizeHabitFields(entry, habit && !habit.deleted_at ? habit : null);
+        const fields = normalizeHabitFields(entry, habit && !habit.deleted_at ? habit : null, {syncCtx});
         if (!habit) {
           const now = nowMs();
           const id = serverIdFor(`habit:${user.id}`, clientId);
@@ -1318,13 +1590,22 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       const taskIdByClientRef = new Map();
       for (const entry of arrays.tasks) {
         if (!entry || typeof entry !== 'object') throw bad('invalid_task');
-        const ws = resolveWs(entry.ws ?? entry.workspaceId);
+        const ws = resolveWs(pickAlias(entry, 'ws', 'workspaceId'));
         const clientId = cleanId(entry.id);
         let task = findExisting('tasks', clientId, [`task:${ws.id}`]);
         if (task && !canAccess(workspaceById(task.workspace_id), user.id)) {
           throw forbidden('unauthorized_workspace');
         }
-        const fields = normalizeTaskFields(op, entry, ws, user, task && !task.deleted_at ? task : null);
+        // Tombstone wins before normalization: a stale copy of a deleted
+        // task has no side effects and raises no sanitization warnings.
+        if (task?.deleted_at && entry.restore !== true) continue;
+        // Members who cannot edit shared fields still get sanitization
+        // (no wedge), but no warnings for fields that will be ignored.
+        const canEditSharedPre = !task || task.creator_id === user.id
+          || isWsOwner(workspaceById(task.workspace_id), user.id);
+        const taskCtx = canEditSharedPre ? syncCtx : {...syncCtx, suppress: true};
+        const fields = normalizeTaskFields(op, entry, ws, user,
+          task && !task.deleted_at ? task : null, {syncCtx: taskCtx});
         if (!task) {
           const now = nowMs();
           const id = serverIdFor(`task:${ws.id}`, clientId);
@@ -1378,7 +1659,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
         }
         if (clientId) taskIdByClientRef.set(clientId, task.id);
         taskIdByClientRef.set(task.id, task.id);
-        writePrivatePlan(op, task.id, entry, user, {dueDate: fields.due_date});
+        writePrivatePlan(op, task.id, entry, user, {dueDate: fields.due_date, syncCtx});
       }
 
       // Block -> task links from block.tasks (additive; task.blockId is the
@@ -1416,6 +1697,16 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
         const ws = workspaceById(project.workspace_id);
         if (!canAccess(ws, user.id)) continue;
         if (project.created_by !== user.id && !isWsOwner(ws, user.id)) continue;
+        // A project still referenced by live tasks is kept, with a
+        // warning, instead of silently unlinking those tasks.
+        const referencing = get(
+          'SELECT COUNT(*) AS n FROM tasks WHERE project_id = ? AND deleted_at IS NULL', project.id,
+        ).n;
+        if (referencing > 0) {
+          warn(syncCtx, 'project_in_use', project.id,
+            'این پروژه هنوز کار دارد و حذف نشد؛ اول کارهایش را جابه‌جا کنید.');
+          continue;
+        }
         run('UPDATE projects SET deleted_at = ?, version = version + 1, updated_at = ? WHERE id = ?',
           nowMs(), nowMs(), project.id);
         run('UPDATE tasks SET project_id = NULL WHERE project_id = ?', project.id);
@@ -1452,7 +1743,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
 
       finishOp(op);
       const stateOut = projection(user);
-      return {version: stateOut.version, staleBaseVersion, state: stateOut};
+      return {version: stateOut.version, staleBaseVersion, warnings: syncCtx.warnings, state: stateOut};
     });
   }
 
@@ -1485,14 +1776,11 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
           return {status: existing.status_code, data: JSON.parse(existing.response_json)};
         }
       }
-      const ws = resolveWorkspaceRef(body.ws ?? body.workspaceId, user, personal);
+      const ws = resolveWorkspaceRef(pickAlias(body, 'ws', 'workspaceId'), user, personal);
       const fields = normalizeTaskFields(op, body, ws, user, null);
-      const planned = has(body, 'planned') || has(body, 'plannedDate')
-        ? cleanDate(body.planned ?? body.plannedDate, 'invalid_planned_date') : null;
-      // A reminder given at creation is the creator-set shared reminder
-      // (visible to the assignee); later PATCH/sync reminders are private.
-      const reminderAt = has(body, 'reminder')
-        ? cleanReminder(body.reminder, planned || fields.due_date || tehranToday()) : null;
+      // A reminder given at creation is the creator's private reminder:
+      // writePrivatePlan below stores it in the creator's plan only,
+      // never on the shared task row.
       const clientId = cleanId(body.id);
       const id = serverIdFor(`task:${ws.id}`, clientId);
       const clash = get('SELECT * FROM tasks WHERE id = ?', id);
@@ -1503,11 +1791,11 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       const now = nowMs();
       run(
         `INSERT INTO tasks (id, workspace_id, project_id, team_id, title, notes, creator_id,
-         assignee_id, assignee_name, due_date, reminder_at, recurrence, status, assignment_status,
+         assignee_id, assignee_name, due_date, recurrence, status, assignment_status,
          created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id, fields.workspace_id, fields.project_id, fields.team_id, fields.title, fields.notes,
-        user.id, fields.assignee_id, fields.assignee_name, fields.due_date, reminderAt,
+        user.id, fields.assignee_id, fields.assignee_name, fields.due_date,
         fields.recurrence, fields.status, fields.assignment_status, now, now,
       );
       history(id, user.id, 'created');
@@ -1543,20 +1831,19 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       let fields;
       let targetWs = ws;
       if (canEditShared) {
-        targetWs = has(body, 'ws') || has(body, 'workspaceId')
-          ? resolveWorkspaceRef(body.ws ?? body.workspaceId, user, ensurePersonal(user.id))
+        targetWs = hasAlias(body, 'ws', 'workspaceId')
+          ? resolveWorkspaceRef(pickAlias(body, 'ws', 'workspaceId'), user, ensurePersonal(user.id))
           : ws;
         fields = normalizeTaskFields(op, body, targetWs, user, task);
       } else {
         const sharedKeys = ['title', 'notes', 'project', 'projectId', 'team', 'teamId',
-          'assignee', 'assigneeId', 'due', 'dueDate', 'recurrence', 'ws', 'workspaceId'];
+          'assignee', 'assigneeId', 'assigneeName', 'due', 'dueDate', 'recurrence', 'ws', 'workspaceId'];
         if (sharedKeys.some(k => has(body, k))) throw forbidden('assignee_read_only');
         fields = {};
-        if (has(body, 'done')) {
+        if (has(body, 'done') && body.done !== undefined) {
           if (typeof body.done !== 'boolean') throw bad('invalid_done');
           fields.status = body.done ? 'done' : 'open';
-        }
-        if (has(body, 'status')) {
+        } else if (has(body, 'status') && body.status !== undefined) {
           if (!['open', 'done'].includes(body.status)) throw bad('invalid_status');
           fields.status = body.status;
         }
@@ -1769,15 +2056,11 @@ export function createV5Handler({db, sseHeartbeatMs = 20000}) {
       }
     };
     const plans = privatePlanMap(user.id);
-    const viewerTeamIds = myTeamIds(user.id);
     for (const row of visibleTaskRows(user.id)) {
       if (row.status === 'done') continue;
       const plan = plans.get(row.id);
-      const stored = plan?.reminder_at ?? (
-        row.assignee_id === user.id || (row.assignee_id === null && row.creator_id === user.id)
-        || (row.assignee_name === 'team' && row.team_id && viewerTeamIds.has(row.team_id))
-          ? row.reminder_at : null
-      );
+      // Only the viewer's own private reminder; never the shared row.
+      const stored = plan?.reminder_at ?? null;
       addStored(stored, (ms, iso) => ({
         type: 'task', id: row.id, taskId: row.id, title: row.title,
         ws: row.workspace_id, due: row.due_date ?? null,

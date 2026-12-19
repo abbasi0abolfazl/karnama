@@ -118,15 +118,15 @@ test('V5: personal provisioning, sync round-trip, privacy, authz, idempotency, g
       method: 'POST', cookie: owner.cookie, body: {state: {}},
     })).status, 403);
 
-    // First state fetch auto-provisions personal workspace + default projects.
+    // First state fetch auto-provisions the personal workspace only:
+    // no default projects are seeded.
     const ownerState0 = await req(srv.baseUrl, '/api/v5/state', {cookie: owner.cookie});
     assert.equal(ownerState0.status, 200);
     const ownerPersonal = ownerState0.data.workspaces.find(w => !w.shared);
     assert.ok(ownerPersonal, 'personal workspace provisioned');
     assert.equal(ownerPersonal.name, 'شخصی');
     assert.deepEqual(
-      ownerState0.data.projects.filter(p => p.ws === ownerPersonal.id).map(p => p.name).sort(),
-      ['تحقیق', 'تدریس', 'دانشگاه'].sort(),
+      ownerState0.data.projects.filter(p => p.ws === ownerPersonal.id), [],
     );
     assert.ok(ownerState0.data.workspaces.some(w => w.id === sharedWsId && w.shared));
 
@@ -146,8 +146,8 @@ test('V5: personal provisioning, sync round-trip, privacy, authz, idempotency, g
     assert.equal(memberState0.data.state.version, memberState0.data.version);
     assert.ok(Array.isArray(memberState0.data.state.tasks));
 
-    // Prototype seed shape (generic 'personal', p-uni projects) merges into
-    // the auto-provisioned personal workspace/defaults instead of duplicating.
+    // Prototype seed shape (generic 'personal', p-uni projects) must not
+    // resurrect default projects; seed entries are skipped with warnings.
     const seedSync = await req(srv.baseUrl, '/api/v5/sync', {
       method: 'POST', cookie: owner.cookie, csrfToken: owner.csrf,
       body: {
@@ -165,7 +165,10 @@ test('V5: personal provisioning, sync round-trip, privacy, authz, idempotency, g
     });
     assert.equal(seedSync.status, 200, JSON.stringify(seedSync.data));
     assert.equal(
-      seedSync.data.state.projects.filter(p => p.ws === ownerPersonal.id).length, 3,
+      seedSync.data.state.projects.filter(p => p.ws === ownerPersonal.id).length, 0,
+    );
+    assert.equal(
+      seedSync.data.warnings.filter(w => w.type === 'seed_project_skipped').length, 3,
     );
 
     const today = tehranToday();
@@ -338,15 +341,16 @@ test('V5: personal provisioning, sync round-trip, privacy, authz, idempotency, g
     assert.ok(mine.tasks.some(t => t.id === urgentId));
     assert.equal((await req(srv.baseUrl, '/api/v5/tasks?scope=bogus', {cookie: owner.cookie})).status, 400);
 
-    // Reminders due: owner sees own private reminders; member sees the
-    // creator-set reminder on the urgent task and only her own private
-    // reminder on the shared task (not owner's, not owner's personal task).
+    // Reminders due: reminders are private. Owner sees own reminders
+    // (including the one set at granular creation of the urgent task);
+    // member sees only her own private reminder on the shared task —
+    // never the creator's reminder on the urgent task.
     const ownerDue = (await req(srv.baseUrl, '/api/v5/reminders/due?window=24h', {cookie: owner.cookie})).data;
     assert.ok(ownerDue.reminders.some(r => r.taskId === personalTask.id));
     assert.ok(ownerDue.reminders.some(r => r.taskId === sharedTask.id));
     assert.ok(ownerDue.reminders.some(r => r.taskId === urgentId));
     const memberDue = (await req(srv.baseUrl, '/api/v5/reminders/due?window=24h', {cookie: member.cookie})).data;
-    assert.ok(memberDue.reminders.some(r => r.taskId === urgentId));
+    assert.ok(!memberDue.reminders.some(r => r.taskId === urgentId));
     assert.ok(!memberDue.reminders.some(r => r.taskId === personalTask.id));
     const memberSharedReminder = memberDue.reminders.find(r => r.taskId === sharedTask.id);
     assert.ok(memberSharedReminder);

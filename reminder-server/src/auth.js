@@ -123,11 +123,8 @@ export function bootstrapOwner(db, { displayName, deviceName = 'مرورگر ا�
     db.prepare(
       'INSERT INTO workspace_memberships (workspace_id, user_id, role, status, joined_at) VALUES (?, ?, ?, ?, ?)'
     ).run(workspaceId, userId, 'owner', 'active', now);
-    for (const [pname, pcolor] of [['دانشگاه', '#7c9eff'], ['تدریس', '#ffb86b'], ['تحقیق', '#8be0a4']]) {
-      db.prepare(
-        'INSERT INTO projects (id, workspace_id, name, color, archived, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?)'
-      ).run(randomUUID(), workspaceId, pname, pcolor, userId, now, now);
-    }
+    // No default projects: fresh accounts start with zero projects;
+    // the owner creates their own (wave-1 owner request).
     const cred = createDeviceAndSession(db, { userId, deviceName: String(deviceName || 'مرورگر اصلی').trim(), now });
     audit(db, { workspaceId, actorUserId: userId, eventType: 'owner_bootstrap', targetId: userId, now });
     db.exec('COMMIT');
@@ -308,16 +305,45 @@ export function authenticateSession(db, request) {
     JOIN users u ON u.id = s.user_id
     JOIN workspace_memberships wm ON wm.user_id = s.user_id
     WHERE s.token_hash = ?
+    -- Prefer an active membership: a user removed from one workspace must
+    -- keep authenticating via their remaining memberships instead of the
+    -- LIMIT 1 landing on the revoked row. Oldest membership first keeps
+    -- the session workspace stable (personal for the owner, first shared
+    -- workspace for an invitee).
+    ORDER BY CASE WHEN wm.status = 'active' THEN 0 ELSE 1 END, wm.joined_at ASC
     LIMIT 1
   `).get(hashToken(token));
   if (!row) return null;
   if (row.sessionRevokedAt || row.expiresAt <= now || row.deviceStatus !== 'active' || row.memberStatus !== 'active') {
     return null;
   }
-  db.prepare('UPDATE auth_sessions SET last_seen_at = ? WHERE id = ?').run(now, row.sessionId);
+  // Sliding renewal: once past half of SESSION_TTL, extend the expiry by a
+  // full TTL from now. The write happens only when an extension is due
+  // (at most once per half-TTL per session), never on every request.
+  // Callers that hold the HTTP response re-issue the session cookie when
+  // sessionRenewed is set, so the browser-side Max-Age slides too.
+  let expiresAt = row.expiresAt;
+  let sessionRenewed = false;
+  if (expiresAt - now < SESSION_TTL_MS / 2) {
+    expiresAt = now + SESSION_TTL_MS;
+    sessionRenewed = true;
+    db.prepare('UPDATE auth_sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?')
+      .run(now, expiresAt, row.sessionId);
+  } else {
+    db.prepare('UPDATE auth_sessions SET last_seen_at = ? WHERE id = ?').run(now, row.sessionId);
+  }
   db.prepare('UPDATE devices SET last_active_at = ? WHERE id = ?').run(now, row.deviceId);
   const csrfToken = sessionCsrfToken(token);
-  return { ...row, viaCookie, csrfToken };
+  return {
+    ...row,
+    expiresAt,
+    viaCookie,
+    csrfToken,
+    sessionRenewed,
+    // Only exposed on renewal, for re-issuing the cookie; never serialized
+    // into a response body by callers.
+    ...(sessionRenewed ? { sessionToken: token } : {}),
+  };
 }
 
 export function verifyCsrf(request, session) {
@@ -438,6 +464,236 @@ export function revokeMember(db, { actorUserId, workspaceId, targetUserId }) {
     db.prepare('DELETE FROM push_devices WHERE user_id = ?').run(targetUserId);
     db.prepare('DELETE FROM calendar_oauth_states WHERE user_id = ?').run(targetUserId);
     audit(db, { workspaceId, actorUserId, eventType: 'member_revoked', targetId: targetUserId, now });
+    db.exec('COMMIT');
+    return { status: 200, ok: true };
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Account recovery code
+//
+// A recovery code is the only way back in when every session/device is gone
+// (pairing needs a live session, invitations create a new user). The code
+// stays valid until the user regenerates it: it is meant to be written down
+// once and kept, like a printed backup code, so redeeming does NOT consume
+// it. That is safe because the code carries ~100 bits of entropy, only its
+// hash is stored, and redemption is rate-limited by the caller (app.js).
+// Regenerating replaces the hash and thereby invalidates the old code.
+// ---------------------------------------------------------------------------
+
+// Crockford base32 alphabet (no I/L/O/U): 20 chars x 5 bits = 100 bits.
+const RECOVERY_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+const RECOVERY_CODE_LENGTH = 20;
+
+export function normalizeRecoveryCode(code) {
+  return String(code || '')
+    .toUpperCase()
+    .replace(/[^0-9A-Z]/g, '')
+    // Crockford decoding: look-alike letters typed by hand map to digits.
+    .replace(/O/g, '0')
+    .replace(/[IL]/g, '1');
+}
+
+export function generateRecoveryCode(db, { userId }) {
+  const bytes = randomBytes(RECOVERY_CODE_LENGTH);
+  let raw = '';
+  // 256 is a multiple of 32, so masking is unbiased.
+  for (let i = 0; i < RECOVERY_CODE_LENGTH; i++) raw += RECOVERY_ALPHABET[bytes[i] & 31];
+  const recoveryCode = raw.match(/.{4}/g).join('-');
+  const now = Date.now();
+  const info = db.prepare('UPDATE users SET recovery_code_hash = ? WHERE id = ?')
+    .run(hashToken(raw), userId);
+  if (info.changes === 0) return { status: 404, error: 'user_not_found' };
+  audit(db, { actorUserId: userId, eventType: 'recovery_code_generated', targetId: userId, now });
+  // Shown once; only the hash is kept.
+  return { status: 200, recoveryCode };
+}
+
+export function redeemRecoveryCode(db, { code, deviceName = 'دستگاه بازیابی' }) {
+  const normalized = normalizeRecoveryCode(code);
+  const now = Date.now();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const user = normalized.length === RECOVERY_CODE_LENGTH
+      ? db.prepare('SELECT id, display_name FROM users WHERE recovery_code_hash = ?')
+          .get(hashToken(normalized))
+      : null;
+    if (!user) {
+      db.exec('ROLLBACK');
+      // Generic error: never reveal whether a code/user exists.
+      return { status: 400, error: 'invalid_recovery_code' };
+    }
+    // authenticateSession joins workspace_memberships, so a user with no
+    // active membership (e.g. removed from their only shared workspace)
+    // would get a session that never authenticates. Recovery must actually
+    // let them back in: ensure their personal workspace + an active owner
+    // membership row for it. No default projects are seeded.
+    const activeMemberships = db.prepare(
+      "SELECT workspace_id, role FROM workspace_memberships WHERE user_id = ? AND status = 'active' ORDER BY joined_at ASC"
+    ).all(user.id);
+    let personal = db.prepare(
+      "SELECT id FROM workspaces WHERE owner_user_id = ? AND kind = 'personal'"
+    ).get(user.id);
+    if (activeMemberships.length === 0) {
+      if (!personal) {
+        const personalId = randomUUID();
+        db.prepare(
+          'INSERT INTO workspaces (id, name, owner_user_id, bootstrap_completed, created_at, kind, color) VALUES (?, ?, ?, 0, ?, ?, ?)'
+        ).run(personalId, 'شخصی', user.id, now, 'personal', '#8be0a4');
+        personal = { id: personalId };
+      }
+      db.prepare(
+        `INSERT INTO workspace_memberships (workspace_id, user_id, role, status, joined_at)
+         VALUES (?, ?, 'owner', 'active', ?)
+         ON CONFLICT(workspace_id, user_id)
+         DO UPDATE SET role = 'owner', status = 'active', revoked_at = NULL, revoked_by = NULL`
+      ).run(personal.id, user.id, now);
+      activeMemberships.push({ workspace_id: personal.id, role: 'owner' });
+    }
+    const name = String(deviceName || 'دستگاه بازیابی').trim() || 'دستگاه بازیابی';
+    const cred = createDeviceAndSession(db, { userId: user.id, deviceName: name, now });
+    audit(db, { actorUserId: user.id, eventType: 'recovery_code_redeemed', targetId: cred.deviceId, now });
+    db.exec('COMMIT');
+    // Same shape as invite redeem. Role/workspace prefer the personal
+    // workspace the user owns, else their oldest active membership.
+    const primary = personal
+      ? { workspace_id: personal.id, role: 'owner' }
+      : activeMemberships[0];
+    return {
+      status: 201,
+      user: { id: user.id, displayName: user.display_name, role: primary.role, workspaceId: primary.workspace_id },
+      device: { id: cred.deviceId, displayName: name },
+      sessionToken: cred.sessionToken,
+      csrfToken: cred.csrfToken,
+      expiresAt: cred.expiresAt,
+    };
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Per-workspace member management
+//
+// Unlike the legacy revokeMember() above (global: kills every device and
+// session), these operate on exactly one workspace. The removed user's
+// sessions/devices are NOT revoked; they simply lose access to this
+// workspace and keep everything else.
+// ---------------------------------------------------------------------------
+
+// Mirror of v5.js bumpVersions() without the SSE push (the subscriber map
+// lives in the v5 handler closure and is not reachable from here). The
+// bumped version still reaches clients via the SSE heartbeat version ping
+// and the next state pull.
+function bumpSyncVersions(db, userIds, now) {
+  for (const id of new Set(userIds)) {
+    db.prepare(
+      `INSERT INTO v5_sync_state (user_id, version, updated_at) VALUES (?, 1, ?)
+       ON CONFLICT(user_id) DO UPDATE SET version = version + 1, updated_at = excluded.updated_at`
+    ).run(id, now);
+  }
+}
+
+function workspaceAccess(db, workspaceId, userId) {
+  const ws = db.prepare('SELECT id, kind, owner_user_id, created_at FROM workspaces WHERE id = ?').get(workspaceId);
+  if (!ws) return null;
+  const member = db.prepare(
+    "SELECT role, status FROM workspace_memberships WHERE workspace_id = ? AND user_id = ? AND status = 'active'"
+  ).get(workspaceId, userId);
+  const isOwner = ws.owner_user_id === userId || member?.role === 'owner';
+  if (!isOwner && !member) return null;
+  return { ws, member, isOwner };
+}
+
+export function listWorkspaceMembers(db, { workspaceId, actorUserId }) {
+  if (!workspaceId) return { status: 400, error: 'workspace_id_required' };
+  const access = workspaceAccess(db, workspaceId, actorUserId);
+  // Unknown workspace and non-member are indistinguishable: 403 either way.
+  if (!access) return { status: 403, error: 'forbidden' };
+  const { ws } = access;
+  const rows = db.prepare(
+    `SELECT wm.user_id AS userId, u.display_name AS displayName, wm.role, wm.joined_at AS joinedAt
+     FROM workspace_memberships wm JOIN users u ON u.id = wm.user_id
+     WHERE wm.workspace_id = ? AND wm.status = 'active'
+     ORDER BY wm.joined_at ASC`
+  ).all(workspaceId);
+  const members = rows.map(r => ({
+    userId: r.userId,
+    displayName: r.displayName,
+    role: r.role,
+    joinedAt: r.joinedAt,
+    isOwner: r.userId === ws.owner_user_id || r.role === 'owner',
+  }));
+  // V5-created shared workspaces have no membership row for the owner
+  // (see 006_v5_domain.sql); synthesize their entry like v5.js membersOf.
+  if (!members.some(m => m.userId === ws.owner_user_id)) {
+    const owner = db.prepare('SELECT display_name FROM users WHERE id = ?').get(ws.owner_user_id);
+    if (owner) {
+      members.unshift({
+        userId: ws.owner_user_id,
+        displayName: owner.display_name,
+        role: 'owner',
+        joinedAt: ws.created_at,
+        isOwner: true,
+      });
+    }
+  }
+  return { status: 200, members };
+}
+
+export function removeWorkspaceMember(db, { workspaceId, actorUserId, targetUserId }) {
+  if (!workspaceId) return { status: 400, error: 'workspace_id_required' };
+  if (!targetUserId) return { status: 400, error: 'user_id_required' };
+  if (actorUserId === targetUserId) return { status: 400, error: 'cannot_remove_self' };
+  const access = workspaceAccess(db, workspaceId, actorUserId);
+  if (!access || !access.isOwner) return { status: 403, error: 'owner_required' };
+  const { ws } = access;
+  if (targetUserId === ws.owner_user_id) return { status: 400, error: 'cannot_remove_owner' };
+  const target = db.prepare(
+    "SELECT role FROM workspace_memberships WHERE workspace_id = ? AND user_id = ? AND status = 'active'"
+  ).get(workspaceId, targetUserId);
+  if (!target) return { status: 404, error: 'member_not_found' };
+  if (target.role === 'owner') return { status: 400, error: 'cannot_remove_owner' };
+
+  const now = Date.now();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const upd = db.prepare(
+      "UPDATE workspace_memberships SET status = 'revoked', revoked_at = ?, revoked_by = ? WHERE workspace_id = ? AND user_id = ? AND status = 'active'"
+    ).run(now, actorUserId, workspaceId, targetUserId);
+    if (upd.changes === 0) {
+      db.exec('ROLLBACK');
+      return { status: 404, error: 'member_not_found' };
+    }
+    // Team memberships in this workspace's teams only.
+    db.prepare(
+      `DELETE FROM workspace_team_members
+       WHERE user_id = ? AND team_id IN (SELECT id FROM workspace_teams WHERE workspace_id = ?)`
+    ).run(targetUserId, workspaceId);
+    // Tasks in this workspace assigned to the removed user revert to their
+    // creator, unassigned. (Tasks they created for others are untouched.)
+    db.prepare(
+      `UPDATE tasks
+       SET assignee_id = creator_id, assignee_name = NULL, assignment_status = 'none',
+           updated_at = ?, version = version + 1
+       WHERE workspace_id = ? AND assignee_id = ?`
+    ).run(now, workspaceId, targetUserId);
+    // Their private plans for this workspace's tasks go with the access.
+    db.prepare(
+      `DELETE FROM private_plans
+       WHERE user_id = ? AND task_id IN (SELECT id FROM tasks WHERE workspace_id = ?)`
+    ).run(targetUserId, workspaceId);
+    audit(db, { workspaceId, actorUserId, eventType: 'member_removed', targetId: targetUserId, now });
+    // Remaining members (incl. owner) + the removed user, so every client
+    // pulls the new state. Sessions/devices are deliberately not revoked.
+    const remaining = db.prepare(
+      "SELECT user_id FROM workspace_memberships WHERE workspace_id = ? AND status = 'active'"
+    ).all(workspaceId).map(r => r.user_id);
+    bumpSyncVersions(db, [...remaining, ws.owner_user_id, targetUserId], now);
     db.exec('COMMIT');
     return { status: 200, ok: true };
   } catch (err) {

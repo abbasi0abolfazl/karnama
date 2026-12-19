@@ -77,7 +77,7 @@ const dowIdx=d=> (d.getDay()+1)%7;
 /* ================= seed data ================= */
 function seed(){
   return {settings:{gcal:false},workspaces:[{id:'personal',name:'شخصی',color:'#C6F16D',shared:false,members:[{name:'من',role:'مالک'}],teams:[]}],
-    projects:[{id:'p-uni',name:'دانشگاه',ws:'personal',color:'#7CC7F2'},{id:'p-teach',name:'تدریس',ws:'personal',color:'#F2C46D'},{id:'p-research',name:'تحقیق',ws:'personal',color:'#8FE3C0'}],
+    projects:[],
     tasks:[],blocks:[],habits:[]};
 }
 
@@ -166,7 +166,18 @@ function ensureShape(db){
     w.color=safeColor(w.color,w.shared?'#B79CFF':'#C6F16D');
     if(!Array.isArray(w.members))w.members=[];
     if(!Array.isArray(w.teams))w.teams=[];
-    w.teams.forEach(t=>{if(Array.isArray(t.memberNames)&&t.memberNames.length)t.members=t.memberNames;if(!Array.isArray(t.members))t.members=[];});
+    w.teams.forEach(t=>{
+      // Server projections carry member user-ids in `members` plus names in
+      // the `memberNames` twin; local state keeps names in `members`. Only
+      // derive from the twin when `members` still holds ids, so a locally
+      // edited (or emptied) member list is never overwritten by the twin.
+      const ids=new Set(w.members.map(m=>m.id).filter(Boolean));
+      const names=new Set(w.members.map(m=>m.name));
+      if(Array.isArray(t.memberNames)&&t.memberNames.length&&Array.isArray(t.members)&&t.members.length
+        &&t.members.every(x=>ids.has(x)&&!names.has(x)))t.members=t.memberNames;
+      if(!Array.isArray(t.members))t.members=Array.isArray(t.memberNames)?t.memberNames:[];
+      delete t.memberNames;
+    });
   });
   ['projects','tasks','blocks','habits'].forEach(k=>{if(!Array.isArray(db[k]))db[k]=[];});
   db.projects.forEach(p=>{p.color=safeColor(p.color,'#A8AFBB');});
@@ -180,6 +191,77 @@ function save(){
     persistDeleted();
   }
   scheduleSync();
+}
+/* ---- twin-field consistency ----
+   Server projections carry both the short field the UI edits (done,
+   assignee, project, due, ws, start/end, members) and a long twin
+   (status, assigneeId/Name, projectId, dueDate, workspaceId,
+   startMin/endMin, memberNames). Local edits keep both in step so the
+   pre-sync render is right; the sync payload drops the twins entirely
+   (normalizeSyncState) so the edited short field is authoritative and a
+   stale twin can never win on the server. */
+function setTaskDone(t,done){
+  t.done=!!done;
+  t.status=done?'done':'open';
+}
+function syncTaskTwins(t){
+  t.status=t.done?'done':'open';
+  t.workspaceId=t.ws;
+  t.projectId=t.project||null;
+  t.dueDate=t.due||null;
+  if(t.assignee==='me'){
+    t.assigneeId=CURRENT_USER?.id||t.assigneeId||null;
+    t.assigneeName=CURRENT_USER?.displayName||'من';
+  }else if(t.assignee==='team'||!t.assignee){
+    t.assigneeId=null;
+    t.assigneeName=t.assignee||null;
+  }else{
+    const m=(wsById(t.ws).members||[]).find(m=>m.name===t.assignee);
+    t.assigneeId=m?m.id:null;
+    t.assigneeName=t.assignee;
+  }
+}
+function syncBlockTwins(b){
+  b.workspaceId=b.ws;
+  b.projectId=b.project||null;
+  b.startMin=b.start;
+  b.endMin=b.end;
+}
+/* Strip twin fields from a deep copy of the state before syncing. A short
+   field that is entirely absent is first derived from its twin (legacy /
+   imported caches); a short field present as null/'' is an intentional
+   clear and stays authoritative. Live DB objects are never touched. */
+function normalizeSyncState(state){
+  const strip=(obj,keys)=>{keys.forEach(k=>delete obj[k]);};
+  (state.tasks||[]).forEach(t=>{
+    if(t.done===undefined&&t.status!==undefined)t.done=t.status==='done';
+    if(t.assignee===undefined){
+      if(t.assigneeId&&CURRENT_USER&&t.assigneeId===CURRENT_USER.id)t.assignee='me';
+      else if(t.assigneeName)t.assignee=t.assigneeName;
+    }
+    if(t.project===undefined&&t.projectId!==undefined)t.project=t.projectId;
+    if(t.due===undefined&&t.dueDate!==undefined)t.due=t.dueDate;
+    if(t.ws===undefined&&t.workspaceId!==undefined)t.ws=t.workspaceId;
+    strip(t,['status','assigneeId','assigneeName','projectId','dueDate','workspaceId']);
+  });
+  (state.blocks||[]).forEach(b=>{
+    if(b.start===undefined&&b.startMin!==undefined)b.start=b.startMin;
+    if(b.end===undefined&&b.endMin!==undefined)b.end=b.endMin;
+    if(b.project===undefined&&b.projectId!==undefined)b.project=b.projectId;
+    if(b.ws===undefined&&b.workspaceId!==undefined)b.ws=b.workspaceId;
+    strip(b,['startMin','endMin','projectId','workspaceId']);
+  });
+  (state.projects||[]).forEach(p=>{
+    if(p.ws===undefined&&p.workspaceId!==undefined)p.ws=p.workspaceId;
+    strip(p,['workspaceId']);
+  });
+  const stripTeam=team=>{
+    if(!Array.isArray(team.members)&&Array.isArray(team.memberNames))team.members=team.memberNames;
+    strip(team,['memberNames']);
+  };
+  (state.workspaces||[]).forEach(w=>(w.teams||[]).forEach(stripTeam));
+  (state.teams||[]).forEach(stripTeam);
+  return state;
 }
 const ui={
   view:'today', taskTab:'mine', calTab:'day', calMonthOffset:0, room:null,
@@ -617,21 +699,100 @@ function projCard(p){
   const ts=DB.tasks.filter(t=>t.project===p.id);
   const open=ts.filter(t=>!t.done).length,done=ts.filter(t=>t.done).length;
   const pct=ts.length?Math.round(done/ts.length*100):0;
-  return '<button type="button" class="card proj-card" data-action="open-project" data-id="'+esc(p.id)+'" aria-label="مشاهدهٔ کارهای پروژهٔ '+esc(p.name)+'">'+
+  return '<article class="card proj-card">'+
+    '<button type="button" class="proj-open" data-action="open-project" data-id="'+esc(p.id)+'" aria-label="مشاهدهٔ کارهای پروژهٔ '+esc(p.name)+'">'+
     '<span class="tag"><span class="dot" style="background:'+safeColor(p.color,'#A8AFBB')+'"></span>'+esc(wsById(p.ws).name)+(wsById(p.ws).shared?' · مشترک':' · خصوصی')+'</span>'+
-    '<h3>'+esc(p.name)+'</h3><div class="small muted">'+faNum(open)+' کار باز · '+faNum(done)+' انجام‌شده</div>'+
-    '<div class="progress" role="progressbar" aria-valuenow="'+pct+'" aria-valuemin="0" aria-valuemax="100" aria-label="پیشرفت پروژهٔ '+esc(p.name)+'"><i style="width:'+pct+'%"></i></div>'+
-    '<div class="small muted">'+faNum(pct)+'٪ پیشرفت</div></button>';
+    '<h3>'+esc(p.name)+'</h3><span class="small muted">'+faNum(open)+' کار باز · '+faNum(done)+' انجام‌شده</span>'+
+    '<span class="progress" role="progressbar" aria-valuenow="'+pct+'" aria-valuemin="0" aria-valuemax="100" aria-label="پیشرفت پروژهٔ '+esc(p.name)+'"><i style="width:'+pct+'%"></i></span>'+
+    '<span class="small muted">'+faNum(pct)+'٪ پیشرفت</span></button>'+
+    '<div class="proj-actions">'+
+      '<button type="button" class="btn ghost sm" data-action="edit-project" data-id="'+esc(p.id)+'">'+ic('edit','sm')+'ویرایش</button>'+
+      '<button type="button" class="btn danger-ghost sm" data-action="delete-project" data-id="'+esc(p.id)+'">'+ic('trash','sm')+'حذف</button>'+
+    '</div></article>';
 }
 function viewProjects(){
   const groups=DB.workspaces.map(w=>{
     const ps=DB.projects.filter(pr=>pr.ws===w.id);
-    return '<h2 class="proj-group-head"><span class="dot" style="background:'+safeColor(w.color)+'"></span>پروژه‌های فضای «'+esc(w.name)+'»'+
-      '<span class="sub">'+(w.shared?'این فضا با اعضا به اشتراک گذاشته شده است؛ تیم‌ها داخل همین فضا تعریف می‌شوند.':'خصوصی؛ فقط خودتان می‌بینید.')+'</span></h2>'+
+    return '<div class="proj-group-head"><span class="dot" style="background:'+safeColor(w.color)+'"></span><h2 style="font-size:16px;font-weight:800">پروژه‌های فضای «'+esc(w.name)+'»</h2>'+
+      '<span class="sub">'+(w.shared?'این فضا با اعضا به اشتراک گذاشته شده است؛ تیم‌ها داخل همین فضا تعریف می‌شوند.':'خصوصی؛ فقط خودتان می‌بینید.')+'</span>'+
+      '<button type="button" class="btn ghost sm" style="margin-inline-start:auto" data-action="new-project" data-id="'+esc(w.id)+'">'+ic('plus','sm')+'پروژهٔ جدید</button></div>'+
       (ps.length?'<div class="proj-grid">'+ps.map(projCard).join('')+'</div>'
-        :emptyState('در این فضا پروژه‌ای نیست','','',''));
+        :emptyState('در این فضا پروژه‌ای نیست','پروژه‌ها را خودتان بسازید تا کارها را دسته‌بندی کنید.','',''));
   }).join('');
-  return '<div class="page-head"><div><h1>پروژه‌ها</h1><div class="sub">هر پروژه به یک فضای کاری تعلق دارد؛ دانشگاه، تدریس و تحقیق پروژه‌های فضای شخصی‌اند، نه مقصد کار. با انتخاب پروژه، کارهایش در نمای کارها فیلتر می‌شود.</div></div></div>'+groups;
+  return '<div class="page-head"><div><h1>پروژه‌ها</h1><div class="sub">هر پروژه به یک فضای کاری تعلق دارد و فقط برچسب دسته‌بندی کارهای همان فضاست، نه مقصد کار. با انتخاب پروژه، کارهایش در نمای کارها فیلتر می‌شود.</div></div>'+
+    '<button type="button" class="btn primary" data-action="new-project">'+ic('plus','sm')+'پروژهٔ جدید</button></div>'+groups;
+}
+
+/* ---- workspace member management ----
+   The authoritative list comes from GET /workspace/members; until it
+   arrives (or if it fails) the members already in state are shown, so the
+   room never renders empty. A failed fetch is remembered per workspace
+   so re-renders do not refetch in a loop. */
+let roomMembersCache={wsId:null,list:null,loading:false,failed:false};
+function roleLabel(role){
+  return role==='owner'?'مالک':role==='member'?'عضو':role==='admin'?'مدیر':(role||'عضو');
+}
+function fallbackMembers(room){
+  return (room.members||[]).map(m=>({
+    userId:m.id||null,
+    displayName:m.name,
+    role:m.role,
+    joinedAt:null,
+    isOwner:m.role==='owner'||m.role==='مالک'||Boolean(room.ownerId&&m.id===room.ownerId),
+  }));
+}
+async function fetchRoomMembers(wsId){
+  roomMembersCache={wsId:wsId,list:null,loading:true,failed:false};
+  try{
+    const {status,data}=await api('/workspace/members?workspaceId='+encodeURIComponent(wsId));
+    if(status===200&&Array.isArray(data.members)){
+      roomMembersCache={wsId:wsId,list:data.members,loading:false,failed:false};
+      if(ui.view==='workspace'&&ui.room===wsId)render();
+      return;
+    }
+  }catch(e){/* fall through to the state fallback below */}
+  roomMembersCache={wsId:wsId,list:null,loading:false,failed:true};
+}
+function membersListHTML(room){
+  const cache=roomMembersCache;
+  if(cache.wsId!==room.id||(!cache.list&&!cache.loading&&!cache.failed))fetchRoomMembers(room.id);
+  const list=(cache.wsId===room.id&&cache.list)?cache.list:fallbackMembers(room);
+  const iAmOwner=room.ownerId
+    ?room.ownerId===CURRENT_USER?.id
+    :list.some(m=>m.isOwner&&m.userId&&m.userId===CURRENT_USER?.id);
+  if(!list.length)return '<p class="small muted" style="padding:10px 2px">عضوی ثبت نشده است.</p>';
+  return list.map(m=>{
+    const name=m.displayName||'';
+    const mts=(room.teams||[]).filter(t=>t.members.includes(name));
+    const joined=m.joinedAt?new Date(m.joinedAt):null;
+    const joinedLabel=joined&&!Number.isNaN(joined.getTime())?'عضو از '+joined.toLocaleDateString('fa-IR'):'';
+    const sub=[mts.length?'تیم: '+mts.map(t=>esc(t.name)).join('، '):'',joinedLabel].filter(Boolean).join(' · ');
+    const canRemove=iAmOwner&&!m.isOwner&&m.userId&&m.userId!==CURRENT_USER?.id;
+    return '<div class="member"><span class="avatar" aria-hidden="true">'+esc(name.trim()[0]||'؟')+'</span>'+
+      '<span class="grow" style="flex:1;min-width:0"><b>'+esc(name)+'</b>'+(m.userId&&m.userId===CURRENT_USER?.id?' <span class="tiny muted">(شما)</span>':'')+
+      (sub?'<br><span class="tiny muted">'+sub+'</span>':'')+'</span>'+
+      '<span class="tag role">'+esc(roleLabel(m.role))+'</span>'+
+      (canRemove?'<button type="button" class="btn danger-ghost sm" data-action="remove-member" data-id="'+esc(m.userId)+'" data-name="'+esc(name)+'">حذف عضو</button>':'')+
+      '</div>';
+  }).join('');
+}
+async function removeMember(wsId,userId,name){
+  if(!confirm('«'+name+'» از این فضای کاری حذف شود؟ دسترسی او به کارها و بلوک‌های مشترک این فضا قطع می‌شود.'))return;
+  try{
+    const {status}=await api('/workspace/members?workspaceId='+encodeURIComponent(wsId)+'&userId='+encodeURIComponent(userId),{method:'DELETE'});
+    if(status===200){
+      toast('«'+name+'» از این فضا حذف شد.');
+      roomMembersCache={wsId:null,list:null,loading:false,failed:false};
+      await loadState();
+      render();
+      return;
+    }
+    toast(status===403?'فقط مالک فضا می‌تواند عضو حذف کند.'
+      :status===400?'حذف این عضو ممکن نشد؛ شاید مالک فضا باشد یا دیگر عضو این فضا نباشد.'
+      :'حذف عضو ناموفق بود؛ دوباره تلاش کنید.');
+  }catch(e){
+    toast('حذف عضو ناموفق بود؛ اتصال را بررسی کنید.');
+  }
 }
 
 function viewWorkspace(){
@@ -645,12 +806,13 @@ function viewWorkspace(){
       '<button type="button" role="tab" aria-selected="'+(ui.room===w.id)+'" class="'+(ui.room===w.id?'active':'')+'" data-action="room" data-id="'+esc(w.id)+'"><span class="dot" style="background:'+safeColor(w.color)+'"></span>'+esc(w.name)+(w.shared?' · مشترک':' · خصوصی')+'</button>').join('')+'</div>'+
     '<button type="button" class="btn primary" data-action="new-task-room">'+ic('plus','sm')+'کار جدید در این فضا</button>'+
     '<button type="button" class="btn ghost" data-action="new-workspace">'+ic('plus','sm')+'فضای کاری جدید</button></div>';
-  const projectsSec='<section aria-label="پروژه‌های این فضا"><div class="sec-head"><h2 class="sec">'+ic('folder')+'پروژه‌های این فضا</h2></div>'+
+  const projectsSec='<section aria-label="پروژه‌های این فضا"><div class="sec-head"><h2 class="sec">'+ic('folder')+'پروژه‌های این فضا</h2>'+
+    '<button type="button" class="btn ghost sm" data-action="new-project" data-id="'+esc(room.id)+'">'+ic('plus','sm')+'پروژهٔ جدید</button></div>'+
     (roomProjects.length?'<div class="proj-grid">'+roomProjects.map(projCard).join('')+'</div>'
-      :'<div class="card">'+emptyState('در این فضا پروژه‌ای نیست','','','')+'</div>')+'</section>';
+      :'<div class="card">'+emptyState('در این فضا پروژه‌ای نیست','پروژه‌ها را خودتان بسازید تا کارها را دسته‌بندی کنید.','','')+'</div>')+'</section>';
   if(!room.shared){
     return head+
-    '<div class="room-banner" style="background:rgba(198,241,109,.07);border-color:rgba(198,241,109,.4)">'+ic('lock')+'<div><b>فضای شخصی — خصوصی</b><div class="small" style="color:var(--muted)">این فضا با کسی به اشتراک گذاشته نشده و تیمی ندارد. تا وقتی خودتان با دکمهٔ «فضای کاری جدید» فضای مشترکی نسازید، هیچ فضای مشترکی وجود ندارد. دانشگاه، تدریس و تحقیق پروژه‌های همین فضای شخصی‌اند؛ مقصد کار همیشه یک فضاست و پروژه فقط برچسب دسته‌بندی داخل آن فضاست.</div></div></div>'+
+    '<div class="room-banner" style="background:rgba(198,241,109,.07);border-color:rgba(198,241,109,.4)">'+ic('lock')+'<div><b>فضای شخصی — خصوصی</b><div class="small" style="color:var(--muted)">این فضا با کسی به اشتراک گذاشته نشده و تیمی ندارد. تا وقتی خودتان با دکمهٔ «فضای کاری جدید» فضای مشترکی نسازید، هیچ فضای مشترکی وجود ندارد. پروژه‌های این فضا را خودتان می‌سازید؛ مقصد کار همیشه یک فضاست و پروژه فقط برچسب دسته‌بندی داخل آن فضاست.</div></div></div>'+
     projectsSec+
     '<section aria-label="کارهای شخصی" style="margin-top:22px"><div class="sec-head"><h2 class="sec">کارهای این فضا</h2></div><div class="card" style="padding:8px 14px">'+
     (roomTasks.length?roomTasks.map(t=>taskRow(t)).join(''):emptyState('هنوز کار شخصی‌ای نیست','اولین کارتان را ثبت کنید.','کار جدید','new-task-room'))+'</div></section>';
@@ -684,8 +846,7 @@ function viewWorkspace(){
         :emptyState('بلوک مشترکی ثبت نشده','','',''))+'</div></section>'+
     '</div><div class="col-stack">'+
       '<section aria-label="اعضای فضا"><div class="sec-head"><h2 class="sec">اعضا</h2></div><div class="card" style="padding:8px 16px">'+
-      room.members.map(m=>{const mts=(room.teams||[]).filter(t=>t.members.includes(m.name));
-        return '<div class="member"><span class="avatar" aria-hidden="true">'+esc(m.name.trim()[0]||'؟')+'</span><span><b>'+esc(m.name)+'</b>'+(mts.length?'<br><span class="tiny muted">تیم: '+mts.map(t=>esc(t.name)).join('، ')+'</span>':'')+'</span><span class="tag role">'+esc(m.role)+'</span></div>';}).join('')+
+      membersListHTML(room)+
       '</div></section>'+
       '<section class="card" aria-label="حریم خصوصی"><h2 class="sec" style="margin-bottom:8px">'+ic('lock')+'مرز حریم خصوصی</h2>'+
       '<p class="small muted">اعضای «'+esc(room.name)+'» فقط کارها و بلوک‌های مشترک همین فضا را می‌بینند. تاریخ برنامه‌ریزی خصوصی، یادآورها، یادداشت‌های شخصی و بلوک‌های فضاهای دیگر شما برای آن‌ها نامرئی است.</p></section>'+
@@ -732,6 +893,8 @@ function viewSettings(){
     '<button type="button" class="btn ghost" data-action="import">وارد کردن JSON</button><input type="file" id="importFile" accept="application/json" hidden></div>'+
     '<div class="set-row"><div class="grow"><b>دستگاه‌ها و دعوت‌ها</b><div class="small muted">دستگاه‌های متصل، جفت‌سازی دستگاه جدید و دعوت عضو به فضای کاری.</div></div>'+
     '<button type="button" class="btn ghost" data-action="devices">دستگاه‌ها</button> <button type="button" class="btn ghost" data-action="invite">دعوت عضو</button></div>'+
+    '<div class="set-row"><div class="grow"><b>کد بازیابی حساب</b><div class="small muted">اگر همهٔ دستگاه‌ها را از دست بدهید، با این کد دوباره وارد حساب‌تان می‌شوید. کد فقط یک بار، هنگام ساخت، نمایش داده می‌شود؛ ساخت کد تازه، کد قبلی را باطل می‌کند.</div></div>'+
+    '<button type="button" class="btn ghost" data-action="recovery-generate">'+ic('lock','sm')+'ساخت کد بازیابی</button></div>'+
     '<div class="set-row"><div class="grow"><b>حساب کاربری</b><div class="small muted" id="accountInfo">'+esc(CURRENT_USER?(CURRENT_USER.displayName+(CURRENT_USER.role==='owner'?' · مالک':' · عضو')):'وارد نشده‌اید')+'</div></div>'+
     '<button type="button" class="btn danger-ghost" data-action="logout">خروج</button></div>'+
   '</div>';
@@ -920,10 +1083,10 @@ function taskFormHTML(t,isEdit){
   '<input type="hidden" id="tf-quickdate" name="quickDate" value="'+esc(dateVal)+'">'+
   '<input type="hidden" id="tf-reminder" name="reminder" value="'+esc(t.reminder||'')+'">'+
   '<label class="f" for="tf-title" style="position:absolute;left:-9999px">عنوان کار</label>'+
-  '<input type="text" class="sheet-title" id="tf-title" name="title" required value="'+esc(t.title)+'" placeholder="عنوان کار (بنویس یا ضبط صدا بزن)" autocomplete="off">'+
+  '<input type="text" class="sheet-title" id="tf-title" name="title" required maxlength="500" value="'+esc(t.title)+'" placeholder="عنوان کار (بنویس یا ضبط صدا بزن)" autocomplete="off">'+
   '<button type="button" class="note-toggle" data-action="tf-note-toggle" aria-expanded="'+!!t.notes+'" aria-controls="tf-notes-wrap">+ یادداشت</button>'+
   '<div id="tf-notes-wrap" '+(t.notes?'':'hidden')+'><label class="f" for="tf-notes" style="position:absolute;left:-9999px">یادداشت کار</label>'+
-    '<textarea id="tf-notes" name="notes" placeholder="یادداشت…">'+esc(t.notes)+'</textarea></div>'+
+    '<textarea id="tf-notes" name="notes" maxlength="10000" placeholder="یادداشت…">'+esc(t.notes)+'</textarea></div>'+
   '<div class="voice-status" id="tf-voice-status" role="status" aria-live="polite"></div>'+
   '<div class="parse-chips" id="tf-parse-chips"></div>'+
   '<section class="time-panel" aria-label="ساعت انجام کار"><h3>ساعت انجام کار</h3>'+
@@ -979,7 +1142,7 @@ function taskFormHTML(t,isEdit){
     '<div class="field"><label class="f" for="tf-block">اتصال به بلوک زمانی</label><select id="tf-block" name="blockId"><option value="">بدون بلوک</option>'+DB.blocks.filter(b=>b.date>=dstr(0)).map(b=>'<option value="'+esc(b.id)+'"'+(b.id===t.blockId?' selected':'')+'>'+esc(b.title)+' · '+dateLabel(b.date)+' '+timeLabel(b.start)+'</option>').join('')+'</select></div>'+
     '<div class="panel-sec private" style="margin-top:4px"><h3>'+ic('lock','sm')+'برنامه‌ریزی خصوصی من — فقط خودم می‌بینم</h3>'+
       '<div class="field"><label class="f" for="tf-planned">تاریخ برنامه‌ریزی من</label><select id="tf-planned" name="planned">'+dateOptions(t.planned)+'</select></div>'+
-      '<div class="field" style="margin-bottom:0"><label class="f" for="tf-pnote">یادداشت خصوصی</label><textarea id="tf-pnote" name="privateNote" placeholder="فقط برای خودتان؛ هم‌تیمی‌ها هرگز نمی‌بینند.">'+esc(t.privateNote)+'</textarea></div>'+
+      '<div class="field" style="margin-bottom:0"><label class="f" for="tf-pnote">یادداشت خصوصی</label><textarea id="tf-pnote" name="privateNote" maxlength="5000" placeholder="فقط برای خودتان؛ هم‌تیمی‌ها هرگز نمی‌بینند.">'+esc(t.privateNote)+'</textarea></div>'+
     '</div>'+
   '</div></details>'+
   '<div class="sheet-footer">'+
@@ -1022,7 +1185,9 @@ function openTaskForm(existing,prefillWs,opts){
     e.preventDefault();
     stopVoice(true);
     const fd=new FormData(e.target);
-    const title=String(fd.get('title')||'').trim();
+    // maxlength covers typing; voice dictation sets the value directly,
+    // so clamp to the server cap here too.
+    const title=String(fd.get('title')||'').trim().slice(0,500);
     if(!title){toast('عنوان کار را بنویسید یا با صدا بگویید.');$('#tf-title').focus();return;}
     const ws=String(fd.get('ws'));
     const shared=wsById(ws).shared;
@@ -1043,9 +1208,10 @@ function openTaskForm(existing,prefillWs,opts){
       reminder:dateVal?(String(fd.get('reminder')||'').trim()||null):null,
       recurrence:recurrence,
       blockId:String(fd.get('blockId')||'')||null,privateNote:String(fd.get('privateNote')||'')};
-    if(existing){Object.assign(existing,data);existing.delegated=assignee!=='me';save();closeDialog();render();if(ui.detailId===existing.id)openDetail(existing.id);toast('تغییرات کار ذخیره شد.');}
+    if(existing){Object.assign(existing,data);existing.delegated=assignee!=='me';syncTaskTwins(existing);save();closeDialog();render();if(ui.detailId===existing.id)openDetail(existing.id);toast('تغییرات کار ذخیره شد.');}
     else{
       const nt=Object.assign({id:uid(),from:null,inbox:false,delegated:assignee!=='me',done:false},data);
+      syncTaskTwins(nt);
       DB.tasks.unshift(nt);save();closeDialog();render();
       const team=teamId?teamById(ws,teamId):null;
       toast(assignee==='team'?'کار به کل تیم «'+(team?team.name:'')+'» واگذار شد.':
@@ -1166,7 +1332,7 @@ function startVoice(){
 /* ---- team creation ---- */
 function openWorkspaceForm(){
   openDialog(closeX+'<h2>فضای کاری جدید</h2><p class="small muted">فضای مشترک فقط وقتی ساخته می‌شود که خودتان بخواهید. تیم‌ها بعداً داخل همین فضا تعریف می‌شوند و اعضا با دعوت به آن می‌پیوندند.</p>'+
-  '<form id="wsForm"><div class="field" style="margin-top:14px"><label class="f" for="ws-name">نام فضای کاری *</label><input type="text" id="ws-name" name="name" required placeholder="مثلاً: تیم محصول"></div>'+
+  '<form id="wsForm"><div class="field" style="margin-top:14px"><label class="f" for="ws-name">نام فضای کاری *</label><input type="text" id="ws-name" name="name" required maxlength="120" placeholder="مثلاً: تیم محصول"></div>'+
   '<div class="field"><label class="f" for="ws-color">رنگ فضا</label><select id="ws-color" name="color">'+
   [['#B79CFF','بنفش'],['#7CC7F2','آبی'],['#F2C46D','کهربایی'],['#FF8A7A','قرمز ملایم'],['#8FE3C0','سبز نعنایی']].map(c=>'<option value="'+c[0]+'">'+c[1]+'</option>').join('')+'</select></div>'+
   '<div class="form-actions"><button type="submit" class="btn primary">ساختن فضای کاری</button>'+
@@ -1201,7 +1367,7 @@ async function deleteCurrentWorkspace(){
 function openTeamForm(wsId){
   const room=wsById(wsId);
   openDialog(closeX+'<h2>تیم جدید در «'+esc(room.name)+'»</h2><p class="small muted">این فضا با اعضا به اشتراک گذاشته شده؛ تیم‌ها داخل همین فضا تعریف می‌شوند و کارهای مشترک به یک تیم و مسئول آن واگذار می‌شوند.</p>'+
-  '<form id="teamForm"><div class="field" style="margin-top:14px"><label class="f" for="tm-name">نام تیم *</label><input type="text" id="tm-name" name="name" required placeholder="مثلاً: هوش مصنوعی"></div>'+
+  '<form id="teamForm"><div class="field" style="margin-top:14px"><label class="f" for="tm-name">نام تیم *</label><input type="text" id="tm-name" name="name" required maxlength="120" placeholder="مثلاً: هوش مصنوعی"></div>'+
   '<div class="field"><label class="f">اعضای تیم</label><div class="link-list">'+
     room.members.map(m=>'<label><input type="checkbox" name="members" value="'+esc(m.name)+'"'+(m.name==='من'?' checked':'')+'>'+esc(m.name)+' <span class="tag">'+esc(m.role)+'</span></label>').join('')+
   '</div></div>'+
@@ -1219,11 +1385,72 @@ function openTeamForm(wsId){
     toast('تیم «'+name+'» در فضای «'+room.name+'» ساخته شد.');
   });
 }
+/* ---- project CRUD (persisted through the normal sync payload;
+   deletions ride the deleted.projects tombstone list) ---- */
+const PROJECT_COLORS=[['#7CC7F2','آبی'],['#F2C46D','کهربایی'],['#8FE3C0','سبز نعنایی'],['#B79CFF','بنفش'],['#FF8A7A','قرمز ملایم'],['#C6F16D','سبز لیمویی']];
+function openProjectForm(wsId,existing){
+  const p=existing||{name:'',ws:wsId||personalWsId(),color:PROJECT_COLORS[0][0]};
+  const room=wsById(p.ws);
+  openDialog(closeX+'<h2>'+(existing?'ویرایش پروژه':'پروژهٔ جدید')+'</h2>'+
+  '<p class="small muted">پروژه فقط برچسب دسته‌بندی کارهای یک فضاست؛ مقصد کار همیشه خود فضاست.</p>'+
+  '<form id="projectForm"><div class="field" style="margin-top:14px"><label class="f" for="pf-name">نام پروژه *</label>'+
+  '<input type="text" id="pf-name" name="name" required maxlength="120" value="'+esc(p.name)+'" placeholder="مثلاً: پایان‌نامه"></div>'+
+  (existing
+    ?'<div class="field"><label class="f">فضای کاری</label><div class="small muted">«'+esc(room.name)+'»'+(room.shared?' · مشترک':' · خصوصی')+' — پروژه بین فضاها جابه‌جا نمی‌شود.</div></div>'
+    :'<div class="field"><label class="f" for="pf-ws">فضای کاری</label><select id="pf-ws" name="ws">'+
+      DB.workspaces.map(w=>'<option value="'+esc(w.id)+'"'+(w.id===p.ws?' selected':'')+'>'+esc(w.name)+(w.shared?' · مشترک':' · خصوصی')+'</option>').join('')+'</select></div>')+
+  '<div class="field"><label class="f" for="pf-color">رنگ پروژه</label><select id="pf-color" name="color">'+
+  (PROJECT_COLORS.some(c=>c[0].toLowerCase()===String(p.color||'').toLowerCase())||!p.color?''
+    :'<option value="'+esc(p.color)+'" selected>رنگ فعلی</option>')+
+  PROJECT_COLORS.map(c=>'<option value="'+c[0]+'"'+(c[0].toLowerCase()===String(p.color||'').toLowerCase()?' selected':'')+'>'+c[1]+'</option>').join('')+'</select></div>'+
+  '<div class="form-actions"><button type="submit" class="btn primary">'+(existing?'ذخیرهٔ تغییرات':'ساختن پروژه')+'</button>'+
+  '<button type="button" class="btn ghost" data-action="close-dialog">انصراف</button></div></form>');
+  $('#projectForm').addEventListener('submit',e=>{
+    e.preventDefault();
+    const fd=new FormData(e.target);
+    const name=String(fd.get('name')||'').trim();
+    if(!name){toast('نام پروژه را بنویسید.');return;}
+    const ws=existing?p.ws:String(fd.get('ws')||personalWsId());
+    if(DB.projects.some(pr=>pr.ws===ws&&pr.name===name&&(!existing||pr.id!==existing.id))){
+      toast('پروژه‌ای با این نام در این فضا وجود دارد.');return;
+    }
+    if(existing){
+      existing.name=name;
+      existing.color=String(fd.get('color'));
+      save();closeDialog();render();
+      toast('پروژهٔ «'+name+'» ویرایش شد.');
+    }else{
+      DB.projects.push({id:uid(),name:name,ws:ws,color:String(fd.get('color'))});
+      save();closeDialog();render();
+      toast('پروژهٔ «'+name+'» در فضای «'+wsById(ws).name+'» ساخته شد.');
+    }
+  });
+}
+function deleteProject(id){
+  const idx=DB.projects.findIndex(pr=>pr.id===id);if(idx<0)return;
+  const p=DB.projects[idx];
+  const taskCount=DB.tasks.filter(t=>t.project===id).length;
+  if(taskCount>0){
+    toast('پروژهٔ «'+p.name+'» '+faNum(taskCount)+' کار دارد؛ اول کارهای این پروژه را جابه‌جا یا حذف کنید.');
+    return;
+  }
+  if(!confirm('پروژهٔ «'+p.name+'» حذف شود؟'))return;
+  const removed=DB.projects.splice(idx,1)[0];
+  trackDelete('projects',removed.id);
+  if(ui.filters.project===id)ui.filters.project='';
+  save();render();
+  toast('پروژهٔ «'+removed.name+'» حذف شد.',()=>{
+    untrackDelete('projects',removed.id);
+    removed.restore=true;
+    if(!DB.projects.some(pr=>pr.id===removed.id))DB.projects.splice(Math.min(idx,DB.projects.length),0,removed);
+    save();render();
+  });
+}
 function blockFormHTML(b,isEdit){
   const linked=new Set(b.tasks||[]);
   return closeX+'<h2>'+(isEdit?'ویرایش بلوک زمانی':'بلوک زمانی جدید')+'</h2><p class="small muted">بلوک، زمان رزروشده است؛ از کار و عادت مستقل است و می‌تواند به کارها متصل شود.</p>'+
   '<form id="blockForm"><input type="hidden" name="id" value="'+esc(b.id||'')+'">'+
-  '<div class="field" style="margin-top:14px"><label class="f" for="bf-title">عنوان بلوک *</label><input type="text" id="bf-title" name="title" required value="'+esc(b.title)+'" placeholder="مثلاً: کار متمرکز"></div>'+
+  '<div class="field" style="margin-top:14px"><label class="f" for="bf-title">عنوان بلوک *</label><input type="text" id="bf-title" name="title" required maxlength="500" value="'+esc(b.title)+'" placeholder="مثلاً: کار متمرکز"></div>'+
   '<div class="grid2"><div class="field"><label class="f" for="bf-ws">فضا</label><select id="bf-ws" name="ws">'+DB.workspaces.map(w=>'<option value="'+esc(w.id)+'"'+(w.id===b.ws?' selected':'')+'>'+esc(w.name)+(w.shared?' · مشترک':' · خصوصی')+'</option>').join('')+'</select></div>'+
   '<div class="field"><label class="f" for="bf-project">پروژه (اختیاری)</label><select id="bf-project" name="project">'+projectOptions(b.ws,b.project)+'</select></div></div>'+
   '<div class="field"><label class="f" for="bf-date">تاریخ</label><select id="bf-date" name="date">'+dateOptions(b.date).replace('بدون تاریخ','امروز')+'</select></div>'+
@@ -1265,6 +1492,7 @@ function openBlockForm(existing,prefill){
     let blk;
     if(existing){Object.assign(existing,data);blk=existing;}
     else{blk=Object.assign({id:uid()},data);DB.blocks.push(blk);}
+    syncBlockTwins(blk);
     DB.tasks.forEach(t=>{if(linked.includes(t.id))t.blockId=blk.id;else if(t.blockId===blk.id)t.blockId=null;});
     save();closeDialog();render();
     const conf=conflictsFor(blk.date).has(blk.id);
@@ -1274,10 +1502,10 @@ function openBlockForm(existing,prefill){
 }
 function openHabitForm(){
   openDialog(closeX+'<h2>عادت جدید</h2><p class="small muted">عادت‌ها خصوصی‌اند؛ بدون امتیاز و رقابت، فقط ثبت سادهٔ پیشرفت.</p>'+
-  '<form id="habitForm"><div class="field" style="margin-top:14px"><label class="f" for="hf-name">نام عادت *</label><input type="text" id="hf-name" name="name" required placeholder="مثلاً: مطالعهٔ کتاب"></div>'+
+  '<form id="habitForm"><div class="field" style="margin-top:14px"><label class="f" for="hf-name">نام عادت *</label><input type="text" id="hf-name" name="name" required maxlength="120" placeholder="مثلاً: مطالعهٔ کتاب"></div>'+
   '<div class="grid2"><div class="field"><label class="f" for="hf-type">نوع</label><select id="hf-type" name="type"><option value="bool">انجام شد / نشد</option><option value="qty">مقدار عددی</option><option value="duration">مدت زمان (دقیقه)</option></select></div>'+
   '<div class="field"><label class="f" for="hf-target">هدف روزانه</label><input type="number" id="hf-target" name="target" min="1" value="1"></div></div>'+
-  '<div class="grid2"><div class="field"><label class="f" for="hf-unit">واحد (برای مقدار عددی)</label><input type="text" id="hf-unit" name="unit" placeholder="صفحه، لیوان، تکرار…"></div>'+
+  '<div class="grid2"><div class="field"><label class="f" for="hf-unit">واحد (برای مقدار عددی)</label><input type="text" id="hf-unit" name="unit" maxlength="32" placeholder="صفحه، لیوان، تکرار…"></div>'+
   '<div class="field"><label class="f" for="hf-weekly">هدف هفتگی (روز)</label><input type="number" id="hf-weekly" name="weekly" min="1" max="7" value="5"></div></div>'+
   '<div class="form-actions"><button type="submit" class="btn primary">ساختن عادت</button><button type="button" class="btn ghost" data-action="close-dialog">انصراف</button></div></form>');
   $('#habitForm').addEventListener('submit',e=>{
@@ -1385,9 +1613,9 @@ function render(){
 function go(view){ui.view=view;closeDialog();render();window.scrollTo({top:0});}
 function toggleTask(id){
   const t=taskById(id);if(!t)return;
-  t.done=!t.done;save();render();
+  setTaskDone(t,!t.done);save();render();
   if(ui.detailId===id)openDetail(id);
-  if(t.done)toast('«'+t.title+'» انجام شد.',()=>{t.done=false;save();render();if(ui.detailId===id)openDetail(id);});
+  if(t.done)toast('«'+t.title+'» انجام شد.',()=>{setTaskDone(t,false);save();render();if(ui.detailId===id)openDetail(id);});
 }
 function deleteTask(id){
   const idx=DB.tasks.findIndex(t=>t.id===id);if(idx<0)return;
@@ -1560,18 +1788,25 @@ document.addEventListener('click',e=>{
       save();render();break;}
     case 'open-project':
       ui.taskTab='mine';ui.filters.project=id;go('tasks');break;
+    case 'new-project':openProjectForm(id||null,null);break;
+    case 'edit-project':{const p=projById(id);if(p)openProjectForm(p.ws,p);break;}
+    case 'delete-project':deleteProject(id);break;
+    case 'remove-member':removeMember(ui.room,id,el.dataset.name||'این عضو');break;
+    case 'recovery-generate':generateRecoveryCode();break;
+    case 'auth-recovery':showRecoveryForm();break;
+    case 'auth-back':showAuth(true);break;
     case 'room':ui.room=id;render();break;
     case 'carry-over':{
       const t=taskById(id);if(!t)break;
       const oldDue=t.due,oldPlanned=t.planned;
       if(t.due)t.due=dstr(offOf(t.due)+7);
-      t.planned=dstr(7);save();render();
-      toast('«'+t.title+'» به هفتهٔ بعد منتقل شد.',()=>{t.due=oldDue;t.planned=oldPlanned;save();render();});
+      t.planned=dstr(7);syncTaskTwins(t);save();render();
+      toast('«'+t.title+'» به هفتهٔ بعد منتقل شد.',()=>{t.due=oldDue;t.planned=oldPlanned;syncTaskTwins(t);save();render();});
       break;}
     case 'close-task':{
       const t=taskById(id);if(!t)break;
-      t.done=true;save();render();
-      toast('«'+t.title+'» بسته شد.',()=>{t.done=false;save();render();});
+      setTaskDone(t,true);save();render();
+      toast('«'+t.title+'» بسته شد.',()=>{setTaskDone(t,false);save();render();});
       break;}
     case 'plan-tomorrow':{
       const t=taskById(id);if(!t)break;
@@ -1616,14 +1851,72 @@ const api=async(path,opts={})=>{
   let data={};try{data=await r.json();}catch(e){}
   return {status:r.status,data};
 };
-function setSync(t){const el=document.getElementById('syncStatus');if(el)el.textContent=t;}
+/* The sidebar status is hidden on mobile/tablet, so an error also goes to
+   a fixed banner that is visible at every width until sync succeeds. */
+function setSync(t,isError){
+  const el=document.getElementById('syncStatus');
+  if(el)el.textContent=t;
+  const banner=document.getElementById('syncBanner');
+  if(banner){
+    banner.textContent=isError?t:'';
+    banner.hidden=!isError;
+  }
+}
+/* Repeated failure with an unchanged payload must not retry in a loop:
+   after two consecutive failures auto-retry stops until the next local
+   change (save() bumps localChangeSeq) or an explicit online retry. */
+let syncFailCount=0;
+let syncFailedSeq=-1;
+let syncErrorToastAt=0;
+function noteSyncFailure(message,seq){
+  syncFailCount+=1;
+  syncFailedSeq=typeof seq==='number'?seq:localChangeSeq;
+  setSync(message,true);
+  const now=Date.now();
+  if(now-syncErrorToastAt>30000){
+    syncErrorToastAt=now;
+    toast(message+' داده‌ها روی همین دستگاه حفظ شده‌اند.');
+  }
+}
+function noteSyncSuccess(){
+  syncFailCount=0;
+  syncFailedSeq=-1;
+}
+/* Server warnings (Persian messages): dedupe within a session window and
+   collapse into a single toast so a recurring warning cannot spam. */
+const shownSyncWarnings=new Map();
+function showSyncWarnings(warnings){
+  if(!Array.isArray(warnings)||!warnings.length)return;
+  const now=Date.now();
+  const fresh=[];
+  const seen=new Set();
+  warnings.forEach(w=>{
+    const msg=typeof w==='string'?w:(w&&w.message);
+    if(!msg||seen.has(msg))return;
+    seen.add(msg);
+    const key=(w&&w.type?w.type:'')+':'+(w&&w.id?w.id:'')+':'+msg;
+    if(now-(shownSyncWarnings.get(key)||0)<5*60*1000)return;
+    shownSyncWarnings.set(key,now);
+    fresh.push(msg);
+  });
+  if(shownSyncWarnings.size>100)shownSyncWarnings.clear();
+  if(!fresh.length)return;
+  const shown=fresh.slice(0,3);
+  toast(shown.join(' ')+(fresh.length>shown.length?' و '+faNum(fresh.length-shown.length)+' مورد دیگر.':''));
+}
 function scheduleSync(){
+  if(syncFailCount>=2&&localChangeSeq===syncFailedSeq){
+    setSync('همگام‌سازی ناموفق — با تغییر بعدی دوباره تلاش می‌شود',true);
+    return;
+  }
   setSync('ذخیرهٔ محلی — در انتظار همگام‌سازی');
   clearTimeout(syncTimer);
   syncTimer=setTimeout(syncNow,700);
 }
-async function syncNow(){
+async function syncNow(force){
   if(!CSRF||!CURRENT_USER?.id)return;
+  if(force){syncFailCount=0;syncFailedSeq=-1;}
+  else if(syncFailCount>=2&&localChangeSeq===syncFailedSeq)return;
   if(syncing){clearTimeout(syncTimer);syncTimer=setTimeout(syncNow,350);return;}
   syncing=true;
   setSync('در حال همگام‌سازی…');
@@ -1631,7 +1924,7 @@ async function syncNow(){
   const sentUserId=CURRENT_USER.id;
   const sentSeq=localChangeSeq;
   const sentDeleted=cloneDeleted(PENDING_DELETED);
-  const sentState=JSON.parse(JSON.stringify(DB));
+  const sentState=normalizeSyncState(JSON.parse(JSON.stringify(DB)));
   const controller=typeof AbortController!=='undefined'?new AbortController():null;
   activeSyncAbort=controller;
   try{
@@ -1642,6 +1935,8 @@ async function syncNow(){
     });
     if(sentEpoch!==authEpoch||CURRENT_USER?.id!==sentUserId){syncing=false;return;}
     if(status===200){
+      noteSyncSuccess();
+      showSyncWarnings(data.warnings);
       SYNC_VERSION=data.version||SYNC_VERSION;
       lsSet(sentUserId,'version',String(SYNC_VERSION));
       subtractDeleted(sentDeleted);
@@ -1666,15 +1961,15 @@ async function syncNow(){
       }
     }else if(status===401){
       resetInMemorySession();
-      setSync('نشست منقضی شده — دوباره وارد شوید');
+      setSync('نشست منقضی شده — دوباره وارد شوید',true);
       render();
       showAuth(true,true);
     }else{
-      setSync('همگام‌سازی ناموفق — داده محلی حفظ شده است');
+      noteSyncFailure('همگام‌سازی ناموفق بود.',sentSeq);
     }
   }catch(e){
     if(sentEpoch===authEpoch&&e?.name!=='AbortError'){
-      setSync('آفلاین — داده محلی حفظ شده و بعداً همگام می‌شود');
+      noteSyncFailure('آفلاین هستید؛ همگام‌سازی انجام نشد.',sentSeq);
     }
   }finally{
     if(activeSyncAbort===controller)activeSyncAbort=null;
@@ -1682,7 +1977,7 @@ async function syncNow(){
   }
 }
 window.addEventListener('online',()=>{
-  if(CURRENT_USER?.id&&(lsGet(CURRENT_USER.id,'dirty')||hasPendingDeleted()))syncNow();
+  if(CURRENT_USER?.id&&(lsGet(CURRENT_USER.id,'dirty')||hasPendingDeleted()))syncNow(true);
   else pullState();
 });
 let pulling=false;
@@ -1708,6 +2003,7 @@ async function pullState(){
       lsSet(myUser,'version',String(SYNC_VERSION));
       if(!ui.room||!DB.workspaces.some(w=>w.id===ui.room))ui.room=(personalWs()||DB.workspaces[0]||{}).id;
       DB.workspaces.forEach(w=>{if(ui.calVisible[w.id]===undefined)ui.calVisible[w.id]=true;});
+      roomMembersCache={wsId:null,list:null,loading:false,failed:false};
       setSync('همگام شد ✓');
       render();
     }
@@ -1774,6 +2070,23 @@ document.addEventListener('click',e=>{
   const c=e.target.closest('[data-copy]');
   if(c)copyText(c.dataset.copy,c);
 });
+async function generateRecoveryCode(){
+  if(!confirm('کد بازیابی تازه ساخته شود؟ اگر قبلاً کدی ساخته‌اید، کد قبلی باطل می‌شود و فقط کد تازه کار می‌کند.'))return;
+  try{
+    const {status,data}=await api('/auth/recovery-code',{method:'POST',body:'{}'});
+    if(status>=300||!data.recoveryCode){toast('ساخت کد بازیابی ناموفق بود؛ دوباره تلاش کنید.');return;}
+    const code=String(data.recoveryCode);
+    openDialog(closeX+'<h2>کد بازیابی حساب</h2>'+
+    '<p class="small muted">این کد فقط همین یک بار نمایش داده می‌شود و بعداً قابل مشاهده نیست. اگر همهٔ دستگاه‌ها را از دست بدهید، با همین کد دوباره وارد حساب‌تان می‌شوید.</p>'+
+    '<div class="field" style="margin-top:14px"><label class="f" for="recoveryCodeOut">کد بازیابی شما</label>'+
+    '<input type="text" id="recoveryCodeOut" readonly dir="ltr" value="'+esc(code)+'" onclick="this.select()" style="text-align:center;font-size:19px;letter-spacing:2px;font-weight:800"></div>'+
+    '<div class="shared-notice">'+ic('alert','sm')+'<span>کد را همین حالا در جای امنی نگه دارید. هر کس این کد را داشته باشد می‌تواند وارد حساب شما شود؛ آن را با کسی به اشتراک نگذارید.</span></div>'+
+    '<div class="dialog-actions"><button type="button" class="btn primary" data-copy="'+esc(code)+'">کپی کد بازیابی</button>'+
+    '<button type="button" class="btn ghost" data-action="close-dialog">بستن</button></div>');
+  }catch(e){
+    toast('ساخت کد بازیابی ناموفق بود؛ اتصال را بررسی کنید.');
+  }
+}
 async function showDevices(){
   const {status,data}=await api('/workspace/devices');
   if(status!==200){toast('دریافت دستگاه‌ها ناموفق بود.');return;}
@@ -1812,6 +2125,9 @@ function resetInMemorySession(){
   clearTimeout(syncTimer);syncTimer=null;
   if(activeSyncAbort){try{activeSyncAbort.abort();}catch(e){} activeSyncAbort=null;}
   syncing=false;
+  syncFailCount=0;
+  syncFailedSeq=-1;
+  roomMembersCache={wsId:null,list:null,loading:false,failed:false};
   CSRF=null;
   CURRENT_USER=null;
   SYNC_VERSION=0;
@@ -1854,6 +2170,49 @@ function clearLandingParams(){
   LANDING={invite:'',pair:''};
   try{history.replaceState(null,'',location.pathname);}catch(e){}
 }
+/* Account recovery: reachable only from the generic auth screen, so the
+   dedicated invite/pair landings are untouched. The dialog stays locked
+   exactly like the other auth forms. */
+function showRecoveryForm(){
+  authDialogLocked=true;
+  openDialog('<h2>بازیابی حساب</h2>'+
+    '<p class="small muted">کد بازیابی‌ای را که قبلاً از تنظیمات ساخته‌اید وارد کنید تا این دستگاه به حساب شما وصل شود.</p>'+
+    '<form id="recoveryForm"><label class="f">کد بازیابی<input name="code" required dir="ltr" autocomplete="off" placeholder="KRN-XXXX-XXXX"></label>'+
+    '<p class="small" id="authErr" role="alert"></p>'+
+    '<div class="dialog-actions"><button type="button" class="btn ghost" data-action="auth-back">بازگشت به ورود</button>'+
+    '<button class="btn primary" type="submit">بازیابی و ورود</button></div></form>');
+  document.getElementById('recoveryForm').addEventListener('submit',async e=>{
+    e.preventDefault();
+    const fd=new FormData(e.target);
+    const err=document.getElementById('authErr');
+    const btn=e.target.querySelector('[type="submit"]');
+    if(btn)btn.disabled=true;
+    try{
+      const res=await api('/auth/recover',{method:'POST',body:JSON.stringify({
+        code:String(fd.get('code')||'').trim(),
+        deviceName:navigator.userAgent.slice(0,60),
+      })});
+      if(res.status>=300){
+        err.textContent=res.status===429
+          ?'تلاش‌های زیادی انجام شده است؛ چند دقیقه بعد دوباره تلاش کنید.'
+          :(res.data&&res.data.error==='invalid_recovery_code')||res.status===400
+            ?'کد بازیابی معتبر نیست؛ کد را بررسی کنید و دوباره وارد کنید.'
+            :'بازیابی ناموفق بود؛ دوباره تلاش کنید.';
+        if(btn)btn.disabled=false;
+        return;
+      }
+      resetInMemorySession();
+      CSRF=res.data.csrfToken||null;
+      clearLandingParams();
+      authDialogLocked=false;
+      closeDialog(true);
+      await loadState();
+    }catch(e2){
+      err.textContent='اتصال برقرار نشد؛ اینترنت را بررسی و دوباره تلاش کنید.';
+      if(btn)btn.disabled=false;
+    }
+  });
+}
 function showAuth(bootstrapped,force){
   authDialogLocked=true;
   const landing=landingParams();
@@ -1864,20 +2223,21 @@ function showAuth(bootstrapped,force){
     form='<h2>دعوت به فضای کاری</h2>'+
       '<p class="small muted" id="inviteInfo">در حال بررسی دعوت…</p>'+
       '<form id="authForm"><input type="hidden" name="token" value="'+esc(landing.invite)+'">'+
-      '<label class="f">نام نمایشی شما<input name="displayName" required autocomplete="name" placeholder="مثلاً: سارا محمدی"></label>'+
+      '<label class="f">نام نمایشی شما<input name="displayName" required maxlength="60" autocomplete="name" placeholder="مثلاً: سارا محمدی"></label>'+
       '<p class="small" id="authErr" role="alert"></p>'+
       '<div class="dialog-actions"><button class="btn primary" type="submit" id="inviteSubmit">پیوستن به فضا</button></div></form>';
   }else if(bootstrapped&&landing.pair){
     form='<h2>افزودن این دستگاه</h2>'+
       '<p class="small muted">این دستگاه به حساب کارنامهٔ شما اضافه می‌شود.</p>'+
       '<form id="authForm"><input type="hidden" name="pairCode" value="'+esc(landing.pair)+'">'+
-      '<label class="f">نام نمایشی شما<input name="displayName" required autocomplete="name"></label>'+
+      '<label class="f">نام نمایشی شما<input name="displayName" required maxlength="60" autocomplete="name"></label>'+
       '<p class="small" id="authErr" role="alert"></p>'+
       '<div class="dialog-actions"><button class="btn primary" type="submit">افزودن این دستگاه</button></div></form>';
   }else if(bootstrapped){
-    form='<h2>ورود به کارنامه</h2><p class="small muted">با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.</p><form id="authForm"><label class="f">نام نمایشی<input name="displayName" required autocomplete="name"></label><label class="f">کد دعوت<input name="token" dir="ltr"></label><label class="f">یا کد جفت‌سازی (۸ نویسه)<input name="pairCode" dir="ltr" maxlength="8"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ورود</button></div></form>';
+    form='<h2>ورود به کارنامه</h2><p class="small muted">با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.</p><form id="authForm"><label class="f">نام نمایشی<input name="displayName" required maxlength="60" autocomplete="name"></label><label class="f">کد دعوت<input name="token" dir="ltr"></label><label class="f">یا کد جفت‌سازی (۸ نویسه)<input name="pairCode" dir="ltr" maxlength="8"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ورود</button></div></form>'+
+      '<div style="margin-top:14px;text-align:center"><button type="button" class="btn ghost sm" data-action="auth-recovery">'+ic('lock','sm')+'بازیابی حساب با کد بازیابی</button></div>';
   }else{
-    form='<h2>راه‌اندازی کارنامه</h2><p class="small muted">حساب مالک را بسازید. فقط فضای شخصی خصوصی شما ساخته می‌شود؛ فضای مشترک را هر وقت خواستید خودتان می‌سازید. رمز راه‌اندازی در فایل محیط سرور شما تعریف شده است.</p><form id="authForm"><label class="f">نام شما<input name="displayName" required autocomplete="name"></label><label class="f">رمز راه‌اندازی<input name="bootstrapSecret" type="password" required dir="ltr"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ساخت حساب مالک</button></div></form>';
+    form='<h2>راه‌اندازی کارنامه</h2><p class="small muted">حساب مالک را بسازید. فقط فضای شخصی خصوصی شما ساخته می‌شود؛ فضای مشترک را هر وقت خواستید خودتان می‌سازید. رمز راه‌اندازی در فایل محیط سرور شما تعریف شده است.</p><form id="authForm"><label class="f">نام شما<input name="displayName" required maxlength="60" autocomplete="name"></label><label class="f">رمز راه‌اندازی<input name="bootstrapSecret" type="password" required dir="ltr"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ساخت حساب مالک</button></div></form>';
   }
   openDialog(form);
   if(bootstrapped&&landing.invite){
@@ -1950,7 +2310,7 @@ async function loadState(){
     lsSet(CURRENT_USER.id,'version',String(SYNC_VERSION));
     setSync('همگام شد ✓');
   }else{
-    setSync('دریافت داده از سرور ناموفق — نسخهٔ محلی نمایش داده می‌شود');
+    setSync('دریافت داده از سرور ناموفق — نسخهٔ محلی نمایش داده می‌شود',true);
   }
   if(!ui.room||!DB.workspaces.some(w=>w.id===ui.room))ui.room=(personalWs()||DB.workspaces[0]||{}).id;
   DB.workspaces.forEach(w=>{if(ui.calVisible[w.id]===undefined)ui.calVisible[w.id]=true;});
