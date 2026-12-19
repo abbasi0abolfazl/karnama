@@ -1751,6 +1751,11 @@ export function createV5Handler({db}) {
       if (rest.length === 1 && rest[0] === 'state') {
         if (method !== 'GET') { reply(405, {error: 'method_not_allowed'}); return true; }
         ensurePersonalIfNeeded(user.id);
+        const since = Number(url.searchParams.get('since'));
+        if (Number.isFinite(since) && since > 0 && since === syncVersion(user.id)) {
+          reply(200, {version: since, unchanged: true});
+          return true;
+        }
         const state = projection(user);
         reply(200, {...state, state});
         return true;

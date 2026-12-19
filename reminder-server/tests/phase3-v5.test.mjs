@@ -638,3 +638,30 @@ test('V5: bootstrap state survives flag loss; bootstrap workspace cannot be dele
     db.close();
   }
 });
+
+test('V5: state version check for live polling (since=)', async () => {
+  const db = openDatabase(':memory:');
+  const srv = await startTestServer(db);
+  try {
+    const owner = await bootstrapOwner(srv);
+    const first = await req(srv.baseUrl, '/api/v5/state', {cookie: owner.cookie});
+    assert.equal(first.status, 200);
+    const v = first.data.version;
+    assert.ok(v > 0);
+    const same = await req(srv.baseUrl, `/api/v5/state?since=${v}`, {cookie: owner.cookie});
+    assert.equal(same.data.unchanged, true);
+    assert.equal(same.data.state, undefined);
+    const created = await req(srv.baseUrl, '/api/v5/tasks', {
+      method: 'POST', cookie: owner.cookie, csrfToken: owner.csrf,
+      body: {title: 'کار زنده', ws: 'personal'},
+    });
+    assert.equal(created.status, 201);
+    const changed = await req(srv.baseUrl, `/api/v5/state?since=${v}`, {cookie: owner.cookie});
+    assert.notEqual(changed.data.unchanged, true);
+    assert.ok(changed.data.state.tasks.some(t => t.title === 'کار زنده'));
+    assert.ok(changed.data.version > v);
+  } finally {
+    await srv.close();
+    db.close();
+  }
+});

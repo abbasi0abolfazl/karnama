@@ -1671,6 +1671,55 @@ async function syncNow(){
 }
 window.addEventListener('online',()=>{
   if(CURRENT_USER?.id&&(lsGet(CURRENT_USER.id,'dirty')||hasPendingDeleted()))syncNow();
+  else pullState();
+});
+let pulling=false;
+async function pullState(){
+  if(!CSRF||!CURRENT_USER?.id||syncing||pulling)return;
+  if(document.visibilityState!=='visible')return;
+  if(lsGet(CURRENT_USER.id,'dirty')||hasPendingDeleted())return;
+  const dlg=document.getElementById('dialogWrap');
+  if(dlg&&dlg.classList.contains('open'))return;
+  const ae=document.activeElement;
+  if(ae&&/INPUT|TEXTAREA|SELECT/.test(ae.tagName))return;
+  pulling=true;
+  const myEpoch=authEpoch,myUser=CURRENT_USER.id;
+  try{
+    const {status,data}=await api('/api/v5/state?since='+encodeURIComponent(SYNC_VERSION||0));
+    if(myEpoch!==authEpoch||CURRENT_USER?.id!==myUser)return;
+    if(status===401){CSRF=null;showAuth(true,true);return;}
+    if(status===200&&data.state&&!data.unchanged){
+      if(lsGet(myUser,'dirty')||hasPendingDeleted())return;
+      DB=ensureShape(data.state);
+      SYNC_VERSION=data.version||SYNC_VERSION;
+      lsSet(myUser,'state',JSON.stringify(DB));
+      lsSet(myUser,'version',String(SYNC_VERSION));
+      if(!ui.room||!DB.workspaces.some(w=>w.id===ui.room))ui.room=(personalWs()||DB.workspaces[0]||{}).id;
+      DB.workspaces.forEach(w=>{if(ui.calVisible[w.id]===undefined)ui.calVisible[w.id]=true;});
+      setSync('همگام شد ✓');
+      render();
+    }
+  }catch(e){/* offline: next tick retries */}
+  finally{pulling=false;}
+}
+setInterval(pullState,12000);
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')pullState();});
+window.addEventListener('focus',pullState);
+function inviteLink(token){return location.origin+'/?invite='+encodeURIComponent(token);}
+function pairLink(code){return location.origin+'/?pair='+encodeURIComponent(code);}
+function qrSvg(text){
+  try{
+    const qr=qrcode(0,'M');qr.addData(text);qr.make();
+    return qr.createSvgTag({cellSize:5,margin:12,scalable:true});
+  }catch(e){return '';}
+}
+async function copyText(text,btn){
+  try{await navigator.clipboard.writeText(text);if(btn)btn.textContent='کپی شد ✓';}
+  catch(e){toast('کپی خودکار ممکن نشد؛ متن را دستی انتخاب و کپی کنید.');}
+}
+document.addEventListener('click',e=>{
+  const c=e.target.closest('[data-copy]');
+  if(c)copyText(c.dataset.copy,c);
 });
 async function showDevices(){
   const {status,data}=await api('/workspace/devices');
@@ -1683,7 +1732,14 @@ async function createInvite(wsId){
   if(!target){toast('اول یک فضای کاری مشترک بسازید؛ دعوت عضو داخل همان فضا انجام می‌شود.');ui.view='workspace';render();return;}
   const {status,data}=await api('/workspace/invitations',{method:'POST',body:JSON.stringify({workspaceId:target.id})});
   if(status>=300){toast('ساخت دعوت ناموفق بود؛ شاید مدیر این فضای کاری نیستید.');return;}
-  openDialog('<h2>دعوت عضو به «'+esc(target.name)+'»</h2><p class="small muted">این کد را فقط به عضو مورد اعتماد بدهید:</p><p dir="ltr" style="word-break:break-all"><b>'+esc(data.token||'')+'</b></p><div class="dialog-actions"><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>');
+  const link=inviteLink(data.token||'');
+  openDialog('<h2>دعوت عضو به «'+esc(target.name)+'»</h2>'+
+  '<p class="small muted">لینک دعوت را برای عضو بفرستید؛ با باز کردن آن مستقیم به فرم ورود می‌رسد و فقط نامش را وارد می‌کند. لینک و کد را فقط به عضو مورد اعتماد بدهید.</p>'+
+  '<div class="field"><label class="f">لینک دعوت</label><input type="text" readonly dir="ltr" value="'+esc(link)+'" onclick="this.select()"></div>'+
+  '<div class="field"><label class="f">کد دعوت (دستی)</label><input type="text" readonly dir="ltr" value="'+esc(data.token||'')+'" onclick="this.select()"></div>'+
+  '<div class="dialog-actions"><button type="button" class="btn primary" data-copy="'+esc(link)+'">کپی لینک دعوت</button>'+
+  '<button type="button" class="btn ghost" data-copy="'+esc(data.token||'')+'">کپی کد</button>'+
+  '<button type="button" class="btn ghost" data-action="close-dialog">بستن</button></div>');
 }
 function resetInMemorySession(){
   authEpoch+=1;
@@ -1712,9 +1768,19 @@ async function doLogout(){
   render();
   showAuth(true,true);
 }
+function landingParams(){
+  try{
+    const q=new URLSearchParams(location.search);
+    return {invite:q.get('invite')||'',pair:q.get('pair')||''};
+  }catch(e){return {invite:'',pair:''};}
+}
+function clearLandingParams(){
+  try{history.replaceState(null,'',location.pathname);}catch(e){}
+}
 function showAuth(bootstrapped,force){
+  const landing=landingParams();
   const form=bootstrapped
-    ? '<h2>ورود به کارنامه</h2><p class="small muted">با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.</p><form id="authForm"><label class="f">نام نمایشی<input name="displayName" required autocomplete="name"></label><label class="f">کد دعوت<input name="token" dir="ltr"></label><label class="f">یا کد جفت‌سازی (۸ نویسه)<input name="pairCode" dir="ltr" maxlength="8"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ورود</button></div></form>'
+    ? '<h2>'+(landing.invite?'دعوت به کارنامه':landing.pair?'افزودن این دستگاه':'ورود به کارنامه')+'</h2><p class="small muted">'+(landing.invite?'شما به یک فضای کاری دعوت شده‌اید؛ فقط نام نمایشی‌تان را وارد کنید.':landing.pair?'این دستگاه به حساب شما اضافه می‌شود؛ نام نمایشی را تأیید کنید.':'با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.')+'</p><form id="authForm"><label class="f">نام نمایشی<input name="displayName" required autocomplete="name"></label><label class="f">کد دعوت<input name="token" dir="ltr" value="'+esc(landing.invite)+'"></label><label class="f">یا کد جفت‌سازی (۸ نویسه)<input name="pairCode" dir="ltr" maxlength="8" value="'+esc(landing.pair)+'"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ورود</button></div></form>'
     : '<h2>راه‌اندازی کارنامه</h2><p class="small muted">حساب مالک را بسازید. فقط فضای شخصی خصوصی شما ساخته می‌شود؛ فضای مشترک را هر وقت خواستید خودتان می‌سازید. رمز راه‌اندازی در فایل محیط سرور شما تعریف شده است.</p><form id="authForm"><label class="f">نام شما<input name="displayName" required autocomplete="name"></label><label class="f">رمز راه‌اندازی<input name="bootstrapSecret" type="password" required dir="ltr"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ساخت حساب مالک</button></div></form>';
   openDialog(form);
   document.getElementById('authForm').addEventListener('submit',async e=>{
@@ -1726,6 +1792,7 @@ function showAuth(bootstrapped,force){
     if(res.status>=300){err.textContent=res.data&&res.data.error==='already_bootstrapped'?'حساب مالک قبلاً ساخته شده است؛ با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.':res.data&&res.data.error==='legacy_migration_required'?'حساب قبلی در سرور وجود دارد و راه‌اندازی دوباره ممکن نیست؛ با مدیر سرور تماس بگیرید.':'ورود ناموفق بود؛ کد یا رمز را بررسی کنید.';return;}
     resetInMemorySession();
     CSRF=res.data.csrfToken||null;
+    clearLandingParams();
     closeDialog();
     await loadState();
   });
@@ -1777,7 +1844,18 @@ document.addEventListener('click',async e=>{
   if(rev){await api('/workspace/devices/'+encodeURIComponent(rev.dataset.revokeDevice),{method:'DELETE'});showDevices();return;}
   if(e.target.closest('[data-action="pair-device"]')){
     const {status,data}=await api('/workspace/devices/pair',{method:'POST',body:JSON.stringify({deviceName:'دستگاه جدید'})});
-    if(status<300)openDialog('<h2>کد جفت‌سازی</h2><p class="small muted">این کد کوتاه‌عمر را در دستگاه جدید وارد کنید:</p><p dir="ltr"><b>'+esc((data.pairing&&data.pairing.code)||'')+'</b></p><div class="dialog-actions"><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>');
+    if(status<300){
+      const code=(data.pairing&&data.pairing.code)||'';
+      const link=pairLink(code);
+      openDialog('<h2>افزودن دستگاه جدید</h2>'+
+      '<p class="small muted">با دوربین گوشی کد QR را اسکن کنید، یا کد را در دستگاه جدید وارد کنید. هر دو کوتاه‌عمرند.</p>'+
+      '<div style="display:flex;justify-content:center;margin:14px 0"><div style="background:#fff;padding:10px;border-radius:14px;width:min(240px,70vw)">'+qrSvg(link)+'</div></div>'+
+      '<div class="field"><label class="f">کد جفت‌سازی</label><input type="text" readonly dir="ltr" value="'+esc(code)+'" onclick="this.select()" style="text-align:center;font-size:20px;letter-spacing:3px;font-weight:800"></div>'+
+      '<div class="field"><label class="f">لینک جفت‌سازی</label><input type="text" readonly dir="ltr" value="'+esc(link)+'" onclick="this.select()"></div>'+
+      '<div class="dialog-actions"><button type="button" class="btn primary" data-copy="'+esc(link)+'">کپی لینک</button>'+
+      '<button type="button" class="btn ghost" data-copy="'+esc(code)+'">کپی کد</button>'+
+      '<button type="button" class="btn ghost" data-action="close-dialog">بستن</button></div>');
+    }
   }
   if(e.target.closest('[data-action="close-dialog"]'))closeDialog();
 });
