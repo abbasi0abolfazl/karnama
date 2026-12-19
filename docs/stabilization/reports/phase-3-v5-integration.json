@@ -1,0 +1,16 @@
+{
+ "phase": 3,
+ "verdict": "READY FOR SELF-HOSTED RELEASE REVIEW",
+ "branch": "private/v5-selfhost-integration",
+ "base": "278c1ffe58c1cb20332198f4fd6b6bada474689e",
+ "fork_main_reviewed": "d81cf598ee704f8e64e588a5b291c88aa61ba458",
+ "upstream_main_reviewed": "690595db8b3c9169f5617d9439f1608c1255288a",
+ "tests": {
+  "node_legacy": "103/103 PASS",
+  "backend_mjs": "14/14 PASS",
+  "browser_e2e": "17/17 PASS",
+  "docker": "BLOCKED",
+  "live_google": "NOT VERIFIED",
+  "physical_push": "NOT VERIFIED"
+ }
+}

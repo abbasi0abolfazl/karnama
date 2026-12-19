@@ -1,0 +1,3 @@
+# Phase 3 Security Validation — PASSED (core)
+Existing: owner bootstrap (fail-closed secret), invite-only, device pairing/revocation, member revocation, session+CSRF, rate limits, audit log (phase2 tests pass).
+New V5: server-side workspace authorization on sync/granular routes; negative tests: second user cannot read first user's private plans/habits/personal tasks, cannot write unauthorized workspace (403); shared task visible to assignee as inbox without private fields; idempotency prevents duplicate creates; soft deletions authorized only. SW excludes /api,/workspace,/team,/calendar,/ai from cache. No secrets in tree (test-only bootstrap secret in E2E script, clearly labeled). NOT VERIFIED: live push/Google, penetration test.

@@ -1,4 +1,4 @@
 FROM nginx:alpine
 RUN rm -rf /usr/share/nginx/html/*
-COPY index.html privacy.html core.js memory.js behavior.js study.js graph.js decision.js clarify.js team.js views.js style.css manifest.json sw.js icon-192.png icon-512.png icon-maskable.png logo-karnama.png /usr/share/nginx/html/
+COPY v5.html index.html privacy.html core.js memory.js behavior.js study.js graph.js decision.js clarify.js team.js views.js style.css manifest.json sw.js icon-192.png icon-512.png icon-maskable.png logo-karnama.png /usr/share/nginx/html/
 COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf

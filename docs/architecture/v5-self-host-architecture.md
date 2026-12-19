@@ -1,0 +1,3 @@
+# V5 Self-Host Architecture
+Browser (v5.html, approved design, local cache + offline dirty queue) → nginx (static + same-origin proxy /api,/workspace,/team,/calendar,/ai) → Node 24 backend (reminder-server) → SQLite (WAL, FK on, versioned migrations). Optional: Google Calendar, Gemini, Web Push (VAPID), browser speech recognition. Core works without any of them and without GitHub Pages/Cloudflare. Target: Debian VPS/home server, Docker Compose, 5–10 users, ~8GB RAM, no GPU.
+Sync: GET /api/v5/state projection; POST /api/v5/sync transactional reconcile with server-side authorization and per-user private plans; granular task/habit/workspace endpoints for idempotent operations. Service worker never caches /api,/workspace,/team,/calendar,/ai responses.

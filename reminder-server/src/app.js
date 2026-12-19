@@ -3,6 +3,7 @@ import {createTeamPush} from './reminders/team-push.js';
 import {createCalendarService} from './calendar.js';
 import {formatDelegation, DELEGATION_SELECT, parseValidDate, parseValidTime, parseValidSlot, resolveTeamProject, validateSenderPatchFields, RECIPIENT_FORBIDDEN_FIELDS} from './team-contract.js';
 import {saveReminderSchedule, scheduleStatus, validSubscription} from './reminders/scheduler.js';
+import {createV5Handler} from './v5.js';
 import {
   isWorkspaceBootstrapped,
   bootstrapOwner,
@@ -51,6 +52,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
   const push = createTeamPush(db,config,pushImpl);
   const notify = (d,type,to) => push([to],{type,id:d.id,batchId:d.batchId,fromName:d.fromName,toName:d.toName,title:d.title,teamName:d.teamName}).catch(()=>{});
   const calendar = createCalendarService({db,config,fetchImpl});
+  const v5Handler = createV5Handler({db});
   const aiRateLimits = new Map();
   let pairWindowStart = 0, pairAttempts = 0;
   function allowPairAttempt(now = Date.now()) {
@@ -172,6 +174,12 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
     // All cookie-authenticated mutations, not just workspace routes.
     const session = authenticateSession(db, request);
     if (session && !verifyCsrf(request, session)) return reply(403, { error: 'csrf_invalid' });
+    if (path === '/api/v5' || path.startsWith('/api/v5/')) {
+      const user = authUser(request);
+      if (!user || !user.session) return reply(401, { error: 'unauthorized' });
+      if (!verifyCsrf(request, user.session)) return reply(403, { error: 'csrf_invalid' });
+      return v5Handler(request, response, { user, reply, url });
+    }
     if (path.startsWith('/workspace/')) {
       const user = authUser(request);
       if (!user || !user.session) return reply(401, { error: 'unauthorized' });

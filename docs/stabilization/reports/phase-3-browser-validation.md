@@ -1,0 +1,2 @@
+# Phase 3 Browser Validation — PASSED
+Playwright Chromium headless shell, real Node backend + temp SQLite, phase3-e2e.test.py 17/17: bootstrap, Today render, no demo data, widths 360/390/430/768/1024/1366/1920 no horizontal overflow, zero console errors, task sheet creation, sync status, reload persistence. Screenshots captured per width in test temp dir. NOT VERIFIED: physical devices, Safari/iOS speech, screen-reader pass (labels/focus preserved from approved design).

@@ -1,26 +1,4 @@
 /* ================= data ================= */
-function resolveKarnamaApiBase(){
-  const raw=globalThis.KARNAMA_CONFIG?.apiBase ?? globalThis.KARNAMA_API_BASE;
-  if(typeof raw==='string'){
-    const trimmed=raw.trim().replace(/\/+$/,'');
-    if(!trimmed)return '';
-    if(trimmed.startsWith('//'))return '';
-    if(trimmed.startsWith('/')){
-      if(trimmed.includes('?')||trimmed.includes('#')||trimmed.includes('\\'))return '';
-      return trimmed;
-    }
-    try{
-      const u=new URL(trimmed);
-      if((u.protocol==='http:'||u.protocol==='https:')&&!u.username&&!u.password&&!u.search&&!u.hash){
-        return u.origin+u.pathname.replace(/\/+$/,'');
-      }
-    }catch{}
-    return '';
-  }
-  const host=globalThis.location?.hostname;
-  if(host==='hosseinihsa-dev.github.io')return 'https://karnama-reminders.hosseini-hsa.workers.dev';
-  return '';
-}
 const CATS=[
  {name:'جلسه و قرار',h:255,kw:['جلسه','قرار','ملاقات','دکتر','دندان','مصاحبه','همایش','کلاس','وقت'],ic:'M17 3h-1V1h-2v2H8V1H6v2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2m0 16H5V9h12zM5 7V5h12v2z'},
  {name:'کتاب و مطالعه',h:150,kw:['کتاب','بخونم','مطالعه','فصل','رمان','مقاله','بخوانم'],ic:'M12 6.2C10.6 5.2 8.7 4.6 6.5 4.6c-1.3 0-2.6.2-3.8.6-.4.1-.7.5-.7.9v11.6c0 .7.6 1.1 1.2.9 1-.3 2.1-.5 3.3-.5 1.9 0 3.7.5 5 1.4.3.2.7.2 1 0 1.3-.9 3.1-1.4 5-1.4 1.2 0 2.3.2 3.3.5.6.2 1.2-.2 1.2-.9V6.1c0-.4-.3-.8-.7-.9-1.2-.4-2.5-.6-3.8-.6-2.2 0-4.1.6-5.5 1.6'},
@@ -173,7 +151,7 @@ function dailyPlan(list,fromMin){
 
 /* ================= state ================= */
 const KEY='karnama.v1';
-let S={tab:0,space:'work',sort:1,day:TODAY(),month:TODAY(),cat:null,taskMode:'today',advisorChat:[],sheet:false,pv:null,edit:null,planPreview:false,sheetAssignees:[],tasks:null};
+let S={tab:0,space:'work',sort:1,day:TODAY(),month:TODAY(),cat:null,taskMode:'today',taskQuery:'',advisorChat:[],sheet:false,pv:null,edit:null,planPreview:false,sheetAssignees:[],tasks:null};
 const PROJECT_COLORS=[
   '#ffb3ba','#ffc1cc','#f7a8b8','#eab1c4','#f8c8dc',
   '#ffb7a5','#ffcab0','#ffd2b2','#f6c6aa','#eec4a0',
@@ -356,6 +334,7 @@ function save(tasks=S.tasks,projects=S.projects){
   try{
     localStorage.setItem(KEY,JSON.stringify({tasks,projects}));
     if(typeof schedulePersonalCalendarSync==='function')schedulePersonalCalendarSync();
+    if(typeof scheduleBackgroundReminderSync==='function')scheduleBackgroundReminderSync();
     return true;
   }catch(e){return false}
 }
@@ -1274,6 +1253,7 @@ function taskFollowupChip(t){
 function taskChips(t){
   let h=catChip(t)+`<span class="chip c-nu task-meta-chip">${t.time?fa(t.time):SLOTS[t.s]}</span>`;
   if(t.meta?.delegated)h+=`<span class="chip c-inf task-meta-chip">از طرف ${esc(t.meta.delegated.fromName||'هم‌تیمی')}</span>`;
+  if(t.meta?.delegated?.status==='in_progress')h+=`<span class="chip c-prog task-meta-chip">در حال انجام</span>`;
   if(typeof graphReadiness==='function'&&graphReadiness(t).blocked)h+=`<span class="chip c-nu task-meta-chip">${esc(graphReadiness(t).reason)}</span>`;
   h+=taskRepeatChip(t);
   h+=taskFollowupChip(t);

@@ -1,0 +1,1729 @@
+// V5 domain API: personal + shared workspaces, teams inside workspaces,
+// projects, tasks, private plans, time blocks, habits, state sync.
+//
+// Contract summary (see tests/phase3-v5.test.mjs for executable examples):
+//   GET    /api/v5/state                 V5-prototype-shaped projection
+//                                        (also aliased under .state, with
+//                                        .version, like the sync response).
+//                                        Task reminder is 'HH:MM' (full value
+//                                        in reminderAt); habit history is 7
+//                                        numbers ending today; weeklyDone
+//                                        counts days meeting the daily target;
+//                                        assignee 'team' = whole team (team
+//                                        members see it as inbox).
+//                                        Auto-provisions the caller's personal
+//                                        workspace (شخصی) + دانشگاه/تدریس/تحقیق
+//                                        projects on first use.
+//   POST   /api/v5/sync                  Transactional reconcile of client
+//                                        state. Absence never deletes; only
+//                                        deleted:{tasks,blocks,habits,projects}
+//                                        soft-deletes. Private fields
+//                                        (planned/reminder/privateNote/blockId)
+//                                        are written to the caller's own
+//                                        private_plans row only. baseVersion is
+//                                        advisory (last-write-wins reconcile);
+//                                        version bumps only when something
+//                                        actually changed, so retrying the same
+//                                        payload is a no-op returning the same
+//                                        version. Workspace membership lists in
+//                                        the payload never grant access.
+//   POST   /api/v5/tasks                 Create (Idempotency-Key deduped via
+//                                        idempotency_records).
+//   GET    /api/v5/tasks?scope=mine|inbox|delegated|all
+//   PATCH  /api/v5/tasks/:id             Creator/workspace-owner: all fields.
+//                                        Assignee: done/status, assignmentStatus
+//                                        and own private fields only.
+//   DELETE /api/v5/tasks/:id             Creator or workspace owner, soft delete.
+//   POST   /api/v5/workspaces            New shared workspace (caller is owner).
+//   POST   /api/v5/workspaces/:id/teams  Team inside a workspace the caller
+//                                        belongs to; members filtered to real
+//                                        workspace members.
+//   POST   /api/v5/habits                Create own habit.
+//   POST   /api/v5/habits/:id/entries    Upsert {date,value} for own habit.
+//   GET    /api/v5/reminders/due?window=24h[&at=<iso|epoch>]
+//                                        Own reminders in [at-window, at+window].
+//                                        personal_reminders (001) is keyed by a
+//                                        push-subscription token hash with no
+//                                        user mapping, so it cannot hold per-user
+//                                        task reminders; reminder_at is stored on
+//                                        tasks/private_plans/habits and exposed
+//                                        here for the scheduler instead.
+//
+// Privacy: private_plans and habits are only ever projected to their owner.
+// Personal-workspace tasks/blocks/projects are only visible to the owner.
+// Shared-workspace tasks are visible to workspace members; a member's private
+// plan for such a task is invisible to everyone else (including its creator).
+// Blocks default to visibility=personal even inside a shared workspace.
+//
+// IDs: client-generated non-UUID ids (e.g. prototype "t1") are mapped
+// deterministically to "v5:<scope>:<clientId>" so retries dedupe and two
+// users' local ids never collide. Server projections always carry server ids;
+// clients should adopt them. The generic workspace ref "personal" maps to the
+// caller's own personal workspace.
+//
+// Ownership: workspace access = owner_user_id OR active workspace_memberships
+// row. Personal and V5-created shared workspaces get no owner membership row
+// (see migration 006 note about authenticateSession's LIMIT 1 join).
+import {createHash, randomUUID} from 'node:crypto';
+
+const MAX_BODY_BYTES = 1_048_576;
+const PERSONAL_NAME = 'شخصی';
+const DEFAULT_PROJECTS = [
+  {name: 'دانشگاه', color: '#7c9eff'},
+  {name: 'تدریس', color: '#ffb86b'},
+  {name: 'تحقیق', color: '#8be0a4'},
+];
+const ASSIGNMENT_STATUSES = ['none', 'pending', 'accepted', 'clarification'];
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+class HttpError extends Error {
+  constructor(status, error) { super(error); this.status = status; this.error = error; }
+}
+const bad = (error = 'invalid_request') => new HttpError(400, error);
+const forbidden = (error = 'forbidden') => new HttpError(403, error);
+const notFound = (error = 'not_found') => new HttpError(404, error);
+
+const has = (obj, key) => obj != null && Object.prototype.hasOwnProperty.call(obj, key);
+const nowMs = () => Date.now();
+
+export function tehranToday(date = new Date()) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Tehran', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(date);
+}
+function addDays(dateStr, days) {
+  const d = new Date(`${dateStr}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+function isValidDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const d = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+}
+function cleanDate(value, error = 'invalid_date') {
+  if (value === null || value === undefined || value === '') return null;
+  if (!isValidDate(value)) throw bad(error);
+  return value;
+}
+function cleanString(value, {max = 500, required = false, error = 'invalid_string'} = {}) {
+  if (value === null || value === undefined) {
+    if (required) throw bad(error);
+    return null;
+  }
+  if (typeof value !== 'string') throw bad(error);
+  const trimmed = value.trim();
+  if (required && !trimmed) throw bad(error);
+  if (trimmed.length > max) throw bad(error);
+  return trimmed || null;
+}
+function cleanTitle(value, error = 'invalid_title') {
+  return cleanString(value, {max: 500, required: true, error});
+}
+function cleanName(value, error = 'invalid_name') {
+  return cleanString(value, {max: 120, required: true, error});
+}
+function cleanColor(value) {
+  if (value === null || value === undefined || value === '') return null;
+  return cleanString(value, {max: 32, error: 'invalid_color'});
+}
+function cleanNumber(value, {min = null, error = 'invalid_number'} = {}) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n) || Math.abs(n) > 1e9) throw bad(error);
+  if (min !== null && n < min) throw bad(error);
+  return n;
+}
+function cleanWeekdays(value) {
+  if (value === null || value === undefined) return null;
+  let arr = value;
+  if (typeof value === 'string') arr = value.split(',').map(s => s.trim()).filter(Boolean);
+  if (!Array.isArray(arr)) throw bad('invalid_weekdays');
+  const days = [...new Set(arr.map(Number))];
+  if (days.some(d => !Number.isInteger(d) || d < 0 || d > 6)) throw bad('invalid_weekdays');
+  return days.sort((a, b) => a - b);
+}
+function cleanRecurrence(value) {
+  if (value === null || value === undefined || value === '' || value === 'none') return null;
+  if (typeof value === 'string') return cleanString(value, {max: 64, error: 'invalid_recurrence'});
+  if (typeof value === 'object') {
+    const json = JSON.stringify(value);
+    if (json.length > 500) throw bad('invalid_recurrence');
+    return json;
+  }
+  throw bad('invalid_recurrence');
+}
+function projectRecurrence(stored) {
+  if (!stored) return '';
+  if (stored.startsWith('{') || stored.startsWith('[')) {
+    try { return JSON.parse(stored); } catch { return stored; }
+  }
+  return stored;
+}
+// Minutes since midnight; accepts an integer or "HH:MM".
+function cleanMinutes(value, error = 'invalid_time') {
+  if (typeof value === 'string' && /^\d{1,2}:\d{2}$/.test(value.trim())) {
+    const [h, m] = value.trim().split(':').map(Number);
+    if (h > 24 || m > 59 || (h === 24 && m !== 0)) throw bad(error);
+    return h * 60 + m;
+  }
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isInteger(n) || n < 0 || n > 1440) throw bad(error);
+  return n;
+}
+const minutesToTime = min => `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`;
+
+// Normalize a reminder to ISO datetime / 'YYYY-MM-DD' / 'HH:MM' (time-of-day,
+// only when no fallback date is known, e.g. habit reminders).
+function cleanReminder(value, fallbackDate = null) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number' || (typeof value === 'string' && /^\d{10,13}$/.test(value.trim()))) {
+    const n = Number(value);
+    const ms = n < 1e12 ? n * 1000 : n;
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) throw bad('invalid_reminder');
+    return d.toISOString();
+  }
+  if (typeof value !== 'string') throw bad('invalid_reminder');
+  // Prototype reminder inputs may carry Persian/Arabic digits (e.g. '۹:۰۰').
+  const v = value.trim()
+    .replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+  if (/^\d{1,2}:\d{2}$/.test(v)) {
+    const min = cleanMinutes(v, 'invalid_reminder');
+    if (min >= 1440) throw bad('invalid_reminder');
+    const time = minutesToTime(min);
+    return fallbackDate ? `${fallbackDate}T${time}:00+03:30` : time;
+  }
+  if (isValidDate(v)) return v;
+  const normalized = v.replace(' ', 'T');
+  if (/^\d{4}-\d{2}-\d{2}T\d{1,2}:\d{2}(:\d{2})?$/.test(normalized)) {
+    const withSec = normalized.length === 16 ? `${normalized}:00` : normalized;
+    if (!isValidDate(withSec.slice(0, 10))) throw bad('invalid_reminder');
+    cleanMinutes(withSec.slice(11, 16), 'invalid_reminder');
+    return `${withSec}+03:30`;
+  }
+  const parsed = Date.parse(v);
+  if (Number.isNaN(parsed)) throw bad('invalid_reminder');
+  return new Date(parsed).toISOString();
+}
+// Epoch ms for a stored reminder, or null for time-of-day reminders.
+function reminderToMs(stored) {
+  if (!stored) return null;
+  if (/^\d{1,2}:\d{2}$/.test(stored)) return null;
+  if (isValidDate(stored)) return Date.parse(`${stored}T09:00:00+03:30`);
+  const ms = Date.parse(stored);
+  return Number.isNaN(ms) ? null : ms;
+}
+// Prototype shape carries reminder as 'HH:MM'; the full stored value is
+// exposed alongside as reminderAt.
+function reminderTimeOfDay(stored) {
+  if (!stored) return null;
+  if (/^\d{1,2}:\d{2}$/.test(stored)) return stored.padStart(5, '0');
+  const ms = reminderToMs(stored);
+  if (ms === null || isValidDate(stored)) return null;
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Tehran', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).format(new Date(ms));
+}
+function cleanId(value, error = 'invalid_id') {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value !== 'string' || value.length > 200) throw bad(error);
+  return value;
+}
+const mapClientId = (scope, clientId) => `v5:${scope}:${encodeURIComponent(clientId)}`;
+function serverIdFor(scope, clientId) {
+  if (!clientId) return randomUUID();
+  return UUID_RE.test(clientId) || clientId.startsWith('v5:') ? clientId : mapClientId(scope, clientId);
+}
+
+async function readJsonBody(request, ctx) {
+  if (ctx?.body !== undefined) return ctx.body ?? {};
+  if (request.body && typeof request.body === 'object') return request.body;
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) throw new HttpError(413, 'payload_too_large');
+    chunks.push(chunk);
+  }
+  const text = Buffer.concat(chunks).toString('utf8');
+  if (!text) return {};
+  try { return JSON.parse(text); } catch { throw bad('invalid_json'); }
+}
+
+export function createV5Handler({db}) {
+  const get = (sql, ...args) => db.prepare(sql).get(...args);
+  const all = (sql, ...args) => db.prepare(sql).all(...args);
+  const run = (sql, ...args) => db.prepare(sql).run(...args);
+
+  function tx(fn) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+  }
+
+  // ---- workspaces / access -------------------------------------------------
+  const workspaceById = id => (id ? get('SELECT * FROM workspaces WHERE id = ?', id) : null);
+  function membership(wsId, userId) {
+    return get(
+      "SELECT * FROM workspace_memberships WHERE workspace_id = ? AND user_id = ? AND status = 'active'",
+      wsId, userId,
+    );
+  }
+  const canAccess = (ws, userId) => Boolean(ws) && (ws.owner_user_id === userId || Boolean(membership(ws.id, userId)));
+  const isWsOwner = (ws, userId) => Boolean(ws) && (ws.owner_user_id === userId || membership(ws.id, userId)?.role === 'owner');
+  function accessibleWorkspaces(userId) {
+    return all(
+      `SELECT DISTINCT w.* FROM workspaces w
+       LEFT JOIN workspace_memberships wm
+         ON wm.workspace_id = w.id AND wm.user_id = ? AND wm.status = 'active'
+       WHERE w.owner_user_id = ? OR wm.user_id IS NOT NULL
+       ORDER BY (w.kind = 'personal') DESC, w.created_at ASC, w.id ASC`,
+      userId, userId,
+    );
+  }
+  function membersOf(ws) {
+    const rows = all(
+      `SELECT u.id, u.display_name AS name, wm.role
+       FROM workspace_memberships wm JOIN users u ON u.id = wm.user_id
+       WHERE wm.workspace_id = ? AND wm.status = 'active'
+       ORDER BY wm.joined_at ASC`,
+      ws.id,
+    );
+    if (!rows.some(r => r.id === ws.owner_user_id)) {
+      const owner = get('SELECT id, display_name AS name FROM users WHERE id = ?', ws.owner_user_id);
+      if (owner) rows.unshift({...owner, role: 'owner'});
+    }
+    return rows;
+  }
+  const userName = id => (id ? get('SELECT display_name AS name FROM users WHERE id = ?', id)?.name ?? null : null);
+
+  function ensureSyncState(userId) {
+    run('INSERT OR IGNORE INTO v5_sync_state (user_id, version, updated_at) VALUES (?, 1, ?)', userId, nowMs());
+  }
+  const syncVersion = userId => get('SELECT version FROM v5_sync_state WHERE user_id = ?', userId)?.version ?? 1;
+  function bumpVersions(userIds) {
+    const now = nowMs();
+    for (const id of userIds) {
+      run(
+        `INSERT INTO v5_sync_state (user_id, version, updated_at) VALUES (?, 1, ?)
+         ON CONFLICT(user_id) DO UPDATE SET version = version + 1, updated_at = excluded.updated_at`,
+        id, now,
+      );
+    }
+  }
+  // Per-operation change tracking: version bumps only on real change, and
+  // shared-workspace changes bump every member's version.
+  function newOp(userId) {
+    return {userId, changed: false, affected: new Set([userId])};
+  }
+  function markChanged(op, ws = null) {
+    op.changed = true;
+    if (ws && ws.kind === 'shared') {
+      for (const m of membersOf(ws)) op.affected.add(m.id);
+    }
+  }
+  function finishOp(op) {
+    if (op.changed) bumpVersions(op.affected);
+  }
+
+  function ensurePersonal(userId) {
+    ensureSyncState(userId);
+    let ws = get("SELECT * FROM workspaces WHERE owner_user_id = ? AND kind = 'personal'", userId);
+    if (ws) return ws;
+    const now = nowMs();
+    const id = randomUUID();
+    run(
+      'INSERT INTO workspaces (id, name, owner_user_id, bootstrap_completed, created_at, kind, color) VALUES (?, ?, ?, 0, ?, ?, ?)',
+      id, PERSONAL_NAME, userId, now, 'personal', '#8be0a4',
+    );
+    for (const p of DEFAULT_PROJECTS) {
+      run(
+        'INSERT INTO projects (id, workspace_id, name, color, archived, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?)',
+        randomUUID(), id, p.name, p.color, userId, now, now,
+      );
+    }
+    ws = workspaceById(id);
+    return ws;
+  }
+
+  // Resolve a workspace reference (id, 'personal', or accessible name).
+  // Unknown/inaccessible ids are 403: syncing into a workspace you do not
+  // belong to is never silently redirected.
+  function resolveWorkspaceRef(ref, user, personal) {
+    if (ref === null || ref === undefined || ref === '' || ref === 'personal' || ref === 'me' || ref === 'private') {
+      return personal;
+    }
+    if (typeof ref !== 'string' || ref.length > 200) throw bad('invalid_workspace');
+    const byId = workspaceById(ref);
+    if (byId) {
+      if (!canAccess(byId, user.id)) throw forbidden('unauthorized_workspace');
+      return byId;
+    }
+    const byName = accessibleWorkspaces(user.id).find(w => w.name === ref);
+    if (byName) return byName;
+    throw forbidden('unauthorized_workspace');
+  }
+
+  // ---- generic row update with change detection ----------------------------
+  function updateRow(op, table, existing, fields, {ws = null, versioned = true} = {}) {
+    const sets = [];
+    const binds = [];
+    for (const [col, value] of Object.entries(fields)) {
+      if (existing[col] !== value) { sets.push(`${col} = ?`); binds.push(value); }
+    }
+    if (!sets.length) return false;
+    if (versioned) sets.push('version = version + 1', 'updated_at = ?'), binds.push(nowMs());
+    binds.push(existing.id);
+    run(`UPDATE ${table} SET ${sets.join(', ')} WHERE id = ?`, ...binds);
+    markChanged(op, ws);
+    return true;
+  }
+  function history(taskId, actorId, event, detail = null) {
+    run('INSERT INTO task_history (id, task_id, actor_id, event, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      randomUUID(), taskId, actorId, event, detail, nowMs());
+  }
+
+  // ---- projection ----------------------------------------------------------
+  function taskProjection(row, userId, privatePlan, projectNames, myTeamIds = new Set()) {
+    const creatorName = userName(row.creator_id);
+    const assigneeName = row.assignee_id ? userName(row.assignee_id) : row.assignee_name;
+    const mine = row.assignee_id === userId;
+    const teamMine = row.assignee_name === 'team' && row.team_id && myTeamIds.has(row.team_id);
+    const storedReminder = privatePlan?.reminder_at ?? row.reminder_at ?? null;
+    return {
+      id: row.id,
+      title: row.title,
+      notes: row.notes ?? '',
+      ws: row.workspace_id,
+      workspaceId: row.workspace_id,
+      teamId: row.team_id ?? null,
+      project: row.project_id ?? null,
+      projectId: row.project_id ?? null,
+      projectName: row.project_id ? (projectNames?.get(row.project_id) ?? null) : null,
+      assignee: mine ? 'me' : (assigneeName ?? null),
+      assigneeId: row.assignee_id ?? null,
+      assigneeName: assigneeName ?? null,
+      creatorId: row.creator_id,
+      creatorName,
+      from: row.creator_id === userId ? null : creatorName,
+      fromId: row.creator_id,
+      inbox: (mine || teamMine) && row.creator_id !== userId,
+      delegated: row.creator_id === userId && Boolean((row.assignee_id && !mine) || row.assignee_name),
+      done: row.status === 'done',
+      status: row.status,
+      due: row.due_date ?? null,
+      dueDate: row.due_date ?? null,
+      planned: privatePlan?.planned_date ?? null,
+      reminder: reminderTimeOfDay(storedReminder),
+      reminderAt: storedReminder,
+      recurrence: projectRecurrence(row.recurrence),
+      blockId: privatePlan?.block_id ?? null,
+      privateNote: privatePlan?.private_note ?? '',
+      assignmentStatus: row.assignment_status,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      version: row.version,
+    };
+  }
+  function visibleTaskRows(userId) {
+    return all(
+      `SELECT t.* FROM tasks t
+       JOIN workspaces w ON w.id = t.workspace_id
+       LEFT JOIN workspace_memberships wm
+         ON wm.workspace_id = w.id AND wm.user_id = ? AND wm.status = 'active'
+       WHERE t.deleted_at IS NULL AND (w.owner_user_id = ? OR wm.user_id IS NOT NULL)
+       ORDER BY t.created_at ASC, t.id ASC`,
+      userId, userId,
+    );
+  }
+  const myTeamIds = userId => new Set(
+    all('SELECT team_id FROM workspace_team_members WHERE user_id = ?', userId).map(r => r.team_id),
+  );
+  function privatePlanMap(userId) {
+    return new Map(all('SELECT * FROM private_plans WHERE user_id = ?', userId).map(r => [r.task_id, r]));
+  }
+  function habitProjection(row, userId, today = tehranToday()) {
+    const entries = all(
+      'SELECT date, value FROM habit_entries WHERE habit_id = ? AND user_id = ? ORDER BY date ASC',
+      row.id, userId,
+    );
+    const byDate = new Map(entries.map(e => [e.date, e.value]));
+    const history = Array.from({length: 7}, (_, i) => {
+      const date = addDays(today, i - 6);
+      return {date, value: byDate.get(date) ?? 0};
+    });
+    return {
+      id: row.id,
+      name: row.name,
+      type: row.type,
+      unit: row.unit ?? null,
+      target: row.target ?? null,
+      value: byDate.get(today) ?? 0,
+      weeklyTarget: row.weekly_target ?? null,
+      // Days in the trailing 7 (including today) meeting the daily target,
+      // matching the prototype's weeklyTarget-in-days semantics.
+      weeklyDone: history.filter(h => (row.target ? h.value >= row.target : h.value > 0)).length,
+      weeklySum: history.reduce((sum, h) => sum + h.value, 0),
+      monthlyTarget: row.monthly_target ?? null,
+      weekdays: row.weekdays_json ? JSON.parse(row.weekdays_json) : null,
+      startDate: row.start_date ?? null,
+      endDate: row.end_date ?? null,
+      reminder: row.reminder_at ?? null,
+      archived: Boolean(row.archived),
+      // Prototype shape: 7 numbers, oldest first, history[6] is today.
+      history: history.map(h => h.value),
+      entries: history,
+    };
+  }
+  function workspaceProjection(ws, userId) {
+    const members = membersOf(ws);
+    const memberNames = new Map(members.map(m => [m.id, m.name]));
+    const teams = all(
+      'SELECT * FROM workspace_teams WHERE workspace_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC',
+      ws.id,
+    ).map(team => {
+      const memberIds = all('SELECT user_id FROM workspace_team_members WHERE team_id = ? ORDER BY user_id', team.id)
+        .map(r => r.user_id)
+        .filter(id => memberNames.has(id));
+      return {
+        id: team.id,
+        name: team.name,
+        members: memberIds,
+        memberNames: memberIds.map(id => memberNames.get(id)),
+      };
+    });
+    return {
+      id: ws.id,
+      name: ws.name,
+      kind: ws.kind,
+      shared: ws.kind === 'shared',
+      color: ws.color ?? null,
+      ownerId: ws.owner_user_id,
+      members: members.map(m => ({id: m.id, name: m.name, role: m.role})),
+      teams,
+    };
+  }
+  function projection(user) {
+    const workspaces = accessibleWorkspaces(user.id);
+    const wsIds = workspaces.map(w => w.id);
+    const placeholders = wsIds.map(() => '?').join(',');
+    const projectRows = wsIds.length
+      ? all(`SELECT * FROM projects WHERE workspace_id IN (${placeholders}) AND deleted_at IS NULL ORDER BY created_at ASC, id ASC`, ...wsIds)
+      : [];
+    const projectNames = new Map(projectRows.map(p => [p.id, p.name]));
+    const plans = privatePlanMap(user.id);
+    const taskRows = visibleTaskRows(user.id);
+    const blockRows = all(
+      `SELECT b.* FROM time_blocks b
+       JOIN workspaces w ON w.id = b.workspace_id
+       LEFT JOIN workspace_memberships wm
+         ON wm.workspace_id = w.id AND wm.user_id = ? AND wm.status = 'active'
+       WHERE b.deleted_at IS NULL
+         AND (b.owner_id = ? OR (b.visibility = 'shared' AND (w.owner_user_id = ? OR wm.user_id IS NOT NULL)))
+       ORDER BY b.date ASC, b.start_min ASC, b.created_at ASC`,
+      user.id, user.id, user.id,
+    );
+    // A block's task list is the viewer's own private planning: tasks whose
+    // private plan (for this viewer) points at the block, plus explicit links
+    // on blocks the viewer owns. Other members' planning never shows.
+    const visibleTaskIds = new Set(taskRows.map(t => t.id));
+    const blockTasks = new Map(blockRows.map(b => [b.id, new Set()]));
+    for (const [taskId, plan] of plans) {
+      if (plan.block_id && blockTasks.has(plan.block_id) && visibleTaskIds.has(taskId)) {
+        blockTasks.get(plan.block_id).add(taskId);
+      }
+    }
+    for (const link of all(
+      `SELECT l.task_id, l.block_id FROM task_block_links l
+       JOIN time_blocks b ON b.id = l.block_id WHERE b.owner_id = ?`,
+      user.id,
+    )) {
+      if (blockTasks.has(link.block_id) && visibleTaskIds.has(link.task_id)) {
+        blockTasks.get(link.block_id).add(link.task_id);
+      }
+    }
+    const today = tehranToday();
+    return {
+      settings: {gcal: false},
+      user: {id: user.id, name: user.display_name ?? user.displayName ?? userName(user.id)},
+      version: syncVersion(user.id),
+      workspaces: workspaces.map(ws => workspaceProjection(ws, user.id)),
+      projects: projectRows.map(p => ({
+        id: p.id, name: p.name, ws: p.workspace_id, workspaceId: p.workspace_id,
+        color: p.color ?? null, archived: Boolean(p.archived),
+      })),
+      tasks: taskRows.map(row => taskProjection(row, user.id, plans.get(row.id), projectNames, myTeamIds(user.id))),
+      blocks: blockRows.map(b => ({
+        id: b.id,
+        title: b.title,
+        ws: b.workspace_id,
+        workspaceId: b.workspace_id,
+        project: b.project_id ?? null,
+        projectId: b.project_id ?? null,
+        date: b.date ?? null,
+        start: b.start_min,
+        end: b.end_min,
+        startMin: b.start_min,
+        endMin: b.end_min,
+        startTime: minutesToTime(b.start_min),
+        endTime: minutesToTime(b.end_min),
+        recurrence: projectRecurrence(b.recurrence),
+        weekdays: b.weekdays_json ? JSON.parse(b.weekdays_json) : null,
+        visibility: b.visibility,
+        ownerId: b.owner_id,
+        tasks: [...(blockTasks.get(b.id) ?? [])],
+      })),
+      habits: all(
+        'SELECT * FROM habits WHERE user_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC',
+        user.id,
+      ).map(row => habitProjection(row, user.id, today)),
+    };
+  }
+  function singleTaskProjection(taskId, userId) {
+    const row = get('SELECT * FROM tasks WHERE id = ?', taskId);
+    if (!row) return null;
+    const plan = get('SELECT * FROM private_plans WHERE task_id = ? AND user_id = ?', taskId, userId);
+    const projectNames = new Map(all('SELECT id, name FROM projects').map(p => [p.id, p.name]));
+    return taskProjection(row, userId, plan, projectNames, myTeamIds(userId));
+  }
+
+  // ---- shared input resolution ---------------------------------------------
+  // Resolve project ref (id or name) inside a workspace. A bare name that
+  // does not exist yet auto-creates the project (prototype state stores
+  // project names); an unknown server-style id resolves to null.
+  function resolveProject(op, ref, ws, user, {autoCreate = true} = {}) {
+    if (ref === null || ref === undefined || ref === '') return null;
+    if (typeof ref !== 'string' || ref.length > 200) throw bad('invalid_project');
+    const candidates = [ref, mapClientId(`project:${ws.id}`, ref)];
+    for (const id of candidates) {
+      const row = get('SELECT * FROM projects WHERE id = ? AND deleted_at IS NULL', id);
+      if (row) {
+        if (row.workspace_id !== ws.id) throw bad('invalid_project');
+        return row;
+      }
+    }
+    const byName = get(
+      'SELECT * FROM projects WHERE workspace_id = ? AND name = ? AND deleted_at IS NULL ORDER BY created_at ASC',
+      ws.id, ref,
+    );
+    if (byName) return byName;
+    if (!autoCreate || UUID_RE.test(ref) || ref.startsWith('v5:')) return null;
+    const now = nowMs();
+    const id = mapClientId(`project:${ws.id}`, ref);
+    run(
+      'INSERT INTO projects (id, workspace_id, name, color, archived, created_by, created_at, updated_at) VALUES (?, ?, ?, NULL, 0, ?, ?, ?)',
+      id, ws.id, cleanName(ref, 'invalid_project'), user.id, now, now,
+    );
+    markChanged(op, ws);
+    return get('SELECT * FROM projects WHERE id = ?', id);
+  }
+  function resolveTeam(ref, ws) {
+    if (ref === null || ref === undefined || ref === '') return null;
+    if (typeof ref !== 'string' || ref.length > 200) throw bad('invalid_team');
+    for (const id of [ref, mapClientId(`team:${ws.id}`, ref)]) {
+      const row = get('SELECT * FROM workspace_teams WHERE id = ? AND deleted_at IS NULL', id);
+      if (row) {
+        if (row.workspace_id !== ws.id) throw bad('invalid_team');
+        return row;
+      }
+    }
+    const byName = get(
+      'SELECT * FROM workspace_teams WHERE workspace_id = ? AND name = ? AND deleted_at IS NULL ORDER BY created_at ASC',
+      ws.id, ref,
+    );
+    if (byName) return byName;
+    throw bad('invalid_team');
+  }
+  // Returns {assigneeId, assigneeName}. Unresolved names are kept as
+  // assignee_name (delegated to someone outside the workspace).
+  function resolveAssignee(input, ws, user, existing = null) {
+    const hasId = has(input, 'assigneeId') && input.assigneeId !== undefined;
+    const hasName = has(input, 'assignee') && input.assignee !== undefined;
+    if (!hasId && !hasName) {
+      if (existing) return {assigneeId: existing.assignee_id, assigneeName: existing.assignee_name, changed: false};
+      return ws.kind === 'personal'
+        ? {assigneeId: user.id, assigneeName: null, changed: true}
+        : {assigneeId: null, assigneeName: null, changed: true};
+    }
+    const members = membersOf(ws);
+    if (hasId && input.assigneeId) {
+      const member = members.find(m => m.id === input.assigneeId);
+      if (!member) throw bad('invalid_assignee');
+      return {assigneeId: member.id, assigneeName: null, changed: true};
+    }
+    const name = hasName ? cleanString(input.assignee, {max: 120, error: 'invalid_assignee'}) : null;
+    if (!name) return {assigneeId: null, assigneeName: null, changed: true};
+    if (name === 'me' || name === (user.display_name ?? user.displayName)) {
+      return {assigneeId: user.id, assigneeName: null, changed: true};
+    }
+    const member = members.find(m => m.name === name);
+    if (member) return {assigneeId: member.id, assigneeName: null, changed: true};
+    return {assigneeId: null, assigneeName: name, changed: true};
+  }
+  function resolveBlockRef(ref, user) {
+    if (ref === null || ref === undefined || ref === '') return null;
+    if (typeof ref !== 'string' || ref.length > 200) throw bad('invalid_block');
+    // Blocks are owner-scoped in id mapping; also try the raw id (shared blocks).
+    const row = get('SELECT * FROM time_blocks WHERE id = ? AND deleted_at IS NULL', ref)
+      || get('SELECT * FROM time_blocks WHERE id = ? AND deleted_at IS NULL', mapClientId(`block:${user.id}`, ref));
+    if (!row) return null;
+    const ws = workspaceById(row.workspace_id);
+    if (row.owner_id !== user.id && !(row.visibility === 'shared' && canAccess(ws, user.id))) return null;
+    return row;
+  }
+  // Write the caller's private fields for a task. Only keys present in input
+  // are touched; explicit null clears.
+  function writePrivatePlan(op, taskId, input, user, {dueDate = null} = {}) {
+    const keys = ['planned', 'plannedDate', 'reminder', 'privateNote', 'blockId'];
+    if (!keys.some(k => has(input, k) && input[k] !== undefined)) return;
+    const existing = get('SELECT * FROM private_plans WHERE task_id = ? AND user_id = ?', taskId, user.id);
+    const planned = has(input, 'planned') || has(input, 'plannedDate')
+      ? cleanDate(input.planned ?? input.plannedDate, 'invalid_planned_date')
+      : (existing?.planned_date ?? null);
+    const reminder = has(input, 'reminder')
+      ? cleanReminder(input.reminder, planned || dueDate || tehranToday())
+      : (existing?.reminder_at ?? null);
+    const privateNote = has(input, 'privateNote')
+      ? cleanString(input.privateNote, {max: 5000, error: 'invalid_private_note'})
+      : (existing?.private_note ?? null);
+    let blockId = existing?.block_id ?? null;
+    if (has(input, 'blockId')) {
+      const block = resolveBlockRef(input.blockId, user);
+      blockId = block?.id ?? null;
+    }
+    const now = nowMs();
+    if (!existing) {
+      if (planned === null && reminder === null && privateNote === null && blockId === null) return;
+      run(
+        'INSERT INTO private_plans (task_id, user_id, planned_date, reminder_at, private_note, block_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        taskId, user.id, planned, reminder, privateNote, blockId, now,
+      );
+      markChanged(op);
+    } else if (
+      existing.planned_date !== planned || existing.reminder_at !== reminder
+      || existing.private_note !== privateNote || existing.block_id !== blockId
+    ) {
+      run(
+        'UPDATE private_plans SET planned_date = ?, reminder_at = ?, private_note = ?, block_id = ?, updated_at = ? WHERE task_id = ? AND user_id = ?',
+        planned, reminder, privateNote, blockId, now, taskId, user.id,
+      );
+      markChanged(op);
+    }
+    // Explicit link rows only for blocks the caller owns; a shared block
+    // owned by someone else is referenced solely via the private plan, so
+    // the caller's planning stays invisible to the block owner.
+    if (has(input, 'blockId')) {
+      const block = blockId ? get('SELECT * FROM time_blocks WHERE id = ?', blockId) : null;
+      if (block && block.owner_id === user.id) {
+        const before = get('SELECT 1 AS x FROM task_block_links WHERE task_id = ? AND block_id = ?', taskId, blockId);
+        run('INSERT OR IGNORE INTO task_block_links (task_id, block_id) VALUES (?, ?)', taskId, blockId);
+        if (!before) markChanged(op);
+      } else if (!blockId) {
+        const info = run(
+          `DELETE FROM task_block_links WHERE task_id = ?
+           AND block_id IN (SELECT id FROM time_blocks WHERE owner_id = ?)`,
+          taskId, user.id,
+        );
+        if (info.changes) markChanged(op);
+      }
+    }
+  }
+
+  // ---- entity input normalization ------------------------------------------
+  function findExisting(table, clientId, scopes = []) {
+    if (!clientId) return null;
+    const candidates = [clientId, ...scopes.map(scope => mapClientId(scope, clientId))];
+    for (const id of candidates) {
+      const row = get(`SELECT * FROM ${table} WHERE id = ?`, id);
+      if (row) return row;
+    }
+    return null;
+  }
+  function normalizeTaskFields(op, input, ws, user, existing = null) {
+    const title = has(input, 'title') || !existing ? cleanTitle(input.title) : existing.title;
+    const notes = has(input, 'notes')
+      ? (cleanString(input.notes, {max: 10000, error: 'invalid_notes'}) ?? '')
+      : (existing?.notes ?? '');
+    let projectId = existing?.project_id ?? null;
+    if (has(input, 'projectId') || has(input, 'project')) {
+      projectId = resolveProject(op, input.projectId ?? input.project, ws, user)?.id ?? null;
+    }
+    let teamId = existing?.team_id ?? null;
+    if (has(input, 'teamId') || has(input, 'team')) {
+      teamId = resolveTeam(input.teamId ?? input.team, ws)?.id ?? null;
+    }
+    const assignee = resolveAssignee(input, ws, user, existing);
+    const dueDate = has(input, 'due') || has(input, 'dueDate')
+      ? cleanDate(input.due ?? input.dueDate, 'invalid_due_date')
+      : (existing?.due_date ?? null);
+    const recurrence = has(input, 'recurrence')
+      ? cleanRecurrence(input.recurrence)
+      : (existing?.recurrence ?? null);
+    let status = existing?.status ?? 'open';
+    if (has(input, 'done')) {
+      if (typeof input.done !== 'boolean') throw bad('invalid_done');
+      status = input.done ? 'done' : 'open';
+    }
+    if (has(input, 'status')) {
+      if (!['open', 'done'].includes(input.status)) throw bad('invalid_status');
+      status = input.status;
+    }
+    let assignmentStatus;
+    if (has(input, 'assignmentStatus') && input.assignmentStatus !== undefined) {
+      if (!ASSIGNMENT_STATUSES.includes(input.assignmentStatus)) throw bad('invalid_assignment_status');
+      assignmentStatus = input.assignmentStatus;
+    } else if (!existing || assignee.changed) {
+      assignmentStatus = (assignee.assigneeId && assignee.assigneeId !== user.id) || assignee.assigneeName
+        ? 'pending' : 'none';
+      // Reassignment by someone other than the creator keeps it simple:
+      // assigned to a third party is pending until they accept.
+      if (assignee.assigneeId && existing && assignee.assigneeId === existing.creator_id) {
+        assignmentStatus = 'none';
+      }
+    } else {
+      assignmentStatus = existing.assignment_status;
+    }
+    return {
+      workspace_id: ws.id,
+      project_id: projectId,
+      team_id: teamId,
+      title,
+      notes,
+      assignee_id: assignee.assigneeId,
+      assignee_name: assignee.assigneeName,
+      due_date: dueDate,
+      recurrence,
+      status,
+      assignment_status: assignmentStatus,
+    };
+  }
+  function upsertHabitEntry(op, habit, userId, date, value, {skipZeroCreate = false} = {}) {
+    if (!isValidDate(date)) throw bad('invalid_entry_date');
+    const cleanValue = cleanNumber(value, {min: 0, error: 'invalid_entry_value'});
+    if (cleanValue === null) throw bad('invalid_entry_value');
+    const existing = get('SELECT * FROM habit_entries WHERE habit_id = ? AND date = ?', habit.id, date);
+    const now = nowMs();
+    if (!existing) {
+      if (skipZeroCreate && cleanValue === 0) return false;
+      run(
+        'INSERT INTO habit_entries (id, habit_id, user_id, date, value, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        randomUUID(), habit.id, userId, date, cleanValue, now, now,
+      );
+      markChanged(op);
+      return true;
+    }
+    if (existing.value !== cleanValue) {
+      run('UPDATE habit_entries SET value = ?, updated_at = ? WHERE id = ?', cleanValue, now, existing.id);
+      markChanged(op);
+      return true;
+    }
+    return false;
+  }
+  function normalizeHabitFields(input, existing = null) {
+    const pick = (key, col, fallback = null) => (has(input, key) ? input[key] : (existing?.[col] ?? fallback));
+    const name = has(input, 'name') || !existing ? cleanName(input.name, 'invalid_habit_name') : existing.name;
+    const type = cleanString(pick('type', 'type', 'count'), {max: 32, error: 'invalid_habit_type'}) ?? 'count';
+    const unit = cleanString(pick('unit', 'unit'), {max: 32, error: 'invalid_habit_unit'});
+    const target = cleanNumber(pick('target', 'target'), {min: 0, error: 'invalid_habit_target'});
+    const weeklyTarget = cleanNumber(
+      has(input, 'weeklyTarget') ? input.weeklyTarget : (existing?.weekly_target ?? null),
+      {min: 0, error: 'invalid_habit_target'},
+    );
+    const monthlyTarget = cleanNumber(
+      has(input, 'monthlyTarget') ? input.monthlyTarget : (existing?.monthly_target ?? null),
+      {min: 0, error: 'invalid_habit_target'},
+    );
+    const weekdays = has(input, 'weekdays')
+      ? cleanWeekdays(input.weekdays)
+      : (existing?.weekdays_json ? JSON.parse(existing.weekdays_json) : null);
+    const startDate = has(input, 'startDate') ? cleanDate(input.startDate) : (existing?.start_date ?? null);
+    const endDate = has(input, 'endDate') ? cleanDate(input.endDate) : (existing?.end_date ?? null);
+    if (startDate && endDate && endDate < startDate) throw bad('invalid_habit_dates');
+    const reminder = has(input, 'reminder')
+      ? cleanReminder(input.reminder)
+      : (existing?.reminder_at ?? null);
+    let archived = existing?.archived ?? 0;
+    if (has(input, 'archived')) {
+      if (typeof input.archived !== 'boolean') throw bad('invalid_archived');
+      archived = input.archived ? 1 : 0;
+    }
+    return {
+      name,
+      type,
+      unit,
+      target,
+      weekly_target: weeklyTarget,
+      monthly_target: monthlyTarget,
+      weekdays_json: weekdays ? JSON.stringify(weekdays) : null,
+      start_date: startDate,
+      end_date: endDate,
+      reminder_at: reminder,
+      archived,
+    };
+  }
+  function upsertTeam(op, ws, input, user) {
+    if (!input || typeof input !== 'object') throw bad('invalid_team');
+    const name = cleanName(input.name, 'invalid_team_name');
+    const clientId = cleanId(input.id);
+    let team = findExisting('workspace_teams', clientId, [`team:${ws.id}`]);
+    if (team && team.workspace_id !== ws.id) throw forbidden('unauthorized_workspace');
+    if (team && team.deleted_at) team = null; // resurrect below under a fresh check
+    const now = nowMs();
+    let created = false;
+    if (!team) {
+      const id = serverIdFor(`team:${ws.id}`, clientId);
+      const clash = get('SELECT * FROM workspace_teams WHERE id = ?', id);
+      if (clash && clash.workspace_id !== ws.id) throw forbidden('unauthorized_workspace');
+      if (clash) {
+        run('UPDATE workspace_teams SET name = ?, deleted_at = NULL WHERE id = ?', name, id);
+        team = get('SELECT * FROM workspace_teams WHERE id = ?', id);
+      } else {
+        run('INSERT INTO workspace_teams (id, workspace_id, name, created_by, created_at) VALUES (?, ?, ?, ?, ?)',
+          id, ws.id, name, user.id, now);
+        team = get('SELECT * FROM workspace_teams WHERE id = ?', id);
+      }
+      created = true;
+      markChanged(op, ws);
+    } else if (team.name !== name) {
+      run('UPDATE workspace_teams SET name = ? WHERE id = ?', name, team.id);
+      team = {...team, name};
+      markChanged(op, ws);
+    }
+    // Membership replacement only by workspace owner / team creator (or on
+    // creation); other members' sync payloads cannot reshuffle teams.
+    const wantsMembers = has(input, 'members') || has(input, 'memberNames');
+    if (wantsMembers && (created || isWsOwner(ws, user.id) || team.created_by === user.id)) {
+      const members = membersOf(ws);
+      const wanted = new Set();
+      const rawMembers = Array.isArray(input.members) ? input.members : [];
+      for (const entry of rawMembers) {
+        const ref = typeof entry === 'string' ? entry : (entry?.id ?? entry?.name);
+        const member = members.find(m => m.id === ref || m.name === ref);
+        if (member) wanted.add(member.id);
+      }
+      if (Array.isArray(input.memberNames)) {
+        for (const ref of input.memberNames) {
+          const member = members.find(m => m.name === ref);
+          if (member) wanted.add(member.id);
+        }
+      }
+      const current = new Set(all('SELECT user_id FROM workspace_team_members WHERE team_id = ?', team.id).map(r => r.user_id));
+      const same = current.size === wanted.size && [...wanted].every(id => current.has(id));
+      if (!same) {
+        run('DELETE FROM workspace_team_members WHERE team_id = ?', team.id);
+        for (const id of wanted) {
+          run('INSERT INTO workspace_team_members (team_id, user_id) VALUES (?, ?)', team.id, id);
+        }
+        markChanged(op, ws);
+      }
+    }
+    return team;
+  }
+
+  // ---- sync ------------------------------------------------------------------
+  function syncState(user, body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_sync');
+    const state = has(body, 'state') ? body.state : body;
+    if (!state || typeof state !== 'object' || Array.isArray(state)) throw bad('invalid_sync_state');
+    const deleted = body.deleted ?? state.deleted ?? {};
+    if (!deleted || typeof deleted !== 'object' || Array.isArray(deleted)) throw bad('invalid_deleted');
+    const arrays = {};
+    for (const key of ['workspaces', 'projects', 'tasks', 'blocks', 'habits', 'teams']) {
+      const value = state[key] ?? [];
+      if (!Array.isArray(value) || value.length > 5000) throw bad(`invalid_${key}`);
+      arrays[key] = value;
+    }
+    for (const key of ['tasks', 'blocks', 'habits', 'projects']) {
+      const value = deleted[key] ?? [];
+      if (!Array.isArray(value) || value.length > 5000 || value.some(v => typeof v !== 'string')) {
+        throw bad('invalid_deleted');
+      }
+    }
+    return tx(() => {
+      const op = newOp(user.id);
+      const personal = ensurePersonal(user.id);
+      const wsMap = new Map(); // client ref -> workspace row
+      const nestedTeams = [];
+
+      // Workspaces
+      for (const entry of arrays.workspaces) {
+        if (!entry || typeof entry !== 'object') throw bad('invalid_workspace');
+        const clientId = cleanId(entry.id);
+        const wantsPersonal = entry.shared === false || entry.kind === 'personal'
+          || clientId === 'personal' || clientId === 'me' || clientId === 'private';
+        let ws = clientId ? workspaceById(clientId) : null;
+        if (ws) {
+          if (!canAccess(ws, user.id)) throw forbidden('unauthorized_workspace');
+          if (wantsPersonal && ws.id !== personal.id) throw forbidden('unauthorized_workspace');
+        } else if (wantsPersonal) {
+          ws = personal;
+        } else {
+          const name = cleanName(entry.name, 'invalid_workspace_name');
+          ws = !clientId
+            ? accessibleWorkspaces(user.id).find(w => w.kind === 'shared' && w.name === name)
+            : null;
+          if (!ws) {
+            const id = serverIdFor(`ws:${user.id}`, clientId);
+            const clash = workspaceById(id);
+            if (clash) {
+              if (!canAccess(clash, user.id)) throw forbidden('unauthorized_workspace');
+              ws = clash;
+            } else {
+              run(
+                'INSERT INTO workspaces (id, name, owner_user_id, bootstrap_completed, created_at, kind, color) VALUES (?, ?, ?, 0, ?, ?, ?)',
+                id, name, user.id, nowMs(), 'shared', cleanColor(entry.color),
+              );
+              ws = workspaceById(id);
+              markChanged(op, ws);
+            }
+          }
+        }
+        // Rename/recolor: workspace owner only; members' stale copies ignored.
+        if (isWsOwner(ws, user.id)) {
+          const name = has(entry, 'name') ? cleanName(entry.name, 'invalid_workspace_name') : ws.name;
+          const color = has(entry, 'color') ? cleanColor(entry.color) : ws.color;
+          if (name !== ws.name || color !== ws.color) {
+            run('UPDATE workspaces SET name = ?, color = ? WHERE id = ?', name, color, ws.id);
+            ws = workspaceById(ws.id);
+            markChanged(op, ws);
+          }
+        }
+        if (clientId) wsMap.set(clientId, ws);
+        if (Array.isArray(entry.teams)) {
+          for (const team of entry.teams) nestedTeams.push({ws, team});
+        } else if (has(entry, 'teams')) {
+          throw bad('invalid_teams');
+        }
+      }
+      const resolveWs = ref => {
+        if (typeof ref === 'string' && wsMap.has(ref)) return wsMap.get(ref);
+        return resolveWorkspaceRef(ref, user, personal);
+      };
+
+      // Teams (nested + top-level)
+      for (const {ws, team} of nestedTeams) upsertTeam(op, ws, team, user);
+      for (const team of arrays.teams) {
+        if (!team || typeof team !== 'object') throw bad('invalid_team');
+        upsertTeam(op, resolveWs(team.ws ?? team.workspaceId), team, user);
+      }
+
+      // Projects
+      for (const entry of arrays.projects) {
+        if (!entry || typeof entry !== 'object') throw bad('invalid_project');
+        const ws = resolveWs(entry.ws ?? entry.workspaceId);
+        const name = cleanName(entry.name, 'invalid_project_name');
+        const clientId = cleanId(entry.id);
+        let project = findExisting('projects', clientId, [`project:${ws.id}`]);
+        if (!project) {
+          // Merge prototype seed projects (p-uni/…) into the auto-provisioned
+          // defaults instead of duplicating them by name.
+          project = get(
+            'SELECT * FROM projects WHERE workspace_id = ? AND name = ? AND deleted_at IS NULL ORDER BY created_at ASC',
+            ws.id, name,
+          );
+        }
+        if (project && project.workspace_id !== ws.id) {
+          const otherWs = workspaceById(project.workspace_id);
+          throw canAccess(otherWs, user.id) ? bad('invalid_project') : forbidden('unauthorized_workspace');
+        }
+        const fields = {
+          name,
+          color: has(entry, 'color') ? cleanColor(entry.color) : (project?.color ?? null),
+          archived: has(entry, 'archived') ? (entry.archived ? 1 : 0) : (project?.archived ?? 0),
+        };
+        if (has(entry, 'archived') && typeof entry.archived !== 'boolean') throw bad('invalid_archived');
+        if (!project) {
+          const now = nowMs();
+          const id = serverIdFor(`project:${ws.id}`, clientId);
+          run(
+            'INSERT INTO projects (id, workspace_id, name, color, archived, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            id, ws.id, fields.name, fields.color, fields.archived, user.id, now, now,
+          );
+          markChanged(op, ws);
+        } else if (project.deleted_at) {
+          run('UPDATE projects SET deleted_at = NULL WHERE id = ?', project.id);
+          project = {...project, deleted_at: null};
+          markChanged(op, ws);
+          updateRow(op, 'projects', project, fields, {ws});
+        } else {
+          updateRow(op, 'projects', project, fields, {ws});
+        }
+      }
+
+      // Blocks (before tasks so task blockId can resolve)
+      const blockInputs = [];
+      for (const entry of arrays.blocks) {
+        if (!entry || typeof entry !== 'object') throw bad('invalid_block');
+        const ws = resolveWs(entry.ws ?? entry.workspaceId);
+        const title = cleanTitle(entry.title, 'invalid_block_title');
+        const clientId = cleanId(entry.id);
+        let block = findExisting('time_blocks', clientId, [`block:${user.id}`]);
+        if (block && block.owner_id !== user.id) {
+          // Shared block owned by someone else: visible, but only its owner
+          // edits it. A private block of someone else is never writable.
+          if (block.visibility === 'shared' && canAccess(workspaceById(block.workspace_id), user.id)) {
+            blockInputs.push({entry, block});
+            continue;
+          }
+          throw forbidden('unauthorized_block');
+        }
+        const date = has(entry, 'date') ? cleanDate(entry.date, 'invalid_block_date') : (block?.date ?? null);
+        const startRaw = entry.startMin ?? entry.startTime ?? entry.start;
+        const endRaw = entry.endMin ?? entry.endTime ?? entry.end;
+        const startMin = startRaw !== undefined ? cleanMinutes(startRaw, 'invalid_block_time') : (block?.start_min ?? 9 * 60);
+        const endMin = endRaw !== undefined ? cleanMinutes(endRaw, 'invalid_block_time') : (block?.end_min ?? startMin + 60);
+        if (endMin <= startMin) throw bad('invalid_block_time');
+        let visibility = block?.visibility ?? 'personal';
+        if (has(entry, 'visibility')) {
+          const v = entry.visibility === 'private' ? 'personal'
+            : entry.visibility === 'public' ? 'shared' : entry.visibility;
+          if (!['personal', 'shared'].includes(v)) throw bad('invalid_visibility');
+          visibility = v;
+        }
+        let projectId = block?.project_id ?? null;
+        if (has(entry, 'projectId') || has(entry, 'project')) {
+          projectId = resolveProject(op, entry.projectId ?? entry.project, ws, user)?.id ?? null;
+        }
+        const fields = {
+          workspace_id: ws.id,
+          project_id: projectId,
+          title,
+          date,
+          start_min: startMin,
+          end_min: endMin,
+          recurrence: has(entry, 'recurrence') ? cleanRecurrence(entry.recurrence) : (block?.recurrence ?? null),
+          weekdays_json: has(entry, 'weekdays')
+            ? (cleanWeekdays(entry.weekdays) ? JSON.stringify(cleanWeekdays(entry.weekdays)) : null)
+            : (block?.weekdays_json ?? null),
+          visibility,
+        };
+        if (!block) {
+          const now = nowMs();
+          const id = serverIdFor(`block:${user.id}`, clientId);
+          run(
+            `INSERT INTO time_blocks (id, workspace_id, owner_id, project_id, title, date, start_min, end_min,
+             recurrence, weekdays_json, visibility, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, fields.workspace_id, user.id, fields.project_id, fields.title, fields.date,
+            fields.start_min, fields.end_min, fields.recurrence, fields.weekdays_json,
+            fields.visibility, now, now,
+          );
+          block = get('SELECT * FROM time_blocks WHERE id = ?', id);
+          markChanged(op, visibility === 'shared' ? ws : null);
+        } else {
+          if (block.deleted_at) {
+            run('UPDATE time_blocks SET deleted_at = NULL WHERE id = ?', block.id);
+            block = {...block, deleted_at: null};
+            markChanged(op, visibility === 'shared' ? ws : null);
+          }
+          updateRow(op, 'time_blocks', block, fields, {ws: visibility === 'shared' ? ws : null});
+          block = get('SELECT * FROM time_blocks WHERE id = ?', block.id);
+        }
+        blockInputs.push({entry, block});
+      }
+
+      // Habits (own only)
+      for (const entry of arrays.habits) {
+        if (!entry || typeof entry !== 'object') throw bad('invalid_habit');
+        const clientId = cleanId(entry.id);
+        let habit = findExisting('habits', clientId, [`habit:${user.id}`]);
+        if (habit && habit.user_id !== user.id) throw forbidden('unauthorized_habit');
+        const fields = normalizeHabitFields(entry, habit && !habit.deleted_at ? habit : null);
+        if (!habit) {
+          const now = nowMs();
+          const id = serverIdFor(`habit:${user.id}`, clientId);
+          run(
+            `INSERT INTO habits (id, user_id, name, type, unit, target, weekly_target, monthly_target,
+             weekdays_json, start_date, end_date, reminder_at, archived, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, user.id, fields.name, fields.type, fields.unit, fields.target, fields.weekly_target,
+            fields.monthly_target, fields.weekdays_json, fields.start_date, fields.end_date,
+            fields.reminder_at, fields.archived, now, now,
+          );
+          habit = get('SELECT * FROM habits WHERE id = ?', id);
+          markChanged(op);
+        } else {
+          if (habit.deleted_at) {
+            run('UPDATE habits SET deleted_at = NULL WHERE id = ?', habit.id);
+            habit = {...habit, deleted_at: null};
+            markChanged(op);
+          }
+          updateRow(op, 'habits', habit, fields, {});
+          habit = get('SELECT * FROM habits WHERE id = ?', habit.id);
+        }
+        const today = tehranToday();
+        if (has(entry, 'history') && entry.history !== undefined) {
+          if (!Array.isArray(entry.history) || entry.history.length > 366) throw bad('invalid_habit_history');
+          entry.history.forEach((item, i) => {
+            if (typeof item === 'number') {
+              const date = addDays(today, i - (entry.history.length - 1));
+              upsertHabitEntry(op, habit, user.id, date, item, {skipZeroCreate: true});
+            } else if (item && typeof item === 'object') {
+              upsertHabitEntry(op, habit, user.id, item.date, item.value, {skipZeroCreate: true});
+            } else {
+              throw bad('invalid_habit_history');
+            }
+          });
+        }
+        if (has(entry, 'value') && entry.value !== undefined) {
+          upsertHabitEntry(op, habit, user.id, today, entry.value, {skipZeroCreate: true});
+        }
+      }
+
+      // Tasks
+      const taskIdByClientRef = new Map();
+      for (const entry of arrays.tasks) {
+        if (!entry || typeof entry !== 'object') throw bad('invalid_task');
+        const ws = resolveWs(entry.ws ?? entry.workspaceId);
+        const clientId = cleanId(entry.id);
+        let task = findExisting('tasks', clientId, [`task:${ws.id}`]);
+        if (task && !canAccess(workspaceById(task.workspace_id), user.id)) {
+          throw forbidden('unauthorized_workspace');
+        }
+        const fields = normalizeTaskFields(op, entry, ws, user, task && !task.deleted_at ? task : null);
+        if (!task) {
+          const now = nowMs();
+          const id = serverIdFor(`task:${ws.id}`, clientId);
+          run(
+            `INSERT INTO tasks (id, workspace_id, project_id, team_id, title, notes, creator_id,
+             assignee_id, assignee_name, due_date, recurrence, status, assignment_status, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, fields.workspace_id, fields.project_id, fields.team_id, fields.title, fields.notes,
+            user.id, fields.assignee_id, fields.assignee_name, fields.due_date, fields.recurrence,
+            fields.status, fields.assignment_status, now, now,
+          );
+          task = get('SELECT * FROM tasks WHERE id = ?', id);
+          history(task.id, user.id, 'created');
+          markChanged(op, ws);
+        } else {
+          const sourceWs = workspaceById(task.workspace_id);
+          const canEditShared = task.creator_id === user.id || isWsOwner(sourceWs, user.id);
+          const isAssignee = task.assignee_id === user.id
+            || (task.assignee_name === 'team' && task.team_id && myTeamIds(user.id).has(task.team_id));
+          if (task.deleted_at) {
+            if (!canEditShared) throw forbidden('unauthorized_task');
+            run('UPDATE tasks SET deleted_at = NULL WHERE id = ?', task.id);
+            task = {...task, deleted_at: null};
+            markChanged(op, ws);
+          }
+          if (fields.workspace_id !== task.workspace_id && !canEditShared) {
+            throw forbidden('unauthorized_task');
+          }
+          let applied = {};
+          if (canEditShared) applied = fields;
+          else if (isAssignee) {
+            applied = {status: fields.status, assignment_status: fields.assignment_status};
+          }
+          // Other members: shared fields in their payload are ignored; only
+          // their own private plan (below) is written.
+          const changedShared = updateRow(op, 'tasks', task, applied, {ws});
+          if (changedShared) {
+            if (sourceWs.id !== ws.id) markChanged(op, sourceWs);
+            if (applied.status && applied.status !== task.status) {
+              history(task.id, user.id, applied.status === 'done' ? 'completed' : 'reopened');
+            }
+            if (applied.assignment_status && applied.assignment_status !== task.assignment_status) {
+              history(task.id, user.id, 'assignment_status', applied.assignment_status);
+            }
+            task = get('SELECT * FROM tasks WHERE id = ?', task.id);
+          }
+        }
+        if (clientId) taskIdByClientRef.set(clientId, task.id);
+        taskIdByClientRef.set(task.id, task.id);
+        writePrivatePlan(op, task.id, entry, user, {dueDate: fields.due_date});
+      }
+
+      // Block -> task links from block.tasks (additive; task.blockId is the
+      // authoritative private-planning field, absence here never unlinks).
+      for (const {entry, block} of blockInputs) {
+        if (!Array.isArray(entry.tasks)) continue;
+        if (block.owner_id !== user.id) continue;
+        for (const ref of entry.tasks) {
+          if (typeof ref !== 'string') throw bad('invalid_block_tasks');
+          const taskId = taskIdByClientRef.get(ref)
+            || findExisting('tasks', ref, accessibleWorkspaces(user.id).map(w => `task:${w.id}`))?.id;
+          if (!taskId) continue;
+          const task = get('SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL', taskId);
+          if (!task || !canAccess(workspaceById(task.workspace_id), user.id)) continue;
+          writePrivatePlan(op, taskId, {blockId: block.id}, user, {dueDate: task.due_date});
+        }
+      }
+
+      // Explicit deletions (soft). Unauthorized or unknown ids are ignored so
+      // a stale client cannot fail the whole sync; server ids are preferred
+      // because bare client ids can be ambiguous across workspaces.
+      const accessible = accessibleWorkspaces(user.id);
+      const resolveDeleted = (table, ref, scopes) => {
+        const exact = get(`SELECT * FROM ${table} WHERE id = ?`, ref);
+        if (exact) return exact;
+        for (const scope of scopes) {
+          const row = get(`SELECT * FROM ${table} WHERE id = ?`, mapClientId(scope, ref));
+          if (row) return row;
+        }
+        return null;
+      };
+      for (const ref of deleted.projects ?? []) {
+        const project = resolveDeleted('projects', ref, accessible.map(w => `project:${w.id}`));
+        if (!project || project.deleted_at) continue;
+        const ws = workspaceById(project.workspace_id);
+        if (!canAccess(ws, user.id)) continue;
+        if (project.created_by !== user.id && !isWsOwner(ws, user.id)) continue;
+        run('UPDATE projects SET deleted_at = ?, version = version + 1, updated_at = ? WHERE id = ?',
+          nowMs(), nowMs(), project.id);
+        run('UPDATE tasks SET project_id = NULL WHERE project_id = ?', project.id);
+        run('UPDATE time_blocks SET project_id = NULL WHERE project_id = ?', project.id);
+        markChanged(op, ws);
+      }
+      for (const ref of deleted.blocks ?? []) {
+        const block = resolveDeleted('time_blocks', ref, [`block:${user.id}`]);
+        if (!block || block.deleted_at || block.owner_id !== user.id) continue;
+        run('UPDATE time_blocks SET deleted_at = ?, version = version + 1, updated_at = ? WHERE id = ?',
+          nowMs(), nowMs(), block.id);
+        run('UPDATE private_plans SET block_id = NULL WHERE block_id = ?', block.id);
+        run('DELETE FROM task_block_links WHERE block_id = ?', block.id);
+        markChanged(op, block.visibility === 'shared' ? workspaceById(block.workspace_id) : null);
+      }
+      for (const ref of deleted.habits ?? []) {
+        const habit = resolveDeleted('habits', ref, [`habit:${user.id}`]);
+        if (!habit || habit.deleted_at || habit.user_id !== user.id) continue;
+        run('UPDATE habits SET deleted_at = ?, version = version + 1, updated_at = ? WHERE id = ?',
+          nowMs(), nowMs(), habit.id);
+        markChanged(op);
+      }
+      for (const ref of deleted.tasks ?? []) {
+        const task = resolveDeleted('tasks', ref, accessible.map(w => `task:${w.id}`));
+        if (!task || task.deleted_at) continue;
+        const ws = workspaceById(task.workspace_id);
+        if (!canAccess(ws, user.id)) continue;
+        if (task.creator_id !== user.id && !isWsOwner(ws, user.id)) continue;
+        run('UPDATE tasks SET deleted_at = ?, version = version + 1, updated_at = ? WHERE id = ?',
+          nowMs(), nowMs(), task.id);
+        history(task.id, user.id, 'deleted');
+        markChanged(op, ws);
+      }
+
+      finishOp(op);
+      const stateOut = projection(user);
+      return {version: stateOut.version, state: stateOut};
+    });
+  }
+
+  // ---- granular endpoints ----------------------------------------------------
+  function stableStringify(value) {
+    if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+    if (value && typeof value === 'object') {
+      return `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(',')}}`;
+    }
+    return JSON.stringify(value) ?? 'null';
+  }
+  function createTask(user, body, idempotencyKey) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_task');
+    return tx(() => {
+      const op = newOp(user.id);
+      const personal = ensurePersonal(user.id);
+      let opKey = null;
+      let payloadHash = null;
+      if (idempotencyKey) {
+        if (typeof idempotencyKey !== 'string' || idempotencyKey.length > 128) {
+          throw bad('invalid_idempotency_key');
+        }
+        opKey = `v5:task:${idempotencyKey}`;
+        payloadHash = createHash('sha256').update(stableStringify(body)).digest('hex');
+        const existing = get(
+          'SELECT * FROM idempotency_records WHERE user_id = ? AND op_key = ?', user.id, opKey,
+        );
+        if (existing) {
+          if (existing.payload_hash !== payloadHash) throw new HttpError(409, 'idempotency_conflict');
+          return {status: existing.status_code, data: JSON.parse(existing.response_json)};
+        }
+      }
+      const ws = resolveWorkspaceRef(body.ws ?? body.workspaceId, user, personal);
+      const fields = normalizeTaskFields(op, body, ws, user, null);
+      const planned = has(body, 'planned') || has(body, 'plannedDate')
+        ? cleanDate(body.planned ?? body.plannedDate, 'invalid_planned_date') : null;
+      // A reminder given at creation is the creator-set shared reminder
+      // (visible to the assignee); later PATCH/sync reminders are private.
+      const reminderAt = has(body, 'reminder')
+        ? cleanReminder(body.reminder, planned || fields.due_date || tehranToday()) : null;
+      const clientId = cleanId(body.id);
+      const id = serverIdFor(`task:${ws.id}`, clientId);
+      const clash = get('SELECT * FROM tasks WHERE id = ?', id);
+      if (clash) {
+        if (!canAccess(workspaceById(clash.workspace_id), user.id)) throw forbidden('unauthorized_workspace');
+        throw new HttpError(409, 'task_exists');
+      }
+      const now = nowMs();
+      run(
+        `INSERT INTO tasks (id, workspace_id, project_id, team_id, title, notes, creator_id,
+         assignee_id, assignee_name, due_date, reminder_at, recurrence, status, assignment_status,
+         created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, fields.workspace_id, fields.project_id, fields.team_id, fields.title, fields.notes,
+        user.id, fields.assignee_id, fields.assignee_name, fields.due_date, reminderAt,
+        fields.recurrence, fields.status, fields.assignment_status, now, now,
+      );
+      history(id, user.id, 'created');
+      markChanged(op, ws);
+      writePrivatePlan(op, id, body, user, {dueDate: fields.due_date});
+      finishOp(op);
+      const data = {task: singleTaskProjection(id, user.id), version: syncVersion(user.id)};
+      if (opKey) {
+        run(
+          'INSERT INTO idempotency_records (user_id, op_key, payload_hash, status_code, response_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+          user.id, opKey, payloadHash, 201, JSON.stringify(data), new Date().toISOString(),
+        );
+      }
+      return {status: 201, data};
+    });
+  }
+  function loadVisibleTask(taskId, user) {
+    const task = get('SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL', taskId);
+    if (!task || !canAccess(workspaceById(task.workspace_id), user.id)) throw notFound('task_not_found');
+    return task;
+  }
+  function patchTask(user, taskId, body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_task');
+    return tx(() => {
+      const op = newOp(user.id);
+      ensurePersonal(user.id);
+      const task = loadVisibleTask(taskId, user);
+      const ws = workspaceById(task.workspace_id);
+      const canEditShared = task.creator_id === user.id || isWsOwner(ws, user.id);
+      const isAssignee = task.assignee_id === user.id
+        || (task.assignee_name === 'team' && task.team_id && myTeamIds(user.id).has(task.team_id));
+      if (!canEditShared && !isAssignee) throw forbidden('unauthorized_task');
+      let fields;
+      let targetWs = ws;
+      if (canEditShared) {
+        targetWs = has(body, 'ws') || has(body, 'workspaceId')
+          ? resolveWorkspaceRef(body.ws ?? body.workspaceId, user, ensurePersonal(user.id))
+          : ws;
+        fields = normalizeTaskFields(op, body, targetWs, user, task);
+      } else {
+        const sharedKeys = ['title', 'notes', 'project', 'projectId', 'team', 'teamId',
+          'assignee', 'assigneeId', 'due', 'dueDate', 'recurrence', 'ws', 'workspaceId'];
+        if (sharedKeys.some(k => has(body, k))) throw forbidden('assignee_read_only');
+        fields = {};
+        if (has(body, 'done')) {
+          if (typeof body.done !== 'boolean') throw bad('invalid_done');
+          fields.status = body.done ? 'done' : 'open';
+        }
+        if (has(body, 'status')) {
+          if (!['open', 'done'].includes(body.status)) throw bad('invalid_status');
+          fields.status = body.status;
+        }
+        if (has(body, 'assignmentStatus')) {
+          if (!ASSIGNMENT_STATUSES.includes(body.assignmentStatus)) throw bad('invalid_assignment_status');
+          fields.assignment_status = body.assignmentStatus;
+        }
+      }
+      const changed = updateRow(op, 'tasks', task, fields, {ws: targetWs});
+      if (changed) {
+        if (targetWs.id !== ws.id) markChanged(op, ws);
+        if (fields.status && fields.status !== task.status) {
+          history(task.id, user.id, fields.status === 'done' ? 'completed' : 'reopened');
+        }
+        if (fields.assignment_status && fields.assignment_status !== task.assignment_status) {
+          history(task.id, user.id, 'assignment_status', fields.assignment_status);
+        }
+      }
+      // planned/reminder/privateNote/blockId always land in the caller's own
+      // private plan, whoever patches.
+      writePrivatePlan(op, task.id, body, user, {dueDate: fields.due_date ?? task.due_date});
+      finishOp(op);
+      return {task: singleTaskProjection(task.id, user.id), version: syncVersion(user.id)};
+    });
+  }
+  function deleteTask(user, taskId) {
+    return tx(() => {
+      const op = newOp(user.id);
+      ensurePersonal(user.id);
+      const task = loadVisibleTask(taskId, user);
+      const ws = workspaceById(task.workspace_id);
+      if (task.creator_id !== user.id && !isWsOwner(ws, user.id)) throw forbidden('unauthorized_task');
+      run('UPDATE tasks SET deleted_at = ?, version = version + 1, updated_at = ? WHERE id = ?',
+        nowMs(), nowMs(), task.id);
+      history(task.id, user.id, 'deleted');
+      markChanged(op, ws);
+      finishOp(op);
+      return {ok: true, id: task.id, version: syncVersion(user.id)};
+    });
+  }
+  function listTasks(user, scope) {
+    if (!['mine', 'inbox', 'delegated', 'all'].includes(scope)) throw bad('invalid_scope');
+    return tx(() => {
+      ensurePersonal(user.id);
+      const plans = privatePlanMap(user.id);
+      const projectNames = new Map(all('SELECT id, name FROM projects').map(p => [p.id, p.name]));
+      const tasks = visibleTaskRows(user.id)
+        .map(row => taskProjection(row, user.id, plans.get(row.id), projectNames, myTeamIds(user.id)))
+        .filter(task => {
+          if (scope === 'all') return true;
+          if (scope === 'inbox') return task.inbox;
+          if (scope === 'delegated') return task.delegated;
+          return task.assigneeId === user.id || task.inbox
+            || (task.assigneeId === null && !task.assigneeName && task.creatorId === user.id);
+        });
+      return {tasks, version: syncVersion(user.id)};
+    });
+  }
+  function createWorkspace(user, body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_workspace');
+    const name = cleanName(body.name, 'invalid_workspace_name');
+    const color = cleanColor(body.color);
+    return tx(() => {
+      const op = newOp(user.id);
+      ensurePersonal(user.id);
+      const clientId = cleanId(body.id);
+      const id = serverIdFor(`ws:${user.id}`, clientId);
+      let ws = workspaceById(id);
+      if (ws) {
+        if (!canAccess(ws, user.id)) throw forbidden('unauthorized_workspace');
+        return {status: 200, data: {workspace: workspaceProjection(ws, user.id), version: syncVersion(user.id)}};
+      }
+      run(
+        'INSERT INTO workspaces (id, name, owner_user_id, bootstrap_completed, created_at, kind, color) VALUES (?, ?, ?, 0, ?, ?, ?)',
+        id, name, user.id, nowMs(), 'shared', color,
+      );
+      ws = workspaceById(id);
+      markChanged(op, ws);
+      finishOp(op);
+      return {status: 201, data: {workspace: workspaceProjection(ws, user.id), version: syncVersion(user.id)}};
+    });
+  }
+  function createTeam(user, workspaceId, body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_team');
+    return tx(() => {
+      const op = newOp(user.id);
+      const personal = ensurePersonal(user.id);
+      const ws = resolveWorkspaceRef(workspaceId, user, personal);
+      if (ws.kind === 'personal') throw bad('teams_require_shared_workspace');
+      const members = [...(Array.isArray(body.members) ? body.members : []), user.id];
+      const team = upsertTeam(op, ws, {...body, members}, user);
+      finishOp(op);
+      const projected = workspaceProjection(ws, user.id).teams.find(t => t.id === team.id);
+      return {team: projected, version: syncVersion(user.id)};
+    });
+  }
+  function createHabit(user, body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_habit');
+    return tx(() => {
+      const op = newOp(user.id);
+      ensurePersonal(user.id);
+      const clientId = cleanId(body.id);
+      const existing = findExisting('habits', clientId, [`habit:${user.id}`]);
+      if (existing && existing.user_id !== user.id) throw forbidden('unauthorized_habit');
+      if (existing && !existing.deleted_at) {
+        return {status: 200, data: {habit: habitProjection(existing, user.id), version: syncVersion(user.id)}};
+      }
+      const fields = normalizeHabitFields(body, null);
+      const now = nowMs();
+      const id = existing?.id ?? serverIdFor(`habit:${user.id}`, clientId);
+      if (existing) {
+        run('UPDATE habits SET deleted_at = NULL WHERE id = ?', id);
+        updateRow(op, 'habits', {...existing, deleted_at: null}, fields, {});
+      } else {
+        run(
+          `INSERT INTO habits (id, user_id, name, type, unit, target, weekly_target, monthly_target,
+           weekdays_json, start_date, end_date, reminder_at, archived, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, user.id, fields.name, fields.type, fields.unit, fields.target, fields.weekly_target,
+          fields.monthly_target, fields.weekdays_json, fields.start_date, fields.end_date,
+          fields.reminder_at, fields.archived, now, now,
+        );
+      }
+      markChanged(op);
+      const habit = get('SELECT * FROM habits WHERE id = ?', id);
+      if (has(body, 'value') && body.value !== undefined) {
+        upsertHabitEntry(op, habit, user.id, tehranToday(), body.value, {skipZeroCreate: true});
+      }
+      finishOp(op);
+      return {status: 201, data: {habit: habitProjection(habit, user.id), version: syncVersion(user.id)}};
+    });
+  }
+  function addHabitEntry(user, habitId, body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_entry');
+    return tx(() => {
+      const op = newOp(user.id);
+      ensurePersonal(user.id);
+      const habit = findExisting('habits', habitId, [`habit:${user.id}`]);
+      // Another user's habit is indistinguishable from a missing one.
+      if (!habit || habit.deleted_at || habit.user_id !== user.id) throw notFound('habit_not_found');
+      const date = has(body, 'date') && body.date ? cleanDate(body.date, 'invalid_entry_date') : tehranToday();
+      if (!has(body, 'value')) throw bad('invalid_entry_value');
+      upsertHabitEntry(op, habit, user.id, date, body.value);
+      finishOp(op);
+      const entry = get('SELECT date, value FROM habit_entries WHERE habit_id = ? AND date = ?', habit.id, date);
+      return {
+        entry: {habitId: habit.id, date: entry.date, value: entry.value},
+        habit: habitProjection(habit, user.id),
+        version: syncVersion(user.id),
+      };
+    });
+  }
+  function remindersDue(user, url) {
+    const windowRaw = url.searchParams.get('window') ?? '24h';
+    const match = /^(\d+(?:\.\d+)?)(m|h|d)?$/.exec(windowRaw.trim());
+    if (!match) throw bad('invalid_window');
+    const unitMs = {m: 60_000, h: 3_600_000, d: 86_400_000}[match[2] ?? 'm'];
+    const windowMs = Number(match[1]) * unitMs;
+    if (!(windowMs > 0) || windowMs > 31 * 86_400_000) throw bad('invalid_window');
+    const atRaw = url.searchParams.get('at');
+    const at = atRaw === null ? nowMs()
+      : (/^\d{10,13}$/.test(atRaw) ? Number(atRaw) * (Number(atRaw) < 1e12 ? 1000 : 1) : Date.parse(atRaw));
+    if (!Number.isFinite(at)) throw bad('invalid_at');
+    const start = at - windowMs;
+    const end = at + windowMs;
+    const items = new Map();
+    const add = item => {
+      if (item.at >= start && item.at <= end) items.set(`${item.type}:${item.id}:${item.at}`, item);
+    };
+    const addStored = (stored, make) => {
+      if (!stored) return;
+      const ms = reminderToMs(stored);
+      if (ms !== null) { add(make(ms, stored)); return; }
+      // Time-of-day reminder (habits): one occurrence per Tehran date in range.
+      let date = tehranToday(new Date(start));
+      const lastDate = tehranToday(new Date(end));
+      for (let i = 0; i < 40 && date <= lastDate; i++) {
+        const occurrence = Date.parse(`${date}T${stored}:00+03:30`);
+        add(make(occurrence, new Date(occurrence).toISOString()));
+        date = addDays(date, 1);
+      }
+    };
+    const plans = privatePlanMap(user.id);
+    for (const row of visibleTaskRows(user.id)) {
+      if (row.status === 'done') continue;
+      const plan = plans.get(row.id);
+      const stored = plan?.reminder_at ?? (
+        row.assignee_id === user.id || (row.assignee_id === null && row.creator_id === user.id)
+        || (row.assignee_name === 'team' && row.team_id && myTeamIds(user.id).has(row.team_id))
+          ? row.reminder_at : null
+      );
+      addStored(stored, (ms, iso) => ({
+        type: 'task', id: row.id, taskId: row.id, title: row.title,
+        ws: row.workspace_id, due: row.due_date ?? null,
+        planned: plan?.planned_date ?? null, reminderAt: iso, at: ms,
+      }));
+    }
+    for (const habit of all(
+      'SELECT * FROM habits WHERE user_id = ? AND deleted_at IS NULL AND archived = 0', user.id,
+    )) {
+      addStored(habit.reminder_at, (ms, iso) => ({
+        type: 'habit', id: habit.id, habitId: habit.id, title: habit.name,
+        reminderAt: iso, at: ms,
+      }));
+    }
+    return {
+      reminders: [...items.values()].sort((a, b) => a.at - b.at),
+      windowMs,
+      from: new Date(start).toISOString(),
+      to: new Date(end).toISOString(),
+    };
+  }
+
+  // ---- router ------------------------------------------------------------------
+  return async (request, response, ctx = {}) => {
+    const url = ctx.url ?? new URL(request.url, `http://${request.headers?.host || 'localhost'}`);
+    const path = url.pathname;
+    if (!path.startsWith('/api/v5/') && path !== '/api/v5') return false;
+    const reply = ctx.reply ?? ((status, data = {}) => {
+      response.writeHead(status, {'Content-Type': 'application/json', 'Cache-Control': 'no-store'});
+      response.end(JSON.stringify(data));
+    });
+    const user = ctx.user;
+    try {
+      if (!user?.id) { reply(401, {error: 'unauthorized'}); return true; }
+      const method = String(request.method || 'GET').toUpperCase();
+      const segments = path.split('/').filter(Boolean).map(s => {
+        try { return decodeURIComponent(s); } catch { throw bad('invalid_path'); }
+      }); // ['api','v5',...]
+      const rest = segments.slice(2);
+
+      if (rest.length === 1 && rest[0] === 'state') {
+        if (method !== 'GET') { reply(405, {error: 'method_not_allowed'}); return true; }
+        const state = tx(() => { ensurePersonal(user.id); return projection(user); });
+        reply(200, {...state, state});
+        return true;
+      }
+      if (rest.length === 1 && rest[0] === 'sync') {
+        if (method !== 'POST') { reply(405, {error: 'method_not_allowed'}); return true; }
+        reply(200, syncState(user, await readJsonBody(request, ctx)));
+        return true;
+      }
+      if (rest[0] === 'tasks' && rest.length === 1) {
+        if (method === 'GET') { reply(200, listTasks(user, url.searchParams.get('scope') ?? 'mine')); return true; }
+        if (method === 'POST') {
+          const result = createTask(user, await readJsonBody(request, ctx), request.headers?.['idempotency-key']);
+          reply(result.status, result.data);
+          return true;
+        }
+        reply(405, {error: 'method_not_allowed'});
+        return true;
+      }
+      if (rest[0] === 'tasks' && rest.length === 2) {
+        if (method === 'GET') {
+          const data = tx(() => {
+            ensurePersonal(user.id);
+            const task = loadVisibleTask(rest[1], user);
+            return {task: singleTaskProjection(task.id, user.id), version: syncVersion(user.id)};
+          });
+          reply(200, data);
+          return true;
+        }
+        if (method === 'PATCH') {
+          reply(200, patchTask(user, rest[1], await readJsonBody(request, ctx)));
+          return true;
+        }
+        if (method === 'DELETE') { reply(200, deleteTask(user, rest[1])); return true; }
+        reply(405, {error: 'method_not_allowed'});
+        return true;
+      }
+      if (rest[0] === 'workspaces' && rest.length === 1) {
+        if (method !== 'POST') { reply(405, {error: 'method_not_allowed'}); return true; }
+        const result = createWorkspace(user, await readJsonBody(request, ctx));
+        reply(result.status, result.data);
+        return true;
+      }
+      if (rest[0] === 'workspaces' && rest.length === 3 && rest[2] === 'teams') {
+        if (method !== 'POST') { reply(405, {error: 'method_not_allowed'}); return true; }
+        reply(201, createTeam(user, rest[1], await readJsonBody(request, ctx)));
+        return true;
+      }
+      if (rest[0] === 'habits' && rest.length === 1) {
+        if (method !== 'POST') { reply(405, {error: 'method_not_allowed'}); return true; }
+        const result = createHabit(user, await readJsonBody(request, ctx));
+        reply(result.status, result.data);
+        return true;
+      }
+      if (rest[0] === 'habits' && rest.length === 3 && rest[2] === 'entries') {
+        if (method !== 'POST') { reply(405, {error: 'method_not_allowed'}); return true; }
+        reply(201, addHabitEntry(user, rest[1], await readJsonBody(request, ctx)));
+        return true;
+      }
+      if (rest[0] === 'reminders' && rest.length === 2 && rest[1] === 'due') {
+        if (method !== 'GET') { reply(405, {error: 'method_not_allowed'}); return true; }
+        reply(200, remindersDue(user, url));
+        return true;
+      }
+      reply(404, {error: 'not_found'});
+      return true;
+    } catch (err) {
+      if (err instanceof HttpError) {
+        reply(err.status, {error: err.error});
+      } else {
+        console.error('v5 handler error', err);
+        reply(500, {error: 'internal'});
+      }
+      return true;
+    }
+  };
+}
