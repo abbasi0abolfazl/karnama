@@ -25,6 +25,8 @@
   - If `localChangeSeq === sentSeq` and no new `PENDING_DELETED` exist, the client adopts `data.state` and clears `dirty`.
   - If `localChangeSeq > sentSeq` (user edited locally while sync was in flight), the client **does not** overwrite `DB` or clear `dirty`; it immediately schedules a follow-up sync to push the newer mutations.
 - **Stale `baseVersion`:** The server reconciles transactionally (last-write-wins per authorized entity, never touching unauthorized shared fields or other users' private plans) and returns `staleBaseVersion: true` when `0 < baseVersion < versionBefore`. Version bumps only when an actual change occurred, making identical retries idempotent no-ops.
+- **Delete vs. Update (Tombstone Wins):** Once an entity (`tasks`, `time_blocks`, `habits`, `projects`) is soft-deleted (`deleted_at IS NOT NULL`), stale sync updates from other devices are ignored and **never** resurrect the deleted record. Explicit `restore: true` (sent only by intentional Undo from an authorized creator/owner) is required to clear `deleted_at`.
+- **Known Limitations:** `POST /api/v5/sync` uses deterministic entity-level last-write-wins for concurrent edits to the same shared entity (granular `PATCH /api/v5/tasks/:id` provides field-level partial updates without clobbering untouched fields). There is no interactive merge UI; `staleBaseVersion: true` is returned for visibility.
 
 ## 4. Ingress Validation
 - Colors must match `/^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i` (`400 invalid_color`); projections also sanitize any legacy DB color values to `null`.

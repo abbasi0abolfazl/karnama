@@ -1105,6 +1105,9 @@ export function createV5Handler({db}) {
             || project.color !== fields.color
             || project.archived !== fields.archived;
           if (project.deleted_at) {
+            // Tombstone wins: stale sync copies never resurrect soft-deleted projects
+            // unless explicit restore: true is passed by an authorized owner/creator.
+            if (entry.restore !== true) continue;
             if (!canManageProject) throw forbidden('unauthorized_project');
             run('UPDATE projects SET deleted_at = NULL WHERE id = ?', project.id);
             project = {...project, deleted_at: null};
@@ -1179,6 +1182,8 @@ export function createV5Handler({db}) {
           markChanged(op, visibility === 'shared' ? ws : null);
         } else {
           if (block.deleted_at) {
+            // Tombstone wins: stale sync copies never resurrect soft-deleted blocks.
+            if (entry.restore !== true) continue;
             run('UPDATE time_blocks SET deleted_at = NULL WHERE id = ?', block.id);
             block = {...block, deleted_at: null};
             markChanged(op, visibility === 'shared' ? ws : null);
@@ -1211,6 +1216,8 @@ export function createV5Handler({db}) {
           markChanged(op);
         } else {
           if (habit.deleted_at) {
+            // Tombstone wins: stale sync copies never resurrect soft-deleted habits.
+            if (entry.restore !== true) continue;
             run('UPDATE habits SET deleted_at = NULL WHERE id = ?', habit.id);
             habit = {...habit, deleted_at: null};
             markChanged(op);
@@ -1268,9 +1275,13 @@ export function createV5Handler({db}) {
           const isAssignee = task.assignee_id === user.id
             || (task.assignee_name === 'team' && task.team_id && myTeamIds(user.id).has(task.team_id));
           if (task.deleted_at) {
+            // Tombstone wins: stale sync copies never resurrect soft-deleted tasks
+            // unless explicit restore: true is passed by an authorized creator/owner.
+            if (entry.restore !== true) continue;
             if (!canEditShared) throw forbidden('unauthorized_task');
             run('UPDATE tasks SET deleted_at = NULL WHERE id = ?', task.id);
             task = {...task, deleted_at: null};
+            history(task.id, user.id, 'restored');
             markChanged(op, ws);
           }
           if (fields.workspace_id !== task.workspace_id && !canEditShared) {

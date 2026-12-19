@@ -1,0 +1,31 @@
+{
+  "release_candidate": "v5.0.0-rc.1",
+  "verdict": "READY FOR PRIVATE STAGING DEPLOYMENT",
+  "branch": "private/v5-release-stabilization",
+  "recovery_tag": "phase3-1-recovery-base",
+  "baseline_sha": "d70babdf254d81d0033d5db7ce59cc2a1640ec7b",
+  "fork_main_cutoff": "d81cf598ee704f8e64e588a5b291c88aa61ba458",
+  "upstream_main_cutoff": "690595db8b3c9169f5617d9439f1608c1255288a",
+  "production_runtime": "Node.js v24.24.0 (node:24-slim)",
+  "tests": {
+    "node24_legacy_and_cjs": {"pass": 103, "fail": 0, "skip": 0},
+    "node24_backend_mjs": {"pass": 23, "fail": 0, "skip": 0},
+    "node24_phase0d1_regression": {"pass": 3, "fail": 0, "skip": 0},
+    "playwright_phase3_e2e": {"pass": 17, "fail": 0, "skip": 0},
+    "playwright_phase3_1_browser": {"pass": 19, "fail": 0, "skip": 0},
+    "total": {"pass": 165, "fail": 0, "skip": 0}
+  },
+  "gates": {
+    "git_and_secrets": "PASSED",
+    "node24_runtime_tests": "PASSED",
+    "security_review": "PASSED",
+    "sync_conflicts_a_to_g": "PASSED",
+    "docker_compose_production": "PASSED",
+    "backup_and_isolated_restore_11_entities": "PASSED",
+    "optional_integration_independence": "PASSED",
+    "debian_staging_runbook": "PASSED",
+    "design_freeze_spec_and_responsive": "PASSED",
+    "raw_frozen_prototype_file_comparison": "NOT VERIFIED",
+    "optional_live_google_gemini_push_ios": "NOT VERIFIED"
+  }
+}

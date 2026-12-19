@@ -1351,6 +1351,7 @@ function deleteTask(id){
   render();
   toast('«'+removed.title+'» حذف شد.',()=>{
     untrackDelete('tasks',removed.id);
+    removed.restore=true;
     if(!DB.tasks.some(t=>t.id===removed.id))DB.tasks.splice(Math.min(idx,DB.tasks.length),0,removed);
     save();render();
   });
@@ -1472,6 +1473,7 @@ document.addEventListener('click',e=>{
       save();closeDialog();render();
       toast('بلوک «'+removed.title+'» حذف شد.',()=>{
         untrackDelete('blocks',removed.id);
+        removed.restore=true;
         if(!DB.blocks.some(b=>b.id===removed.id))DB.blocks.splice(Math.min(idx,DB.blocks.length),0,removed);
         save();render();
       });
@@ -1487,6 +1489,7 @@ document.addEventListener('click',e=>{
       save();render();
       toast('عادت «'+removed.name+'» حذف شد.',()=>{
         untrackDelete('habits',removed.id);
+        removed.restore=true;
         if(!DB.habits.some(h=>h.id===removed.id))DB.habits.splice(Math.min(idx,DB.habits.length),0,removed);
         save();render();
       });
