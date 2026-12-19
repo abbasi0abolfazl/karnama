@@ -50,10 +50,12 @@ export function startScheduler(db, config, {send, clock=Date.now, interval=15000
     return webPushMod.sendNotification(subscription,JSON.stringify(payload),options);
   });
   async function dispatch() {
-    if(sending||(!send&&(!config.vapidPublicKey||!config.vapidPrivateKey||!config.vapidSubject))) return;
+    if(sending) return;
     sending=true;
     try {
+      // Expired-row cleanup always runs, even without VAPID config.
       db.prepare('DELETE FROM personal_reminders WHERE expires_at<=?').run(clock());
+      if(!send&&(!config.vapidPublicKey||!config.vapidPrivateKey||!config.vapidSubject)) return;
       for(const row of db.prepare('SELECT * FROM personal_reminders').all()) {
         const next=nextReminder(JSON.parse(row.schedule_json),clock());
         if(!next||next.at>clock()) continue;

@@ -1,4 +1,4 @@
-const C = 'karnama-v118-private';
+const C = 'karnama-v119-private';
 const FILES = ['./', './v5.html', './v5-app.js', './qr.js', './index.html', './core.js?v=114', './memory.js?v=114', './behavior.js?v=114', './study.js?v=114', './graph.js?v=114', './decision.js?v=114', './clarify.js?v=114', './team.js?v=114', './views.js?v=114', './style.css?v=114', './manifest.json?v=114', './icon-192.png?v=114', './icon-512.png?v=114', './icon-maskable.png?v=114', './logo-karnama.png?v=114'];
 const PUBLIC_ASSET_PATHS = new Set(['/', '/v5.html', '/v5-app.js', '/qr.js', '/index.html', '/core.js', '/memory.js', '/behavior.js', '/study.js', '/graph.js', '/decision.js', '/clarify.js', '/team.js', '/views.js', '/style.css', '/manifest.json', '/icon-192.png', '/icon-512.png', '/icon-maskable.png', '/logo-karnama.png']);
 self.addEventListener('install', e => {
@@ -17,12 +17,16 @@ self.addEventListener('fetch', e => {
   const url = new URL(e.request.url);
   const same = url.origin === location.origin;
   if (!same || isApiRequest(url, e.request)) return;
-  const req = new Request(e.request.url, {cache: 'reload', mode: 'same-origin'});
+  // Cache key is the clean pathname only: query strings (e.g. legacy
+  // invite links) must never create distinct cached entries, and
+  // fragments never reach the worker at all.
+  const cleanUrl = url.origin + url.pathname;
+  const req = new Request(cleanUrl, {cache: 'reload', mode: 'same-origin'});
   e.respondWith(
     fetch(req).then(r => {
-      if (r && r.ok && same && PUBLIC_ASSET_PATHS.has(url.pathname)) { const cp = r.clone(); caches.open(C).then(c => c.put(e.request, cp)); }
+      if (r && r.ok && same && PUBLIC_ASSET_PATHS.has(url.pathname)) { const cp = r.clone(); caches.open(C).then(c => c.put(cleanUrl, cp)); }
       return r;
-    }).catch(() => caches.match(e.request).then(r => {
+    }).catch(() => caches.match(cleanUrl).then(r => {
       if (r) return r;
       if (e.request.mode === 'navigate') return caches.match('./index.html');
       return Response.error();

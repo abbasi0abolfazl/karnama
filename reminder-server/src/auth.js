@@ -156,6 +156,10 @@ export function createInvitation(db, { workspaceId, actorUserId, expiresInMs = D
     || (member && member.status === 'active' && member.role === 'owner');
   if (!isOwner) return { status: 403, error: 'owner_required' };
   const now = Date.now();
+  const active = db.prepare(
+    'SELECT COUNT(*) AS n FROM workspace_invitations WHERE workspace_id = ? AND revoked_at IS NULL AND redeemed_at IS NULL AND expires_at > ?'
+  ).get(workspaceId, now).n;
+  if (active >= 20) return { status: 429, error: 'too_many_active_invitations' };
   const ttl = Math.max(60_000, Math.min(30 * 24 * 60 * 60 * 1000, Number(expiresInMs) || DEFAULT_INVITE_TTL_MS));
   const id = randomUUID();
   const token = randomBytes(24).toString('hex');
@@ -167,19 +171,45 @@ export function createInvitation(db, { workspaceId, actorUserId, expiresInMs = D
   return { status: 201, invitation: { id, workspaceId, expiresAt }, token };
 }
 
-export function revokeInvitation(db, { workspaceId, actorUserId, invitationId }) {
+function ownsSharedWorkspace(db, workspaceId, actorUserId) {
+  const ws = db.prepare('SELECT id, kind, owner_user_id FROM workspaces WHERE id = ?').get(workspaceId);
+  if (!ws || ws.kind !== 'shared') return null;
+  if (ws.owner_user_id === actorUserId) return ws;
   const member = db.prepare(
     'SELECT role, status FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?'
   ).get(workspaceId, actorUserId);
-  if (!member || member.status !== 'active' || member.role !== 'owner') {
+  return (member && member.status === 'active' && member.role === 'owner') ? ws : null;
+}
+
+export function listInvitations(db, { workspaceId, actorUserId }) {
+  if (!ownsSharedWorkspace(db, workspaceId, actorUserId)) {
+    return { status: 403, error: 'owner_required' };
+  }
+  const now = Date.now();
+  const invitations = db.prepare(
+    `SELECT id, workspace_id AS workspaceId, created_at AS createdAt,
+            expires_at AS expiresAt, redeemed_at AS redeemedAt, revoked_at AS revokedAt
+     FROM workspace_invitations
+     WHERE workspace_id = ? AND revoked_at IS NULL AND redeemed_at IS NULL AND expires_at > ?
+     ORDER BY created_at DESC`
+  ).all(workspaceId, now).map(r => ({...r, status: 'active'}));
+  return { status: 200, invitations };
+}
+
+export function revokeInvitation(db, { actorUserId, invitationId }) {
+  // Authorization is based on the invitation's own workspace, not the
+  // caller's session workspace (which is their personal workspace).
+  const inv = db.prepare('SELECT id, workspace_id FROM workspace_invitations WHERE id = ?').get(invitationId);
+  if (!inv) return { status: 404, error: 'invitation_not_found' };
+  if (!ownsSharedWorkspace(db, inv.workspace_id, actorUserId)) {
     return { status: 403, error: 'owner_required' };
   }
   const now = Date.now();
   const info = db.prepare(
-    'UPDATE workspace_invitations SET revoked_at = ? WHERE id = ? AND workspace_id = ? AND revoked_at IS NULL AND redeemed_at IS NULL'
-  ).run(now, invitationId, workspaceId);
+    'UPDATE workspace_invitations SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL AND redeemed_at IS NULL'
+  ).run(now, invitationId);
   if (info.changes === 0) return { status: 404, error: 'invitation_not_found' };
-  audit(db, { workspaceId, actorUserId, eventType: 'invitation_revoked', targetId: invitationId, now });
+  audit(db, { workspaceId: inv.workspace_id, actorUserId, eventType: 'invitation_revoked', targetId: invitationId, now });
   return { status: 200, ok: true };
 }
 

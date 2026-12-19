@@ -658,6 +658,7 @@ function viewWorkspace(){
   return head+
     '<div class="room-banner">'+ic('users')+'<div><b>نمای مشترک — «'+esc(room.name)+'»</b><div class="small" style="color:var(--muted)">این فضا با اعضا به اشتراک گذاشته شده؛ تیم‌ها داخل همین فضا تعریف می‌شوند. هرچه اینجا می‌بینید برای همهٔ اعضای این فضا قابل مشاهده است. تقویم شخصی، برنامه‌ریزی خصوصی و عادت‌های شما هرگز در این نما نمایش داده نمی‌شود.</div>'+
     '<div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap"><button type="button" class="btn ghost sm" data-action="invite-room">دعوت عضو به این فضا</button>'+
+    '<button type="button" class="btn ghost sm" data-action="invite-list">دعوت‌های فعال</button>'+
     '<button type="button" class="btn danger-ghost sm" data-action="delete-workspace">حذف این فضا</button></div></div></div>'+
     '<section aria-label="تیم‌های این فضا"><div class="sec-head"><h2 class="sec">'+ic('users')+'تیم‌ها</h2><button type="button" class="btn ghost sm" data-action="new-team">'+ic('plus','sm')+'تیم جدید</button></div>'+
     '<div class="team-grid">'+(room.teams||[]).map(team=>{
@@ -746,7 +747,9 @@ function openDialog(html,cls){
   const f=$('#dialogBox').querySelector('input,select,textarea,button:not(.close-x)');
   if(f)f.focus();
 }
-function closeDialog(){
+let authDialogLocked=false;
+function closeDialog(force){
+  if(authDialogLocked&&!force)return;
   if(typeof stopVoice==='function')stopVoice(true);
   $('#dialogWrap').classList.remove('open');
   $('#dialogBox').innerHTML='';
@@ -1454,6 +1457,7 @@ document.addEventListener('click',e=>{
     case 'new-workspace':openWorkspaceForm();break;
     case 'delete-workspace':deleteCurrentWorkspace();break;
     case 'invite-room':createInvite(ui.room);break;
+    case 'invite-list':showInvitations(ui.room);break;
     case 'add-team-member':{
       const room=wsById(ui.room);
       const team=(room.teams||[]).find(t=>t.id===id);
@@ -1654,8 +1658,9 @@ async function syncNow(){
         return;
       }
     }else if(status===401){
+      resetInMemorySession();
       setSync('نشست منقضی شده — دوباره وارد شوید');
-      CSRF=null;
+      render();
       showAuth(true,true);
     }else{
       setSync('همگام‌سازی ناموفق — داده محلی حفظ شده است');
@@ -1687,7 +1692,7 @@ async function pullState(){
   try{
     const {status,data}=await api('/api/v5/state?since='+encodeURIComponent(SYNC_VERSION||0));
     if(myEpoch!==authEpoch||CURRENT_USER?.id!==myUser)return;
-    if(status===401){CSRF=null;showAuth(true,true);return;}
+    if(status===401){resetInMemorySession();render();showAuth(true,true);return;}
     if(status===200&&data.state&&!data.unchanged){
       if(lsGet(myUser,'dirty')||hasPendingDeleted())return;
       DB=ensureShape(data.state);
@@ -1726,8 +1731,8 @@ function stopLiveUpdates(){
 setInterval(pullState,60000);
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')pullState();});
 window.addEventListener('focus',pullState);
-function inviteLink(token){return location.origin+'/?invite='+encodeURIComponent(token);}
-function pairLink(code){return location.origin+'/?pair='+encodeURIComponent(code);}
+function inviteLink(token){return location.origin+'/#invite='+encodeURIComponent(token);}
+function pairLink(code){return location.origin+'/#pair='+encodeURIComponent(code);}
 function qrSvg(text){
   try{
     const qr=qrcode(0,'M');qr.addData(text);qr.make();
@@ -1762,6 +1767,18 @@ async function createInvite(wsId){
   '<button type="button" class="btn ghost" data-copy="'+esc(data.token||'')+'">کپی کد</button>'+
   '<button type="button" class="btn ghost" data-action="close-dialog">بستن</button></div>');
 }
+async function showInvitations(wsId){
+  const room=wsById(wsId);
+  const {status,data}=await api('/workspace/invitations?workspaceId='+encodeURIComponent(wsId));
+  if(status!==200){toast('دریافت دعوت‌ها ناموفق بود؛ شاید مدیر این فضا نیستید.');return;}
+  const list=data.invitations||[];
+  openDialog(closeX+'<h2>دعوت‌های فعال «'+esc(room.name)+'»</h2>'+
+  '<p class="small muted">هر دعوت یک‌بارمصرف است. دعوتی را که دیگر لازم نیست لغو کنید تا لینک و کدش بی‌اعتبار شود.</p>'+
+  (list.length?list.map(inv=>'<div class="set-row"><span class="grow"><b>دعوت فعال</b><br><span class="small muted">ساخته‌شده: '+esc(new Date(inv.createdAt).toLocaleDateString('fa-IR'))+' · انقضا: '+esc(new Date(inv.expiresAt).toLocaleDateString('fa-IR'))+'</span></span>'+
+    '<button type="button" class="btn danger-ghost sm" data-revoke-invite="'+esc(inv.id)+'" data-ws="'+esc(wsId)+'">لغو دعوت</button></div>').join('')
+    :'<p class="small muted">دعوت فعالی وجود ندارد.</p>')+
+  '<div class="dialog-actions"><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>');
+}
 function resetInMemorySession(){
   stopLiveUpdates();
   authEpoch+=1;
@@ -1776,6 +1793,8 @@ function resetInMemorySession(){
   PENDING_DELETED=emptyDeleted();
   ui.detailId=null;ui.room=null;ui.calVisible={};
   closeDetail();
+  authDialogLocked=false;
+  closeDialog(true);
 }
 async function doLogout(){
   const hadUser=CURRENT_USER?.id;
@@ -1790,16 +1809,26 @@ async function doLogout(){
   render();
   showAuth(true,true);
 }
+let LANDING=null;
 function landingParams(){
+  if(LANDING)return LANDING;
   try{
+    // Fragment first (never sent to server/logs); query kept only for
+    // backward compatibility with previously shared links.
+    const h=new URLSearchParams(location.hash.replace(/^#\/?/,''));
     const q=new URLSearchParams(location.search);
-    return {invite:q.get('invite')||'',pair:q.get('pair')||''};
-  }catch(e){return {invite:'',pair:''};}
+    LANDING={invite:h.get('invite')||q.get('invite')||'',pair:h.get('pair')||q.get('pair')||''};
+  }catch(e){LANDING={invite:'',pair:''};}
+  // Clear token/code from the URL immediately, whatever the auth state.
+  try{history.replaceState(null,'',location.pathname);}catch(e){}
+  return LANDING;
 }
 function clearLandingParams(){
+  LANDING={invite:'',pair:''};
   try{history.replaceState(null,'',location.pathname);}catch(e){}
 }
 function showAuth(bootstrapped,force){
+  authDialogLocked=true;
   const landing=landingParams();
   const form=bootstrapped
     ? '<h2>'+(landing.invite?'دعوت به کارنامه':landing.pair?'افزودن این دستگاه':'ورود به کارنامه')+'</h2><p class="small muted">'+(landing.invite?'شما به یک فضای کاری دعوت شده‌اید؛ فقط نام نمایشی‌تان را وارد کنید.':landing.pair?'این دستگاه به حساب شما اضافه می‌شود؛ نام نمایشی را تأیید کنید.':'با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.')+'</p><form id="authForm"><label class="f">نام نمایشی<input name="displayName" required autocomplete="name"></label><label class="f">کد دعوت<input name="token" dir="ltr" value="'+esc(landing.invite)+'"></label><label class="f">یا کد جفت‌سازی (۸ نویسه)<input name="pairCode" dir="ltr" maxlength="8" value="'+esc(landing.pair)+'"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ورود</button></div></form>'
@@ -1815,7 +1844,8 @@ function showAuth(bootstrapped,force){
     resetInMemorySession();
     CSRF=res.data.csrfToken||null;
     clearLandingParams();
-    closeDialog();
+    authDialogLocked=false;
+    closeDialog(true);
     await loadState();
   });
 }
@@ -1865,6 +1895,13 @@ document.addEventListener('change',e=>{
 document.addEventListener('click',async e=>{
   const rev=e.target.closest('[data-revoke-device]');
   if(rev){await api('/workspace/devices/'+encodeURIComponent(rev.dataset.revokeDevice),{method:'DELETE'});showDevices();return;}
+  const revInv=e.target.closest('[data-revoke-invite]');
+  if(revInv){
+    const {status}=await api('/workspace/invitations/'+encodeURIComponent(revInv.dataset.revokeInvite),{method:'DELETE'});
+    if(status===200){toast('دعوت لغو شد.');showInvitations(revInv.dataset.ws);}
+    else toast('لغو دعوت ناموفق بود.');
+    return;
+  }
   if(e.target.closest('[data-action="pair-device"]')){
     const {status,data}=await api('/workspace/devices/pair',{method:'POST',body:JSON.stringify({deviceName:'دستگاه جدید'})});
     if(status<300){
@@ -1883,6 +1920,7 @@ document.addEventListener('click',async e=>{
   if(e.target.closest('[data-action="close-dialog"]'))closeDialog();
 });
 
+landingParams();
 render();
 loadState();
 if('serviceWorker' in navigator){

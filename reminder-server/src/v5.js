@@ -245,10 +245,15 @@ function cleanId(value, error = 'invalid_id') {
   throw bad(error);
 }
 const mapClientId = (scope, clientId) => `v5:${scope}:${encodeURIComponent(clientId)}`;
+const isScopedV5Id = (scope, id) => typeof id === 'string' && id.startsWith(`v5:${scope}:`);
 function serverIdFor(scope, clientId) {
   if (!clientId) return randomUUID();
-  if (UUID_RE.test(clientId) || SAFE_V5_ID_RE.test(clientId)) return clientId;
-  if (clientId.startsWith('v5:')) throw bad('invalid_id');
+  if (UUID_RE.test(clientId)) return clientId;
+  // A deterministic v5: id is honored only inside its own scope. A foreign
+  // v5: id (e.g. pre-created to squat another user's deterministic id) is
+  // remapped into the caller's scope, so it can never occupy or collide
+  // with the victim's id.
+  if (isScopedV5Id(scope, clientId) && SAFE_V5_ID_RE.test(clientId)) return clientId;
   return mapClientId(scope, clientId);
 }
 
@@ -811,7 +816,14 @@ export function createV5Handler({db}) {
   // ---- entity input normalization ------------------------------------------
   function findExisting(table, clientId, scopes = []) {
     if (!clientId) return null;
-    const candidates = [clientId, ...scopes.map(scope => mapClientId(scope, clientId))];
+    // Foreign deterministic ids never resolve to the raw row: only the
+    // caller's own scoped mapping is considered (see serverIdFor).
+    const rawAllowed = !clientId.startsWith('v5:')
+      || scopes.some(scope => isScopedV5Id(scope, clientId));
+    const candidates = [
+      ...(rawAllowed ? [clientId] : []),
+      ...scopes.map(scope => mapClientId(scope, clientId)),
+    ];
     for (const id of candidates) {
       const row = get(`SELECT * FROM ${table} WHERE id = ?`, id);
       if (row) return row;
@@ -940,7 +952,7 @@ export function createV5Handler({db}) {
       archived,
     };
   }
-  function upsertTeam(op, ws, input, user) {
+  function upsertTeam(op, ws, input, user, {sync = false} = {}) {
     if (!input || typeof input !== 'object') throw bad('invalid_team');
     if (ws.kind === 'personal') throw bad('teams_require_shared_workspace');
     const name = cleanName(input.name, 'invalid_team_name');
@@ -949,7 +961,10 @@ export function createV5Handler({db}) {
     if (team && team.workspace_id !== ws.id) throw forbidden('unauthorized_workspace');
     const canManageTeam = t => Boolean(t) && (isWsOwner(ws, user.id) || t.created_by === user.id);
     if (team && team.deleted_at) {
-      if (!canManageTeam(team)) throw forbidden('unauthorized_team');
+      if (!canManageTeam(team)) {
+        if (sync) return team; // stale copy of a deleted team: ignore
+        throw forbidden('unauthorized_team');
+      }
       team = null; // resurrect below under a fresh check
     }
     const now = nowMs();
@@ -959,7 +974,10 @@ export function createV5Handler({db}) {
       const clash = get('SELECT * FROM workspace_teams WHERE id = ?', id);
       if (clash && clash.workspace_id !== ws.id) throw forbidden('unauthorized_workspace');
       if (clash) {
-        if (!canManageTeam(clash)) throw forbidden('unauthorized_team');
+        if (!canManageTeam(clash)) {
+          if (sync) return clash;
+          throw forbidden('unauthorized_team');
+        }
         run('UPDATE workspace_teams SET name = ?, deleted_at = NULL WHERE id = ?', name, id);
         team = get('SELECT * FROM workspace_teams WHERE id = ?', id);
       } else {
@@ -970,10 +988,14 @@ export function createV5Handler({db}) {
       created = true;
       markChanged(op, ws);
     } else if (team.name !== name) {
-      if (!canManageTeam(team)) throw forbidden('unauthorized_team');
-      run('UPDATE workspace_teams SET name = ? WHERE id = ?', name, team.id);
-      team = {...team, name};
-      markChanged(op, ws);
+      if (!canManageTeam(team)) {
+        if (!sync) throw forbidden('unauthorized_team');
+        // stale member copy: keep server name, ignore silently
+      } else {
+        run('UPDATE workspace_teams SET name = ? WHERE id = ?', name, team.id);
+        team = {...team, name};
+        markChanged(op, ws);
+      }
     }
     // Membership replacement only by workspace owner / team creator (or on
     // creation); other members' sync payloads cannot reshuffle teams.
@@ -996,7 +1018,10 @@ export function createV5Handler({db}) {
       const current = new Set(all('SELECT user_id FROM workspace_team_members WHERE team_id = ?', team.id).map(r => r.user_id));
       const same = current.size === wanted.size && [...wanted].every(id => current.has(id));
       if (!same) {
-        if (!created && !canManageTeam(team)) throw forbidden('unauthorized_team');
+        if (!created && !canManageTeam(team)) {
+          if (!sync) throw forbidden('unauthorized_team');
+          return team; // stale member copy: keep server membership
+        }
         run('DELETE FROM workspace_team_members WHERE team_id = ?', team.id);
         for (const id of wanted) {
           run('INSERT INTO workspace_team_members (team_id, user_id) VALUES (?, ?)', team.id, id);
@@ -1041,7 +1066,8 @@ export function createV5Handler({db}) {
         const clientId = cleanId(entry.id);
         const wantsPersonal = entry.shared === false || entry.kind === 'personal'
           || clientId === 'personal' || clientId === 'me' || clientId === 'private';
-        let ws = clientId ? workspaceById(clientId) : null;
+        let ws = clientId && (!clientId.startsWith('v5:') || isScopedV5Id(`ws:${user.id}`, clientId))
+          ? workspaceById(clientId) : null;
         if (ws) {
           if (!canAccess(ws, user.id)) throw forbidden('unauthorized_workspace');
           if (wantsPersonal && ws.id !== personal.id) throw forbidden('unauthorized_workspace');
@@ -1091,10 +1117,10 @@ export function createV5Handler({db}) {
       };
 
       // Teams (nested + top-level)
-      for (const {ws, team} of nestedTeams) upsertTeam(op, ws, team, user);
+      for (const {ws, team} of nestedTeams) upsertTeam(op, ws, team, user, {sync: true});
       for (const team of arrays.teams) {
         if (!team || typeof team !== 'object') throw bad('invalid_team');
-        upsertTeam(op, resolveWs(team.ws ?? team.workspaceId), team, user);
+        upsertTeam(op, resolveWs(team.ws ?? team.workspaceId), team, user, {sync: true});
       }
 
       // Projects
@@ -1139,15 +1165,16 @@ export function createV5Handler({db}) {
             // Tombstone wins: stale sync copies never resurrect soft-deleted projects
             // unless explicit restore: true is passed by an authorized owner/creator.
             if (entry.restore !== true) continue;
-            if (!canManageProject) throw forbidden('unauthorized_project');
+            if (!canManageProject) continue;
             run('UPDATE projects SET deleted_at = NULL WHERE id = ?', project.id);
             project = {...project, deleted_at: null};
             markChanged(op, ws);
             updateRow(op, 'projects', project, fields, {ws});
-          } else if (wantsChange) {
-            if (!canManageProject) throw forbidden('unauthorized_project');
+          } else if (wantsChange && canManageProject) {
             updateRow(op, 'projects', project, fields, {ws});
           }
+          // Unauthorized/stale project changes in sync are ignored silently
+          // (server values win) instead of failing the whole sync.
         }
       }
 

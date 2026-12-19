@@ -147,26 +147,28 @@ test('Phase 3.1 A3: authorization consistency between granular and /api/v5/sync 
     });
     assert.equal(bEcho.status, 200);
 
-    // Member B attempting to rename owner's team via sync is rejected (403)
+    // Member B attempting to rename owner's team via sync is ignored (200, server name kept)
     const bRenameTeam = await req(srv.baseUrl, '/api/v5/sync', {
       method: 'POST', cookie: B.cookie, csrf: B.csrf,
       body: {state: {teams: [{id: teamId, name: 'HijackedTeam', ws: A.wsId}]}},
     });
-    assert.equal(bRenameTeam.status, 403);
+    assert.equal(bRenameTeam.status, 200);
+    assert.equal(bRenameTeam.data.state.workspaces.find(w => w.id === A.wsId).teams[0].name, 'CoreTeam');
 
-    // Member B attempting to alter owner's team members via sync is rejected (403)
+    // Member B attempting to alter owner's team members via sync is ignored (200)
     const bEditMembers = await req(srv.baseUrl, '/api/v5/sync', {
       method: 'POST', cookie: B.cookie, csrf: B.csrf,
       body: {state: {teams: [{id: teamId, name: 'CoreTeam', ws: A.wsId, members: [B.id]}]}},
     });
-    assert.equal(bEditMembers.status, 403);
+    assert.equal(bEditMembers.status, 200);
 
-    // Member B attempting to rename/archive owner's project via sync is rejected (403)
+    // Member B attempting to rename/archive owner's project via sync is ignored (200, server name kept)
     const bRenameProj = await req(srv.baseUrl, '/api/v5/sync', {
       method: 'POST', cookie: B.cookie, csrf: B.csrf,
       body: {state: {projects: [{id: projId, name: 'HijackedProj', ws: A.wsId}]}},
     });
-    assert.equal(bRenameProj.status, 403);
+    assert.equal(bRenameProj.status, 200);
+    assert.equal(bRenameProj.data.state.projects.find(p => p.id === projId).name, 'OwnerProj');
   } finally {
     await srv.close();
     db.close();

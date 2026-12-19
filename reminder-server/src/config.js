@@ -18,5 +18,7 @@ export function loadConfig(env = process.env) {
     bootstrapRateLimit: Number(env.BOOTSTRAP_RATE_LIMIT || 20),
     inviteRateLimit: Number(env.INVITE_RATE_LIMIT || 30),
     pairRateLimit: Number(env.PAIR_RATE_LIMIT || 100),
+    scheduleRateLimit: Number(env.SCHEDULE_RATE_LIMIT || 120),
+    scheduleMaxRows: Number(env.SCHEDULE_MAX_ROWS || 10000),
   };
 }

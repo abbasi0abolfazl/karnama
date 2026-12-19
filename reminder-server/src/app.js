@@ -9,6 +9,7 @@ import {
   bootstrapOwner,
   createInvitation,
   revokeInvitation,
+  listInvitations,
   redeemInvitation,
   authenticateSession,
   verifyCsrf,
@@ -239,9 +240,13 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
         const res = createInvitation(db, { workspaceId: parsed.data?.workspaceId || user.workspaceId, actorUserId: user.id, expiresInMs: parsed.data?.expiresInMs });
         return reply(res.status, res.error ? { error: res.error } : { invitation: res.invitation, token: res.token });
       }
+      if (path === '/workspace/invitations' && request.method === 'GET') {
+        const res = listInvitations(db, { workspaceId: url.searchParams.get('workspaceId') || '', actorUserId: user.id });
+        return reply(res.status, res.error ? { error: res.error } : { invitations: res.invitations });
+      }
       const invDel = /^\/workspace\/invitations\/([^/]+)$/.exec(path);
       if (invDel && request.method === 'DELETE') {
-        const res = revokeInvitation(db, { workspaceId: user.workspaceId, actorUserId: user.id, invitationId: decodeURIComponent(invDel[1]) });
+        const res = revokeInvitation(db, { actorUserId: user.id, invitationId: decodeURIComponent(invDel[1]) });
         return reply(res.status, res.error ? { error: res.error } : { ok: true });
       }
       if (path === '/workspace/devices' && request.method === 'GET') {
@@ -295,11 +300,21 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
         return reply(200);
       }
       if (request.method === 'PUT') {
+        const rl = allowAuthAttempt('schedule', request, config.scheduleRateLimit || 120);
+        if (!rl.ok) return reply(429, {error: 'rate_limited', retryAfter: rl.retryAfter});
         const parsed = await readJsonBody(request);
         if (!parsed.ok) return reply(parsed.status);
         const {subscription, times} = parsed.data || {};
         if (!validSubscription(subscription) || !Array.isArray(times) || times.length > 256 || !times.every(Number.isSafeInteger)) {
           return reply(400);
+        }
+        // Bound unauthenticated row creation: expired rows are cleaned
+        // opportunistically and total credentials are capped.
+        db.prepare('DELETE FROM personal_reminders WHERE expires_at <= ?').run(Date.now());
+        const exists = db.prepare('SELECT 1 FROM personal_reminders WHERE token_hash = ?').get(tokenHash);
+        if (!exists) {
+          const total = db.prepare('SELECT COUNT(*) AS n FROM personal_reminders').get().n;
+          if (total >= (config.scheduleMaxRows || 10000)) return reply(429, {error: 'schedule_capacity'});
         }
         saveReminderSchedule(db, tokenHash, subscription, times);
         return reply(200, scheduleStatus(db,tokenHash));
