@@ -10,6 +10,7 @@ import {
   createInvitation,
   revokeInvitation,
   listInvitations,
+  invitationInfo,
   redeemInvitation,
   authenticateSession,
   verifyCsrf,
@@ -53,7 +54,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
   const push = createTeamPush(db,config,pushImpl);
   const notify = (d,type,to) => push([to],{type,id:d.id,batchId:d.batchId,fromName:d.fromName,toName:d.toName,title:d.title,teamName:d.teamName}).catch(()=>{});
   const calendar = createCalendarService({db,config,fetchImpl});
-  const v5Handler = createV5Handler({db});
+  const v5Handler = createV5Handler({db, sseHeartbeatMs: config.sseHeartbeatMs});
   const aiRateLimits = new Map();
   const authRateLimits = new Map();
   const isTrustedProxyAddr = addr => {
@@ -190,6 +191,15 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       if (res.error) return reply(res.status, { error: res.error });
       response.setHeader('Set-Cookie', sessionCookieHeader(res.sessionToken, { secure: isHttps }));
       return reply(201, { workspace: res.workspace, user: res.user, device: res.device, csrfToken: res.csrfToken });
+    }
+    if (path === '/workspace/invitations/info' && request.method === 'POST') {
+      const rl = allowAuthAttempt('invite-info', request, config.inviteRateLimit || 30);
+      if (!rl.ok) { response.setHeader('Retry-After', String(rl.retryAfter)); return reply(429, { error: 'rate_limited' }); }
+      const parsed = await readJsonBody(request, 4096);
+      if (!parsed.ok) return reply(parsed.status, { error: parsed.error });
+      const res = invitationInfo(db, { token: parsed.data?.token || '' });
+      return reply(res.status, res.error ? { error: res.error }
+        : { workspaceName: res.workspaceName, inviterName: res.inviterName, expiresAt: res.expiresAt });
     }
     if (path === '/workspace/invitations/redeem' && request.method === 'POST') {
       const rl = allowAuthAttempt('invite', request, config.inviteRateLimit || 30);

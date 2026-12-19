@@ -763,19 +763,26 @@ function dateOptions(val){
 }
 function teamOptions(wsId,val){
   const w=wsById(wsId);
-  return '<option value="">انتخاب تیم…</option>'+(w.teams||[]).map(t=>
+  return '<option value="">بدون تیم</option>'+(w.teams||[]).map(t=>
     '<option value="'+esc(t.id)+'"'+(t.id===val?' selected':'')+'>'+esc(t.name)+'</option>').join('');
+}
+function memberOption(name,val){
+  const myName=CURRENT_USER?.displayName||'من';
+  const isMe=(name==='من'||name===myName);
+  const v=isMe?'me':name;
+  return '<option value="'+esc(v)+'"'+(v===val?' selected':'')+'>'+esc(isMe?name+' (خودم)':name)+'</option>';
 }
 function assigneeOptions(wsId,teamId,val){
   const team=teamById(wsId,teamId);
-  if(!team)return '<option value="">ابتدا تیم را انتخاب کنید</option>';
-  const myName=CURRENT_USER?.displayName||'من';
-  return '<option value="team"'+(val==='team'?' selected':'')+'>کل تیم «'+esc(team.name)+'»</option>'+
-    team.members.map(name=>{
-      const isMe=(name==='من'||name===myName);
-      const v=isMe?'me':name;
-      return '<option value="'+esc(v)+'"'+(v===val?' selected':'')+'>'+esc(isMe?name+' (خودم)':name)+'</option>';
-    }).join('');
+  if(team){
+    return '<option value="team"'+(val==='team'?' selected':'')+'>کل تیم «'+esc(team.name)+'»</option>'+
+      (team.memberNames||team.members||[]).map(name=>memberOption(name,val)).join('');
+  }
+  // No team: assign directly to any workspace member.
+  const w=wsById(wsId);
+  const names=(w.members||[]).map(m=>m.name).filter(Boolean);
+  if(!names.length)names.push(CURRENT_USER?.displayName||'من');
+  return names.map(name=>memberOption(name,val)).join('');
 }
 function projectOptions(wsId,val){
   return '<option value="">بدون پروژه</option>'+DB.projects.filter(pr=>pr.ws===wsId).map(pr=>
@@ -839,9 +846,8 @@ function destLabelText(){
   const w=wsById(tfVal('#tf-ws')||'personal');
   if(!w.shared)return 'برای خودم';
   const team=teamById(w.id,tfVal('#tf-teamId'));
-  if(!team)return w.name+' · انتخاب تیم…';
-  const a=tfVal('#tf-assignee')||'team';
-  return w.name+' · '+team.name+' · '+assigneeLabel(a);
+  const a=tfVal('#tf-assignee')||'me';
+  return w.name+(team?' · '+team.name:'')+' · '+assigneeLabel(a);
 }
 function projectPickerHTML(wsId,val){
   const ps=DB.projects.filter(pr=>pr.ws===wsId);
@@ -856,16 +862,18 @@ function updateDestUI(){
     b.setAttribute('aria-selected',String(b.dataset.value===w.id)));
   const sec=$('#tf-shared-sec');if(sec)sec.hidden=!w.shared;
   const warn=$('#tf-shared-note');
-  if(warn)warn.innerHTML=w.shared?'<div class="shared-notice" style="margin:2px 0 4px">'+ic('eye','sm')+'<span>این کار در فضای مشترک «'+esc(w.name)+'» ثبت می‌شود و اعضای تیم می‌توانند عنوان و مهلتش را ببینند. برنامه‌ریزی خصوصی شما هرگز به اشتراک گذاشته نمی‌شود.</span></div>':'';
+  if(warn)warn.innerHTML=w.shared?'<div class="shared-notice" style="margin:2px 0 4px">'+ic('eye','sm')+'<span>این کار در فضای مشترک «'+esc(w.name)+'» ثبت می‌شود و اعضای این فضا می‌توانند عنوان و مهلتش را ببینند. برنامه‌ریزی خصوصی شما هرگز به اشتراک گذاشته نمی‌شود.</span></div>':'';
   /* refresh teams and assignees for the selected workspace */
   const teamSel=$('#tf-team-sel'),asgSel=$('#tf-assignee-sel');
   let curTeam=tfVal('#tf-teamId');
   if(w.shared){
-    if(curTeam&&!teamById(w.id,curTeam)){curTeam='';setTf('#tf-teamId','');setTf('#tf-assignee','team');}
+    if(curTeam&&!teamById(w.id,curTeam)){curTeam='';setTf('#tf-teamId','');if(tfVal('#tf-assignee')==='team')setTf('#tf-assignee','me');}
+    if(!curTeam&&tfVal('#tf-assignee')==='team')setTf('#tf-assignee','me');
     if(teamSel){teamSel.innerHTML=teamOptions(w.id,curTeam);teamSel.value=curTeam;}
     if(asgSel){
-      asgSel.innerHTML=assigneeOptions(w.id,curTeam,tfVal('#tf-assignee')||'team');
-      asgSel.disabled=!curTeam;
+      asgSel.innerHTML=assigneeOptions(w.id,curTeam,tfVal('#tf-assignee')||'me');
+      asgSel.disabled=false;
+      if(asgSel.value)setTf('#tf-assignee',asgSel.value);
     }
   }else{
     setTf('#tf-teamId','');setTf('#tf-assignee','me');
@@ -897,8 +905,8 @@ function taskFormHTML(t,isEdit){
   const proj=(t.project&&projById(t.project)&&projById(t.project).ws===t.ws)?t.project:'';
   const recBase=(t.recurrence||'').startsWith('روزهای انتخابی')?'روزهای انتخابی':(t.recurrence||'');
   const team=t.teamId?teamById(t.ws,t.teamId):null;
-  const assignee=dest.shared?(t.assignee||'team'):'me';
-  const destText=dest.shared?(dest.name+(team?' · '+team.name+' · '+assigneeLabel(assignee):' · انتخاب تیم…')):'برای خودم';
+  const assignee=dest.shared?((t.assignee&&t.assignee!=='team')||team?t.assignee||'me':'me'):'me';
+  const destText=dest.shared?(dest.name+(team?' · '+team.name:'')+' · '+assigneeLabel(assignee)):'برای خودم';
   const opt=(kind,val,label,sel,sub)=>'<button type="button" class="opt" role="option" aria-selected="'+!!sel+'" data-action="tf-opt" data-kind="'+kind+'" data-value="'+esc(val)+'">'+label+(sub?' <span class="sub">'+sub+'</span>':'')+'</button>';
   const sharedWorkspaces=DB.workspaces.filter(w=>w.shared);
   const pWsId=personalWsId();
@@ -946,8 +954,8 @@ function taskFormHTML(t,isEdit){
         opt('dest',pWsId,'برای خودم',!dest.shared,'شخصی · خصوصی')+
         sharedWorkspaces.map(sw=>opt('dest',sw.id,esc(sw.name),dest.id===sw.id,'فضای مشترک')).join('')+
         '<div class="picker-sec" id="tf-shared-sec" '+(dest.shared?'':'hidden')+'>'+
-          '<div><label class="f" for="tf-team-sel">تیم *</label><select id="tf-team-sel">'+teamOptions(dest.shared?t.ws:(sharedWorkspaces[0]?sharedWorkspaces[0].id:pWsId),t.teamId)+'</select></div>'+
-          '<div><label class="f" for="tf-assignee-sel">مسئول انجام</label><select id="tf-assignee-sel" '+(t.teamId?'':'disabled')+'>'+assigneeOptions(dest.shared?t.ws:(sharedWorkspaces[0]?sharedWorkspaces[0].id:pWsId),t.teamId,assignee)+'</select></div>'+
+          '<div><label class="f" for="tf-assignee-sel">مسئول انجام</label><select id="tf-assignee-sel">'+assigneeOptions(dest.shared?t.ws:(sharedWorkspaces[0]?sharedWorkspaces[0].id:pWsId),t.teamId,assignee)+'</select></div>'+
+          '<div><label class="f" for="tf-team-sel">تیم (اختیاری)</label><select id="tf-team-sel">'+teamOptions(dest.shared?t.ws:(sharedWorkspaces[0]?sharedWorkspaces[0].id:pWsId),t.teamId)+'</select></div>'+
           '<div id="tf-shared-note"></div>'+
         '</div>'+
       '</div>'+
@@ -995,9 +1003,14 @@ function openTaskForm(existing,prefillWs,opts){
   if(teamSel)teamSel.addEventListener('change',e=>{
     setTf('#tf-teamId',e.target.value);
     if(asgSel){
-      asgSel.innerHTML=assigneeOptions(tfVal('#tf-ws'),e.target.value,'team');
-      asgSel.disabled=!e.target.value;
-      setTf('#tf-assignee',e.target.value?'team':'me');
+      const prev=tfVal('#tf-assignee');
+      asgSel.innerHTML=assigneeOptions(tfVal('#tf-ws'),e.target.value,prev);
+      asgSel.disabled=false;
+      // Keep a still-valid member selection; otherwise default to the
+      // whole team when a team is chosen, or to me without a team.
+      const valid=[...asgSel.options].some(o=>o.value===prev&&prev!=='team');
+      setTf('#tf-assignee',valid?prev:(e.target.value?'team':'me'));
+      asgSel.value=tfVal('#tf-assignee');
     }
     updateDestUI();
   });
@@ -1013,14 +1026,8 @@ function openTaskForm(existing,prefillWs,opts){
     if(!title){toast('عنوان کار را بنویسید یا با صدا بگویید.');$('#tf-title').focus();return;}
     const ws=String(fd.get('ws'));
     const shared=wsById(ws).shared;
-    const teamId=shared?String(fd.get('teamId')||''):null;
-    if(shared&&!teamId){
-      toast('برای کار مشترک، ابتدا تیم را انتخاب کنید.');
-      togglePicker('dest',true);
-      const ts=$('#tf-team-sel');if(ts)ts.focus();
-      return;
-    }
-    const assignee=shared?String(fd.get('assignee')||'team'):'me';
+    const teamId=shared?(String(fd.get('teamId')||'')||null):null;
+    const assignee=shared?String(fd.get('assignee')||'me'):'me';
     const dateVal=String(fd.get('quickDate')||'')||null;
     const plannedSel=String(fd.get('planned')||'')||null;
     let recurrence=String(fd.get('recurrence')||'');
@@ -1043,7 +1050,7 @@ function openTaskForm(existing,prefillWs,opts){
       const team=teamId?teamById(ws,teamId):null;
       toast(assignee==='team'?'کار به کل تیم «'+(team?team.name:'')+'» واگذار شد.':
         assignee!=='me'?'کار به '+assignee+' واگذار شد.':
-        shared?'کار در تیم «'+(team?team.name:'')+'» ثبت شد.':'کار به‌صورت خصوصی ثبت شد.',
+        shared?(team?'کار در تیم «'+team.name+'» ثبت شد.':'کار در فضای مشترک ثبت شد.'):'کار به‌صورت خصوصی ثبت شد.',
         ()=>{DB.tasks=DB.tasks.filter(x=>x.id!==nt.id);trackDelete('tasks',nt.id);save();render();});
     }
   });
@@ -1712,21 +1719,41 @@ async function pullState(){
 // A slow 60s check remains only as a safety net if the stream drops
 // silently (proxy timeout, sleep/wake), plus focus/visibility pulls.
 let eventSource=null;
+let lastSseEventAt=0;
+let sseWatchdog=null;
 function startLiveUpdates(){
   if(eventSource||!CURRENT_USER?.id||typeof EventSource==='undefined')return;
   try{
     eventSource=new EventSource('/api/v5/events');
-    eventSource.addEventListener('version',e=>{
+    lastSseEventAt=Date.now();
+    const onEvent=e=>{
+      lastSseEventAt=Date.now();
       try{
         const v=JSON.parse(e.data).version;
         if(v>SYNC_VERSION)pullState();
       }catch(err){}
-    });
-    eventSource.onerror=()=>{/* browser reconnects automatically */};
+    };
+    eventSource.addEventListener('version',onEvent);
+    eventSource.addEventListener('ping',onEvent);
+    eventSource.onerror=()=>{/* watchdog below handles silent death */};
+    if(!sseWatchdog){
+      // If a proxy silently buffers/kills the stream, no event (not even
+      // the 20s ping) arrives: pull once and force a fresh connection.
+      sseWatchdog=setInterval(()=>{
+        if(!CURRENT_USER?.id||document.visibilityState!=='visible')return;
+        if(Date.now()-lastSseEventAt>45000){
+          lastSseEventAt=Date.now();
+          pullState();
+          stopLiveUpdates();
+          startLiveUpdates();
+        }
+      },15000);
+    }
   }catch(e){eventSource=null;}
 }
 function stopLiveUpdates(){
   if(eventSource){try{eventSource.close();}catch(e){} eventSource=null;}
+  if(sseWatchdog){clearInterval(sseWatchdog);sseWatchdog=null;}
 }
 setInterval(pullState,60000);
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')pullState();});
@@ -1830,17 +1857,59 @@ function clearLandingParams(){
 function showAuth(bootstrapped,force){
   authDialogLocked=true;
   const landing=landingParams();
-  const form=bootstrapped
-    ? '<h2>'+(landing.invite?'دعوت به کارنامه':landing.pair?'افزودن این دستگاه':'ورود به کارنامه')+'</h2><p class="small muted">'+(landing.invite?'شما به یک فضای کاری دعوت شده‌اید؛ فقط نام نمایشی‌تان را وارد کنید.':landing.pair?'این دستگاه به حساب شما اضافه می‌شود؛ نام نمایشی را تأیید کنید.':'با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.')+'</p><form id="authForm"><label class="f">نام نمایشی<input name="displayName" required autocomplete="name"></label><label class="f">کد دعوت<input name="token" dir="ltr" value="'+esc(landing.invite)+'"></label><label class="f">یا کد جفت‌سازی (۸ نویسه)<input name="pairCode" dir="ltr" maxlength="8" value="'+esc(landing.pair)+'"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ورود</button></div></form>'
-    : '<h2>راه‌اندازی کارنامه</h2><p class="small muted">حساب مالک را بسازید. فقط فضای شخصی خصوصی شما ساخته می‌شود؛ فضای مشترک را هر وقت خواستید خودتان می‌سازید. رمز راه‌اندازی در فایل محیط سرور شما تعریف شده است.</p><form id="authForm"><label class="f">نام شما<input name="displayName" required autocomplete="name"></label><label class="f">رمز راه‌اندازی<input name="bootstrapSecret" type="password" required dir="ltr"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ساخت حساب مالک</button></div></form>';
+  let form;
+  if(bootstrapped&&landing.invite){
+    // Dedicated invite screen: only the display name is asked; the token
+    // stays hidden and workspace details are fetched for recognition.
+    form='<h2>دعوت به فضای کاری</h2>'+
+      '<p class="small muted" id="inviteInfo">در حال بررسی دعوت…</p>'+
+      '<form id="authForm"><input type="hidden" name="token" value="'+esc(landing.invite)+'">'+
+      '<label class="f">نام نمایشی شما<input name="displayName" required autocomplete="name" placeholder="مثلاً: سارا محمدی"></label>'+
+      '<p class="small" id="authErr" role="alert"></p>'+
+      '<div class="dialog-actions"><button class="btn primary" type="submit" id="inviteSubmit">پیوستن به فضا</button></div></form>';
+  }else if(bootstrapped&&landing.pair){
+    form='<h2>افزودن این دستگاه</h2>'+
+      '<p class="small muted">این دستگاه به حساب کارنامهٔ شما اضافه می‌شود.</p>'+
+      '<form id="authForm"><input type="hidden" name="pairCode" value="'+esc(landing.pair)+'">'+
+      '<label class="f">نام نمایشی شما<input name="displayName" required autocomplete="name"></label>'+
+      '<p class="small" id="authErr" role="alert"></p>'+
+      '<div class="dialog-actions"><button class="btn primary" type="submit">افزودن این دستگاه</button></div></form>';
+  }else if(bootstrapped){
+    form='<h2>ورود به کارنامه</h2><p class="small muted">با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.</p><form id="authForm"><label class="f">نام نمایشی<input name="displayName" required autocomplete="name"></label><label class="f">کد دعوت<input name="token" dir="ltr"></label><label class="f">یا کد جفت‌سازی (۸ نویسه)<input name="pairCode" dir="ltr" maxlength="8"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ورود</button></div></form>';
+  }else{
+    form='<h2>راه‌اندازی کارنامه</h2><p class="small muted">حساب مالک را بسازید. فقط فضای شخصی خصوصی شما ساخته می‌شود؛ فضای مشترک را هر وقت خواستید خودتان می‌سازید. رمز راه‌اندازی در فایل محیط سرور شما تعریف شده است.</p><form id="authForm"><label class="f">نام شما<input name="displayName" required autocomplete="name"></label><label class="f">رمز راه‌اندازی<input name="bootstrapSecret" type="password" required dir="ltr"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ساخت حساب مالک</button></div></form>';
+  }
   openDialog(form);
+  if(bootstrapped&&landing.invite){
+    api('/workspace/invitations/info',{method:'POST',body:JSON.stringify({token:landing.invite})})
+      .then(({status,data})=>{
+        const info=document.getElementById('inviteInfo');
+        const btn=document.getElementById('inviteSubmit');
+        if(!info)return;
+        if(status===200&&data.workspaceName){
+          info.textContent='شما به فضای کاری «'+data.workspaceName+'» دعوت شده‌اید'+
+            (data.inviterName?' (دعوت از طرف '+data.inviterName+')':'')+
+            '. فقط نام نمایشی‌تان را وارد کنید.';
+        }else if(status===429){
+          info.textContent='تلاش‌های زیادی انجام شده است؛ چند دقیقه بعد دوباره لینک را باز کنید.';
+          if(btn)btn.disabled=true;
+        }else{
+          info.textContent='این لینک دعوت معتبر نیست یا منقضی و لغو شده است. از دعوت‌کننده لینک تازه بخواهید.';
+          if(btn)btn.disabled=true;
+        }
+      })
+      .catch(()=>{
+        const info=document.getElementById('inviteInfo');
+        if(info)info.textContent='شما به یک فضای کاری دعوت شده‌اید؛ فقط نام نمایشی‌تان را وارد کنید.';
+      });
+  }
   document.getElementById('authForm').addEventListener('submit',async e=>{
     e.preventDefault();const fd=new FormData(e.target);const err=document.getElementById('authErr');
     let res;
     if(!bootstrapped)res=await api('/workspace/bootstrap',{method:'POST',body:JSON.stringify({displayName:fd.get('displayName'),bootstrapSecret:fd.get('bootstrapSecret'),deviceName:navigator.userAgent.slice(0,60)})});
     else if(fd.get('pairCode'))res=await api('/workspace/devices/pair/redeem',{method:'POST',body:JSON.stringify({code:String(fd.get('pairCode')).trim().toUpperCase(),deviceName:navigator.userAgent.slice(0,60)})});
     else res=await api('/workspace/invitations/redeem',{method:'POST',body:JSON.stringify({token:String(fd.get('token')||'').trim(),displayName:fd.get('displayName'),deviceName:navigator.userAgent.slice(0,60)})});
-    if(res.status>=300){err.textContent=res.data&&res.data.error==='already_bootstrapped'?'حساب مالک قبلاً ساخته شده است؛ با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.':res.data&&res.data.error==='legacy_migration_required'?'حساب قبلی در سرور وجود دارد و راه‌اندازی دوباره ممکن نیست؛ با مدیر سرور تماس بگیرید.':'ورود ناموفق بود؛ کد یا رمز را بررسی کنید.';return;}
+    if(res.status>=300){err.textContent=res.data&&res.data.error==='already_bootstrapped'?'حساب مالک قبلاً ساخته شده است؛ با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.':res.data&&res.data.error==='legacy_migration_required'?'حساب قبلی در سرور وجود دارد و راه‌اندازی دوباره ممکن نیست؛ با مدیر سرور تماس بگیرید.':landing.invite?'پیوستن ناموفق بود؛ این دعوت معتبر نیست یا منقضی شده است.':landing.pair?'افزودن دستگاه ناموفق بود؛ کد جفت‌سازی منقضی شده است، از دستگاه اصلی کد تازه بگیرید.':'ورود ناموفق بود؛ کد یا رمز را بررسی کنید.';return;}
     resetInMemorySession();
     CSRF=res.data.csrfToken||null;
     clearLandingParams();

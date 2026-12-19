@@ -213,6 +213,29 @@ export function revokeInvitation(db, { actorUserId, invitationId }) {
   return { status: 200, ok: true };
 }
 
+export function invitationInfo(db, { token }) {
+  // Possession of the token is the credential; reveals only what the
+  // invitee needs to recognize the invitation. Never consumes it.
+  const now = Date.now();
+  const inv = db.prepare(
+    `SELECT i.expires_at, i.redeemed_at, i.revoked_at,
+            w.name AS workspace_name, u.display_name AS inviter_name
+     FROM workspace_invitations i
+     JOIN workspaces w ON w.id = i.workspace_id
+     LEFT JOIN users u ON u.id = i.created_by
+     WHERE i.token_hash = ?`
+  ).get(hashToken(token));
+  if (!inv || inv.revoked_at || inv.redeemed_at || inv.expires_at <= now) {
+    return { status: 404, error: 'invalid_or_expired_invitation' };
+  }
+  return {
+    status: 200,
+    workspaceName: inv.workspace_name,
+    inviterName: inv.inviter_name || null,
+    expiresAt: inv.expires_at,
+  };
+}
+
 export function redeemInvitation(db, { token, displayName, deviceName = 'مرورگر جدید' }) {
   const name = String(displayName || '').trim();
   if (!name) return { status: 400, error: 'display_name_required' };

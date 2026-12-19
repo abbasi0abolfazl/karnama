@@ -272,7 +272,7 @@ async function readJsonBody(request, ctx) {
   try { return JSON.parse(text); } catch { throw bad('invalid_json'); }
 }
 
-export function createV5Handler({db}) {
+export function createV5Handler({db, sseHeartbeatMs = 20000}) {
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
@@ -720,7 +720,7 @@ export function createV5Handler({db}) {
   }
   // Returns {assigneeId, assigneeName}. Unresolved names are kept as
   // assignee_name (delegated to someone outside the workspace).
-  function resolveAssignee(input, ws, user, existing = null) {
+  function resolveAssignee(input, ws, user, existing = null, teamId = null) {
     const hasId = has(input, 'assigneeId') && input.assigneeId !== undefined;
     const hasName = has(input, 'assignee') && input.assignee !== undefined;
     if (!hasId && !hasName) {
@@ -740,8 +740,20 @@ export function createV5Handler({db}) {
     if (name === 'me' || name === (user.display_name ?? user.displayName)) {
       return {assigneeId: user.id, assigneeName: null, changed: true};
     }
+    if (name === 'team') {
+      // Whole-team assignment requires an actual team; direct member
+      // assignment does not.
+      if (!teamId) throw bad('invalid_assignee');
+      return {assigneeId: null, assigneeName: 'team', changed: true};
+    }
     const member = members.find(m => m.name === name);
     if (member) return {assigneeId: member.id, assigneeName: null, changed: true};
+    if (existing && existing.assignee_name === name) {
+      // Stale sync copy of an already-stored assignee (e.g. member since
+      // removed): keep server value instead of failing the whole sync.
+      return {assigneeId: existing.assignee_id, assigneeName: existing.assignee_name, changed: false};
+    }
+    if (ws.kind === 'shared') throw bad('invalid_assignee');
     return {assigneeId: null, assigneeName: name, changed: true};
   }
   function resolveBlockRef(ref, user) {
@@ -843,7 +855,7 @@ export function createV5Handler({db}) {
     if (has(input, 'teamId') || has(input, 'team')) {
       teamId = resolveTeam(input.teamId ?? input.team, ws)?.id ?? null;
     }
-    const assignee = resolveAssignee(input, ws, user, existing);
+    const assignee = resolveAssignee(input, ws, user, existing, teamId);
     const dueDate = has(input, 'due') || has(input, 'dueDate')
       ? cleanDate(input.due ?? input.dueDate, 'invalid_due_date')
       : (existing?.due_date ?? null);
@@ -1819,10 +1831,18 @@ export function createV5Handler({db}) {
           'X-Accel-Buffering': 'no',
         });
         set.add(response);
+        // Padding comment flushes intermediate proxy buffers (e.g. a host
+        // reverse proxy in front of the docker nginx) so the first event
+        // is not held back; named ping events let the client watchdog
+        // detect a silently dead stream.
+        response.write(`: ${' '.repeat(3072)}\n\n`);
         response.write(`retry: 3000\nevent: version\ndata: ${JSON.stringify({version: syncVersion(user.id)})}\n\n`);
+        const heartbeatMs = Math.max(10, Number(sseHeartbeatMs) || 20000);
         const heartbeat = setInterval(() => {
-          try { response.write(': heartbeat\n\n'); } catch { clearInterval(heartbeat); }
-        }, 25000);
+          try {
+            response.write(`event: ping\ndata: ${JSON.stringify({version: syncVersion(user.id)})}\n\n`);
+          } catch { clearInterval(heartbeat); }
+        }, heartbeatMs);
         if (heartbeat.unref) heartbeat.unref();
         const cleanup = () => { clearInterval(heartbeat); set.delete(response); };
         request.on('close', cleanup);

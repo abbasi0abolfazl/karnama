@@ -254,3 +254,108 @@ test('SEC6: PUT /schedule rate-limited; expired cleanup without VAPID', async ()
     db.close();
   }
 });
+
+test('INVITE-INFO: valid/invalid/revoked/expired + rate limit, does not consume', async () => {
+  const db = openDatabase(':memory:');
+  const srv = await startTestServer(db);
+  try {
+    const owner = await bootstrap(srv, 'ابوالفضل');
+    const wsId = await sharedWs(srv, owner, 'تیم محصول');
+    const inv = await invite(srv, owner, wsId);
+    const info = await req(srv.baseUrl, '/workspace/invitations/info', {
+      method: 'POST', body: {token: inv.token},
+    });
+    assert.equal(info.status, 200, JSON.stringify(info.data));
+    assert.equal(info.data.workspaceName, 'تیم محصول');
+    assert.equal(info.data.inviterName, 'ابوالفضل');
+    assert.ok(info.data.expiresAt > Date.now());
+    // Info does not consume: redeem still works afterwards.
+    const bad = await req(srv.baseUrl, '/workspace/invitations/info', {
+      method: 'POST', body: {token: 'deadbeef'.repeat(6)},
+    });
+    assert.equal(bad.status, 404);
+    // Revoked -> generic 404.
+    const inv2 = await invite(srv, owner, wsId);
+    const list = await req(srv.baseUrl, `/workspace/invitations?workspaceId=${wsId}`, {
+      cookie: owner.cookie, csrfToken: owner.csrf,
+    });
+    const target = list.data.invitations.find(i => i.id === inv2.invitation.id);
+    assert.ok(target);
+    assert.equal((await req(srv.baseUrl, `/workspace/invitations/${target.id}`, {
+      method: 'DELETE', cookie: owner.cookie, csrfToken: owner.csrf,
+    })).status, 200);
+    assert.equal((await req(srv.baseUrl, '/workspace/invitations/info', {
+      method: 'POST', body: {token: inv2.token},
+    })).status, 404);
+    // Expired -> generic 404.
+    const inv3 = await invite(srv, owner, wsId);
+    db.prepare('UPDATE workspace_invitations SET expires_at = ? WHERE id = ?')
+      .run(Date.now() - 1000, inv3.invitation.id);
+    assert.equal((await req(srv.baseUrl, '/workspace/invitations/info', {
+      method: 'POST', body: {token: inv3.token},
+    })).status, 404);
+    // Original invitation still redeemable after info calls.
+    assert.equal((await redeem(srv, inv.token, 'سارا')).status, 201);
+  } finally {
+    await srv.close();
+    db.close();
+  }
+
+  const db2 = openDatabase(':memory:');
+  const srv2 = await startTestServer(db2, {INVITE_RATE_LIMIT: '3'});
+  try {
+    let last;
+    for (let i = 0; i < 5; i++) {
+      last = await req(srv2.baseUrl, '/workspace/invitations/info', {
+        method: 'POST', body: {token: 'x'.repeat(48)},
+      });
+    }
+    assert.equal(last.status, 429);
+  } finally {
+    await srv2.close();
+    db2.close();
+  }
+});
+
+test('DIRECT-ASSIGN: member assignment with no team; non-member rejected', async () => {
+  const db = openDatabase(':memory:');
+  const srv = await startTestServer(db);
+  try {
+    const owner = await bootstrap(srv, 'مالک');
+    const wsId = await sharedWs(srv, owner);
+    const inv = await invite(srv, owner, wsId);
+    const memberRes = await redeem(srv, inv.token, 'سارا');
+    assert.equal(memberRes.status, 201);
+    const member = {
+      cookie: memberRes.setCookie.split(';')[0],
+      csrf: memberRes.data.csrfToken,
+    };
+    // No teams exist in this workspace; direct assignment must work.
+    const created = await req(srv.baseUrl, '/api/v5/tasks', {
+      method: 'POST', cookie: owner.cookie, csrfToken: owner.csrf,
+      body: {title: 'کار مستقیم', ws: wsId, teamId: null, assignee: 'سارا'},
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.data));
+    assert.equal(created.data.task.teamId, null);
+    assert.equal(created.data.task.assignee, 'سارا');
+    // Member sees it in inbox.
+    const inbox = await req(srv.baseUrl, '/api/v5/tasks?scope=inbox', {cookie: member.cookie});
+    assert.equal(inbox.status, 200);
+    assert.ok(inbox.data.tasks.some(t => t.title === 'کار مستقیم'));
+    // Non-member assignee name is rejected in a shared workspace.
+    const bad = await req(srv.baseUrl, '/api/v5/tasks', {
+      method: 'POST', cookie: owner.cookie, csrfToken: owner.csrf,
+      body: {title: 'کار بد', ws: wsId, teamId: null, assignee: 'غریبه'},
+    });
+    assert.equal(bad.status, 400);
+    // Whole-team assignment without a team is rejected.
+    const badTeam = await req(srv.baseUrl, '/api/v5/tasks', {
+      method: 'POST', cookie: owner.cookie, csrfToken: owner.csrf,
+      body: {title: 'کار تیمی بد', ws: wsId, teamId: null, assignee: 'team'},
+    });
+    assert.equal(badTeam.status, 400);
+  } finally {
+    await srv.close();
+    db.close();
+  }
+});

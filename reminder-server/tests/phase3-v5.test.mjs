@@ -14,7 +14,7 @@ const BOOT_SECRET = 'test-boot-secret-32-characters-minimum';
 function startTestServer(db) {
   const app = createApp({
     db,
-    config: loadConfig({APP_ORIGIN: 'http://localhost:8080', WORKSPACE_BOOTSTRAP_SECRET: BOOT_SECRET}),
+    config: loadConfig({APP_ORIGIN: 'http://localhost:8080', WORKSPACE_BOOTSTRAP_SECRET: BOOT_SECRET, SSE_HEARTBEAT_MS: '50'}),
   });
   const server = http.createServer(app);
   return new Promise(resolve => {
@@ -691,7 +691,9 @@ test('V5: SSE pushes new version after a committed change', async () => {
       return buf;
     };
     await readUntil('event: version');
+    assert.ok(buf.length > 3000, 'initial padding comment flushes proxy buffers');
     const initial = Number(/"version":(\d+)/.exec(buf)[1]);
+    await readUntil('event: ping');
     buf = '';
     const created = await req(srv.baseUrl, '/api/v5/tasks', {
       method: 'POST', cookie: owner.cookie, csrfToken: owner.csrf,
