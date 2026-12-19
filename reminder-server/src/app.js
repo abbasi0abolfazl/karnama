@@ -139,7 +139,6 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       const parsed = await readJsonBody(request, 8192);
       if (!parsed.ok) return reply(parsed.status, { error: parsed.error });
       const res = bootstrapOwner(db, {
-        workspaceName: parsed.data?.workspaceName,
         displayName: parsed.data?.displayName,
         deviceName: parsed.data?.deviceName,
         bootstrapSecret: config.bootstrapSecret || '',
@@ -192,7 +191,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       if (path === '/workspace/invitations' && request.method === 'POST') {
         const parsed = await readJsonBody(request, 4096);
         if (!parsed.ok) return reply(parsed.status, { error: parsed.error });
-        const res = createInvitation(db, { workspaceId: user.workspaceId, actorUserId: user.id, expiresInMs: parsed.data?.expiresInMs });
+        const res = createInvitation(db, { workspaceId: parsed.data?.workspaceId || user.workspaceId, actorUserId: user.id, expiresInMs: parsed.data?.expiresInMs });
         return reply(res.status, res.error ? { error: res.error } : { invitation: res.invitation, token: res.token });
       }
       const invDel = /^\/workspace\/invitations\/([^/]+)$/.exec(path);

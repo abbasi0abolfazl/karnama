@@ -48,14 +48,14 @@ test('Phase 2: owner bootstrap, public registration disable, invite, CSRF, pairi
     // 1. Invalid bootstrap secret rejected
     const badBoot = await req(srv.baseUrl, '/workspace/bootstrap', {
       method: 'POST',
-      body: { workspaceName: 'کارنامه', displayName: 'مالک', bootstrapSecret: 'wrong' },
+      body: { displayName: 'مالک', bootstrapSecret: 'wrong' },
     });
     assert.equal(badBoot.status, 403);
 
     // 2. Valid owner bootstrap succeeds and sets HttpOnly cookie
     const boot = await req(srv.baseUrl, '/workspace/bootstrap', {
       method: 'POST',
-      body: { workspaceName: 'کارنامه', displayName: 'مالک', deviceName: 'لپ‌تاپ', bootstrapSecret: 'test-boot-secret-32-characters-minimum' },
+      body: { displayName: 'مالک', deviceName: 'لپ‌تاپ', bootstrapSecret: 'test-boot-secret-32-characters-minimum' },
     });
     assert.equal(boot.status, 201);
     assert.equal(boot.data.user.role, 'owner');
@@ -93,12 +93,19 @@ test('Phase 2: owner bootstrap, public registration disable, invite, CSRF, pairi
     assert.equal((await req(srv.baseUrl,'/ai/parse-task',{method:'POST',cookie:ownerCookie,body:{text:'test'}})).status,403);
     assert.equal((await req(srv.baseUrl,'/workspace/status',{cookie:ownerCookie})).data.csrfToken,ownerCsrf);
     assert.equal((await req(srv.baseUrl,'/team/teams',{method:'POST',cookie:ownerCookie,csrfToken:ownerCsrf,body:{name:'Team'}})).status,201);
-    // 6. Owner creates invitation & member redeems it
+    // 6. Bootstrap created only the personal workspace; owner explicitly
+    // creates a shared workspace, then invites into it.
+    assert.equal(boot.data.workspace.kind, 'personal');
+    const sharedWs = await req(srv.baseUrl, '/api/v5/workspaces', {
+      method: 'POST', cookie: ownerCookie, csrfToken: ownerCsrf,
+      body: { name: 'کارنامه', color: '#B79CFF' },
+    });
+    assert.equal(sharedWs.status, 201);
     const inv = await req(srv.baseUrl, '/workspace/invitations', {
       method: 'POST',
       cookie: ownerCookie,
       csrfToken: ownerCsrf,
-      body: {},
+      body: { workspaceId: sharedWs.data.workspace.id },
     });
     assert.equal(inv.status, 201);
     assert.ok(inv.data.token);
@@ -125,7 +132,7 @@ test('Phase 2: owner bootstrap, public registration disable, invite, CSRF, pairi
       method: 'POST',
       cookie: memberCookie,
       csrfToken: memberCsrf,
-      body: {},
+      body: { workspaceId: sharedWs.data.workspace.id },
     });
     assert.equal(memberInv.status, 403);
 

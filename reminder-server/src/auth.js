@@ -75,7 +75,7 @@ function createDeviceAndSession(db, { userId, deviceName, now = Date.now() }) {
   return { deviceId, sessionId, sessionToken, csrfToken, expiresAt };
 }
 
-export function bootstrapOwner(db, { workspaceName = 'کارنامه خصوصی', displayName, deviceName = 'مرورگر اصلی', bootstrapSecret = '', providedSecret = '' }) {
+export function bootstrapOwner(db, { displayName, deviceName = 'مرورگر اصلی', bootstrapSecret = '', providedSecret = '' }) {
   const name = String(displayName || '').trim();
   if (!name) return { status: 400, error: 'display_name_required' };
   if (isWorkspaceBootstrapped(db)) return { status: 409, error: 'already_bootstrapped' };
@@ -102,21 +102,30 @@ export function bootstrapOwner(db, { workspaceName = 'کارنامه خصوصی'
       hashToken(randomBytes(32).toString('hex')),
       now
     );
-    db.prepare('INSERT INTO workspaces (id, name, owner_user_id, bootstrap_completed, created_at) VALUES (?, ?, ?, 1, ?)').run(
+    // Bootstrap creates only the owner's private personal workspace.
+    // A shared workspace is created later, only when the owner asks for one.
+    db.prepare('INSERT INTO workspaces (id, name, owner_user_id, bootstrap_completed, created_at, kind, color) VALUES (?, ?, ?, 1, ?, ?, ?)').run(
       workspaceId,
-      String(workspaceName || 'کارنامه خصوصی').trim() || 'کارنامه خصوصی',
+      'شخصی',
       userId,
-      now
+      now,
+      'personal',
+      '#C6F16D'
     );
     db.prepare(
       'INSERT INTO workspace_memberships (workspace_id, user_id, role, status, joined_at) VALUES (?, ?, ?, ?, ?)'
     ).run(workspaceId, userId, 'owner', 'active', now);
+    for (const [pname, pcolor] of [['دانشگاه', '#7c9eff'], ['تدریس', '#ffb86b'], ['تحقیق', '#8be0a4']]) {
+      db.prepare(
+        'INSERT INTO projects (id, workspace_id, name, color, archived, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?)'
+      ).run(randomUUID(), workspaceId, pname, pcolor, userId, now, now);
+    }
     const cred = createDeviceAndSession(db, { userId, deviceName: String(deviceName || 'مرورگر اصلی').trim(), now });
     audit(db, { workspaceId, actorUserId: userId, eventType: 'owner_bootstrap', targetId: userId, now });
     db.exec('COMMIT');
     return {
       status: 201,
-      workspace: { id: workspaceId, name: String(workspaceName || 'کارنامه خصوصی').trim() },
+      workspace: { id: workspaceId, name: 'شخصی', kind: 'personal' },
       user: { id: userId, displayName: name, role: 'owner' },
       device: { id: cred.deviceId, displayName: String(deviceName || 'مرورگر اصلی').trim() },
       sessionToken: cred.sessionToken,
@@ -130,12 +139,14 @@ export function bootstrapOwner(db, { workspaceName = 'کارنامه خصوصی'
 }
 
 export function createInvitation(db, { workspaceId, actorUserId, expiresInMs = DEFAULT_INVITE_TTL_MS }) {
+  const ws = db.prepare('SELECT id, kind, owner_user_id FROM workspaces WHERE id = ?').get(workspaceId);
+  if (!ws || ws.kind !== 'shared') return { status: 400, error: 'shared_workspace_required' };
   const member = db.prepare(
     'SELECT role, status FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?'
   ).get(workspaceId, actorUserId);
-  if (!member || member.status !== 'active' || member.role !== 'owner') {
-    return { status: 403, error: 'owner_required' };
-  }
+  const isOwner = ws.owner_user_id === actorUserId
+    || (member && member.status === 'active' && member.role === 'owner');
+  if (!isOwner) return { status: 403, error: 'owner_required' };
   const now = Date.now();
   const ttl = Math.max(60_000, Math.min(30 * 24 * 60 * 60 * 1000, Number(expiresInMs) || DEFAULT_INVITE_TTL_MS));
   const id = randomUUID();
@@ -328,12 +339,28 @@ export function revokeDevice(db, { actorUserId, actorRole, workspaceId, deviceId
 
 export function revokeMember(db, { actorUserId, workspaceId, targetUserId }) {
   if (actorUserId === targetUserId) return { status: 400, error: 'cannot_revoke_self' };
+  // Resolve the shared workspace: explicit id, else any shared workspace the
+  // actor owns where the target is an active member (the session workspace
+  // is the owner's personal workspace and has no other members).
+  let ws = db.prepare('SELECT id, kind, owner_user_id FROM workspaces WHERE id = ?').get(workspaceId);
+  const targetIn = id => db.prepare(
+    "SELECT 1 FROM workspace_memberships WHERE workspace_id = ? AND user_id = ? AND status = 'active'"
+  ).get(id, targetUserId);
+  if (!ws || ws.kind !== 'shared' || !targetIn(ws.id)) {
+    ws = db.prepare(
+      `SELECT w.id, w.kind, w.owner_user_id FROM workspaces w
+       JOIN workspace_memberships wm ON wm.workspace_id = w.id AND wm.user_id = ? AND wm.status = 'active'
+       WHERE w.kind = 'shared' AND w.owner_user_id = ? LIMIT 1`
+    ).get(targetUserId, actorUserId) || ws;
+  }
+  if (!ws) return { status: 404, error: 'member_not_found' };
+  workspaceId = ws.id;
   const actor = db.prepare(
     'SELECT role, status FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?'
   ).get(workspaceId, actorUserId);
-  if (!actor || actor.status !== 'active' || actor.role !== 'owner') {
-    return { status: 403, error: 'owner_required' };
-  }
+  const isOwner = ws.owner_user_id === actorUserId
+    || (actor && actor.status === 'active' && actor.role === 'owner');
+  if (!isOwner) return { status: 403, error: 'owner_required' };
   const now = Date.now();
   db.exec('BEGIN IMMEDIATE');
   try {

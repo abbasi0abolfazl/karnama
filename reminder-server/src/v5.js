@@ -1499,6 +1499,32 @@ export function createV5Handler({db}) {
       return {status: 201, data: {workspace: workspaceProjection(ws, user.id), version: syncVersion(user.id)}};
     });
   }
+  function deleteWorkspace(user, workspaceId) {
+    return tx(() => {
+      const ws = workspaceById(workspaceId);
+      if (!ws || !canAccess(ws, user.id)) throw forbidden('unauthorized_workspace');
+      if (ws.kind === 'personal') throw bad('personal_workspace_cannot_be_deleted');
+      if (!isWsOwner(ws, user.id)) throw forbidden('owner_required');
+      const counts = [
+        ['tasks', "SELECT COUNT(*) AS n FROM tasks WHERE workspace_id = ? AND deleted_at IS NULL"],
+        ['blocks', "SELECT COUNT(*) AS n FROM time_blocks WHERE workspace_id = ? AND deleted_at IS NULL"],
+        ['projects', "SELECT COUNT(*) AS n FROM projects WHERE workspace_id = ? AND deleted_at IS NULL"],
+        ['teams', "SELECT COUNT(*) AS n FROM workspace_teams WHERE workspace_id = ? AND deleted_at IS NULL"],
+      ].map(([k, sql]) => [k, get(sql, ws.id).n]);
+      const others = get(
+        "SELECT COUNT(*) AS n FROM workspace_memberships WHERE workspace_id = ? AND status = 'active' AND user_id != ?",
+        ws.id, user.id,
+      ).n;
+      if (others > 0 || counts.some(([, n]) => n > 0)) {
+        throw new HttpError(409, 'workspace_not_empty');
+      }
+      run('DELETE FROM workspace_invitations WHERE workspace_id = ?', ws.id);
+      run('DELETE FROM workspace_memberships WHERE workspace_id = ?', ws.id);
+      run('DELETE FROM workspaces WHERE id = ?', ws.id);
+      const op = newOp(user.id); markChanged(op); finishOp(op);
+      return {deleted: true, version: syncVersion(user.id)};
+    });
+  }
   function createTeam(user, workspaceId, body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_team');
     return tx(() => {
@@ -1691,6 +1717,11 @@ export function createV5Handler({db}) {
         if (method !== 'POST') { reply(405, {error: 'method_not_allowed'}); return true; }
         const result = createWorkspace(user, await readJsonBody(request, ctx));
         reply(result.status, result.data);
+        return true;
+      }
+      if (rest[0] === 'workspaces' && rest.length === 2) {
+        if (method !== 'DELETE') { reply(405, {error: 'method_not_allowed'}); return true; }
+        reply(200, deleteWorkspace(user, rest[1]));
         return true;
       }
       if (rest[0] === 'workspaces' && rest.length === 3 && rest[2] === 'teams') {

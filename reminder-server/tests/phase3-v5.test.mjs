@@ -43,7 +43,7 @@ async function req(baseUrl, pathName, {method = 'GET', body, cookie, csrfToken, 
 async function bootstrapOwner(srv, displayName = 'ابوالفضل') {
   const boot = await req(srv.baseUrl, '/workspace/bootstrap', {
     method: 'POST',
-    body: {workspaceName: 'فضای مشترک', displayName, deviceName: 'لپ‌تاپ', bootstrapSecret: BOOT_SECRET},
+    body: {displayName, deviceName: 'لپ‌تاپ', bootstrapSecret: BOOT_SECRET},
   });
   assert.equal(boot.status, 201, JSON.stringify(boot.data));
   return {
@@ -54,9 +54,20 @@ async function bootstrapOwner(srv, displayName = 'ابوالفضل') {
   };
 }
 
-async function inviteMember(srv, owner, displayName = 'سارا') {
+async function createSharedWorkspace(srv, owner, name = 'فضای مشترک') {
+  const created = await req(srv.baseUrl, '/api/v5/workspaces', {
+    method: 'POST', cookie: owner.cookie, csrfToken: owner.csrf,
+    body: {name, color: '#B79CFF'},
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  owner.sharedWorkspaceId = created.data.workspace.id;
+  return owner.sharedWorkspaceId;
+}
+
+async function inviteMember(srv, owner, displayName = 'سارا', workspaceId = owner.sharedWorkspaceId) {
+  if (!workspaceId) workspaceId = await createSharedWorkspace(srv, owner);
   const inv = await req(srv.baseUrl, '/workspace/invitations', {
-    method: 'POST', cookie: owner.cookie, csrfToken: owner.csrf, body: {},
+    method: 'POST', cookie: owner.cookie, csrfToken: owner.csrf, body: {workspaceId},
   });
   assert.equal(inv.status, 201, JSON.stringify(inv.data));
   const redeem = await req(srv.baseUrl, '/workspace/invitations/redeem', {
@@ -82,7 +93,24 @@ test('V5: personal provisioning, sync round-trip, privacy, authz, idempotency, g
   const srv = await startTestServer(db);
   try {
     const owner = await bootstrapOwner(srv);
-    const sharedWsId = owner.workspaceId;
+    // Bootstrap must NOT create a shared workspace: only the personal one.
+    const bootState = await req(srv.baseUrl, '/api/v5/state', {cookie: owner.cookie});
+    assert.equal(bootState.data.workspaces.length, 1);
+    assert.equal(bootState.data.workspaces[0].shared, false);
+    assert.equal(bootState.data.workspaces[0].id, owner.workspaceId);
+    // Inviting into the personal workspace is refused.
+    assert.equal((await req(srv.baseUrl, '/workspace/invitations', {
+      method: 'POST', cookie: owner.cookie, csrfToken: owner.csrf,
+      body: {workspaceId: owner.workspaceId},
+    })).status, 400);
+    // The owner explicitly creates the shared workspace.
+    const createdWs = await req(srv.baseUrl, '/api/v5/workspaces', {
+      method: 'POST', cookie: owner.cookie, csrfToken: owner.csrf,
+      body: {name: 'فضای مشترک', color: '#B79CFF'},
+    });
+    assert.equal(createdWs.status, 201, JSON.stringify(createdWs.data));
+    const sharedWsId = createdWs.data.workspace.id;
+    owner.sharedWorkspaceId = sharedWsId;
 
     // Unauthenticated + CSRF behaviour mirrors /workspace/* routes.
     assert.equal((await req(srv.baseUrl, '/api/v5/state')).status, 401);
@@ -102,8 +130,7 @@ test('V5: personal provisioning, sync round-trip, privacy, authz, idempotency, g
     );
     assert.ok(ownerState0.data.workspaces.some(w => w.id === sharedWsId && w.shared));
 
-    // Personal provisioning must not hijack the session workspace: invitations
-    // still target the shared bootstrap workspace.
+    // Invitations target the explicitly created shared workspace.
     const member = await inviteMember(srv, owner);
     assert.equal(member.invitationWorkspaceId, sharedWsId);
 
@@ -433,7 +460,7 @@ test('V5: sync deletions are explicit, soft, and authorized', async () => {
           tasks: [
             {id: 'keep', title: 'بماند', ws: personal.id, assignee: 'me'},
             {id: 'drop', title: 'حذف شود', ws: personal.id, assignee: 'me'},
-            {id: 'shared-drop', title: 'مشترک حذف', ws: owner.workspaceId, assignee: 'سارا'},
+            {id: 'shared-drop', title: 'مشترک حذف', ws: owner.sharedWorkspaceId, assignee: 'سارا'},
           ],
           habits: [{id: 'h-drop', name: 'عادت حذف', type: 'check', target: 1}],
         },
@@ -558,5 +585,28 @@ test('V5: migration 006 applies on a pre-V5 (005) database and preserves data', 
   } finally {
     db.close();
     fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('V5: owner can delete an empty shared workspace, never the personal one', async () => {
+  const db = openDatabase(':memory:');
+  const srv = await startTestServer(db);
+  try {
+    const owner = await bootstrapOwner(srv);
+    const sharedId = await createSharedWorkspace(srv, owner, 'موقت');
+    const del = await req(srv.baseUrl, `/api/v5/workspaces/${sharedId}`, {
+      method: 'DELETE', cookie: owner.cookie, csrfToken: owner.csrf,
+    });
+    assert.equal(del.status, 200, JSON.stringify(del.data));
+    const state = (await req(srv.baseUrl, '/api/v5/state', {cookie: owner.cookie})).data;
+    assert.equal(state.workspaces.length, 1);
+    assert.equal(state.workspaces[0].shared, false);
+    const delPersonal = await req(srv.baseUrl, `/api/v5/workspaces/${owner.workspaceId}`, {
+      method: 'DELETE', cookie: owner.cookie, csrfToken: owner.csrf,
+    });
+    assert.equal(delPersonal.status, 400);
+  } finally {
+    await srv.close();
+    db.close();
   }
 });
