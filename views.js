@@ -14,12 +14,12 @@ function taskCard(t,i,options={}){
   const statusClass=t.done?'box on':'box';
   const status=review
     ?`<span class="${statusClass}" role="img" aria-label="${t.done?'انجام‌شده':t.rep?'تکرارشونده':'انجام‌نشده'}">${mark}</span>`
-    :`<button class="${statusClass}" data-act="toggle" data-id="${t.id}" data-date="${t.key||t.date}">${mark}</button>`;
+    :`<button class="${statusClass}" data-act="toggle" data-id="${t.id}" data-date="${t.key||t.date}" aria-label="${t.done?'بازگرداندن کار':'انجام شد'}: ${esc(t.title)}" aria-pressed="${t.done?'true':'false'}">${mark}</button>`;
   const edit=review?'':` data-act="edit" data-id="${t.id}"`;
   const noteText=taskNoteText(t);
   return `<div class="task${review?' project-task':''}">
       ${status}
-      <div class="tmid"><div${edit}><div class="ttl${t.done&&!review?' done':''}">${esc(t.title)}${t.doseAll>1?` <span style="color:#8A8D95;font-weight:500">(نوبت ${fa(t.doseN)} از ${fa(t.doseAll)})</span>`:''}</div>${review?projectTaskDate(t):''}${noteText?`<div class="note${review?'':' task-note-toggle'}"${review?'':' data-act="toggleNote"'}>${esc(noteText)}</div>`:''}</div><div class="chips">${taskChips(t)}</div></div>
+      <div class="tmid"><div${edit}><div class="ttl${t.done&&!review?' done':''}">${esc(t.title)}${t.doseAll>1?` <span style="color:#A8AFBB;font-weight:500">(نوبت ${fa(t.doseN)} از ${fa(t.doseAll)})</span>`:''}</div>${review?projectTaskDate(t):''}${noteText?`<div class="note${review?'':' task-note-toggle'}"${review?'':' data-act="toggleNote"'}>${esc(noteText)}</div>`:''}</div><div class="chips">${taskChips(t)}</div></div>
       <span class="rank">${fa(String(i+1).padStart(2,'0'))}</span></div>`;
 }
 function spaceInstancesOn(date){return instOn(date,tasksInSpace())}
@@ -379,22 +379,35 @@ function advisorHome(overdue,list,doneN,today){
   return `<section class="coach-home"${transition}><div class="coach-orb"><svg viewBox="0 0 117 117" aria-hidden="true"><circle cx="25.8" cy="22.8" r="15.8"/><path d="M54 0L82 0L81.5 14L79.5 24L76.5 33L72.5 41L63 54L76 46.5L87 42.5L97 40.5L117 40L117 69L108 68.5L106.5 68L93 70.5L84 74.5L81 76.5L78 79.5L76 80.5L70.5 87L66.5 94L63.5 103L63 117L34 117L34.5 104L35.5 98L38.5 87L40.5 82L41.5 81L45.5 73L53 63L50 64.5L46 67.5L40 70.5L29 74.5L18 76.5L0 77L0 48L19 47.5L26 45.5L32 42.5L38 38.5L42.5 34L43.5 32L45.5 30L50.5 21L52.5 14Z"/><circle cx="91.2" cy="94.2" r="15.8"/></svg></div><h2 class="coach-question">قدم بعدی امروز</h2><p class="coach-date">${fa(WD[wdIndex(today)]+' '+jdate(today))}</p>${guide}${lateList}${proposal}${advisorFollowingList(today,list,overdue,x?.task||upcoming,passed)}<button class="home-add-task" data-act="addTask" data-id="0"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>افزودن کار</span></button></section>`;
 }
 
+function taskMatchesQuery(t,q){
+  if(!q)return true;
+  const project=[typeof taskProject==='function'?taskProject(t):'',t.meta?.delegated?.projectName||'',t.meta?.teamProject?.name||''].join(' ');
+  const hay=norm([t.title||'',t.note||'',project].join(' '));
+  return norm(q).split(' ').filter(Boolean).every(w=>hay.includes(w));
+}
 function tasksView(overdue,list,doneN,today){
   const modes=[['today','امروز'],['tomorrow','فردا'],['dates','تاریخ‌ها'],['done','انجام‌شده'],['all','همه']];
-  let h=`<div class="tasks-head"><div><span>مدیریت</span><h2>همه کارها</h2></div><button data-act="backup" data-id="0">پشتیبان</button></div><div class="task-modes">${modes.map(x=>`<button class="${S.taskMode===x[0]?'on':''}" data-act="taskMode" data-v="${x[0]}" data-id="0">${x[1]}</button>`).join('')}</div>`;
+  const q=(S.taskQuery||'').trim();
+  let h=`<div class="tasks-head"><div><span>مدیریت</span><h2>همه کارها</h2></div><button data-act="backup" data-id="0">پشتیبان</button></div><div class="task-modes">${modes.map(x=>`<button class="${S.taskMode===x[0]?'on':''}" data-act="taskMode" data-v="${x[0]}" data-id="0">${x[1]}</button>`).join('')}</div>`
+    +`<div class="task-search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="task-search" type="search" autocomplete="off" placeholder="جست‌وجوی کارها…" aria-label="جست‌وجوی کارها" value="${esc(S.taskQuery||'')}"></div>`;
+  const noMatch='<div class="empty">کاری با این جست‌وجو پیدا نشد.</div>';
+  if(q&&(S.taskMode==='tomorrow'||S.taskMode==='dates')){
+    const found=tasksInSpace().filter(t=>taskMatchesQuery(t,q)).sort((a,b)=>Number(a.done)-Number(b.done)||a.date.localeCompare(b.date)||bySlot(a,b));
+    return h+`<div class="list">${found.length?found.map((task,index)=>`<div class="tasks-overdue-note">${fa(jdate(task.date))}</div>${taskCard(task,index)}`).join(''):noMatch}</div>`;
+  }
   if(S.taskMode==='tomorrow')return h+tomorrowView();
   if(S.taskMode==='dates')return h+monthView();
   if(S.taskMode==='all'){
-    const tasks=tasksInSpace().sort((a,b)=>Number(a.done)-Number(b.done)||a.date.localeCompare(b.date)||bySlot(a,b));
-    return h+`<div class="list">${tasks.length?tasks.map((task,index)=>`<div class="tasks-overdue-note">${fa(jdate(task.date))}</div>${taskCard(task,index)}`).join(''):'<div class="empty">هنوز کاری در این فضا ثبت نشده است.</div>'}</div>`;
+    const tasks=tasksInSpace().filter(t=>taskMatchesQuery(t,q)).sort((a,b)=>Number(a.done)-Number(b.done)||a.date.localeCompare(b.date)||bySlot(a,b));
+    return h+`<div class="list">${tasks.length?tasks.map((task,index)=>`<div class="tasks-overdue-note">${fa(jdate(task.date))}</div>${taskCard(task,index)}`).join(''):(q?noMatch:'<div class="empty">هنوز کاری در این فضا ثبت نشده است.</div>')}</div>`;
   }
   if(S.taskMode==='done'){
-    const done=tasksInSpace().filter(t=>!t.rep&&t.done).sort((a,b)=>b.date.localeCompare(a.date));
-    return h+`<div class="list">${done.length?done.map((t,i)=>taskCard(Object.assign({},t,{done:true,key:t.date}),i)).join(''):'<div class="empty">هنوز کار انجام‌شده‌ای برای نمایش نیست.</div>'}</div>`;
+    const done=tasksInSpace().filter(t=>!t.rep&&t.done&&taskMatchesQuery(t,q)).sort((a,b)=>b.date.localeCompare(a.date));
+    return h+`<div class="list">${done.length?done.map((t,i)=>taskCard(Object.assign({},t,{done:true,key:t.date}),i)).join(''):(q?noMatch:'<div class="empty">هنوز کار انجام‌شده‌ای برای نمایش نیست.</div>')}</div>`;
   }
-  const sorted=[...list].sort(bySlot);if(overdue.length)h+=`<div class="tasks-overdue-note">${fa(overdue.length)} کار عقب‌افتاده هم پایین فهرست امروز دیده می‌شود.</div>`;
-  const combined=[...sorted,...overdue.filter(t=>!sorted.some(x=>x.id===t.id))];
-  return h+`<div class="list">${combined.length?combined.map((t,i)=>taskCard(t,i)).join(''):'<div class="empty">امروز کاری ثبت نشده.</div>'}</div>`;
+  const sorted=[...list].sort(bySlot);if(overdue.length&&!q)h+=`<div class="tasks-overdue-note">${fa(overdue.length)} کار عقب‌افتاده هم پایین فهرست امروز دیده می‌شود.</div>`;
+  const combined=[...sorted,...overdue.filter(t=>!sorted.some(x=>x.id===t.id))].filter(t=>taskMatchesQuery(t,q));
+  return h+`<div class="list">${combined.length?combined.map((t,i)=>taskCard(t,i)).join(''):(q?noMatch:'<div class="empty">امروز کاری ثبت نشده.</div>')}</div>`;
 }
 
 function todayView(overdue,list,doneN,today){
@@ -444,7 +457,6 @@ function todayView(overdue,list,doneN,today){
     lh+=taskCard(t,i);
   });
   h+=`<div class="list">${lh||'<div class="empty">امروز کاری ثبت نشده. با دکمه‌ی + شروع کن.</div>'}</div>`;
-  h+=studyToday(today);
   return h;
 }
 
@@ -2424,13 +2436,22 @@ document.getElementById('sh-del').onclick=()=>{
   const id=S.edit;S.edit=null;closeSheet();removeWithUndo(id);
 };
 
+document.addEventListener('input',e=>{
+  if(!e.target||e.target.id!=='task-search')return;
+  S.taskQuery=e.target.value;
+  const pos=e.target.selectionStart;
+  render();
+  const el=document.getElementById('task-search');
+  if(el){el.focus();try{el.setSelectionRange(pos,pos)}catch(_){}}
+});
 document.querySelectorAll('nav button[data-tab]').forEach(b=>b.onclick=()=>{S.tab=+b.dataset.tab;if(S.tab===7&&!S.taskMode)S.taskMode='today';if(S.tab===3){S.month=TODAY();S.day=TODAY()}if(S.tab===4)S.cat=null;if(typeof ensureTeamSync==='function')ensureTeamSync().catch(()=>{});render()});
 
 
 const sideMenu=document.getElementById('side-menu'),menuBtn=document.getElementById('menu-btn');
 function openMenu(){sideMenu.classList.add('show');sideMenu.setAttribute('aria-hidden','false');menuBtn.setAttribute('aria-expanded','true');document.body.classList.add('menu-open')}
-function closeMenu(){sideMenu.classList.remove('show');sideMenu.setAttribute('aria-hidden','true');menuBtn.setAttribute('aria-expanded','false');document.body.classList.remove('menu-open')}
+function closeMenu(){sideMenu.classList.remove('show');sideMenu.setAttribute('aria-hidden',window.matchMedia&&matchMedia('(min-width:1024px)').matches?'false':'true');menuBtn.setAttribute('aria-expanded','false');document.body.classList.remove('menu-open')}
 menuBtn.onclick=openMenu;
+if(window.matchMedia){const desktopMenu=matchMedia('(min-width:1024px)');const syncMenuAria=()=>{if(desktopMenu.matches)sideMenu.setAttribute('aria-hidden','false')};if(desktopMenu.addEventListener)desktopMenu.addEventListener('change',syncMenuAria);syncMenuAria()}
 document.getElementById('menu-close').onclick=closeMenu;
 sideMenu.querySelector('.side-scrim').onclick=closeMenu;
 document.getElementById('menu-advisor').onclick=()=>{S.tab=0;closeMenu();if(typeof ensureTeamSync==='function')ensureTeamSync().catch(()=>{});render()};

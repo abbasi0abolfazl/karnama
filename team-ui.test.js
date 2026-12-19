@@ -979,7 +979,7 @@ test('advisorHome picks delegated inbox task, answers چرا؟, guards priority 
   // 1b. Regular untimed task in پیشنهاد الآن shows ویرایش button opening #ov
   h.eval(`
     TEAM.inbox = [];
-    S.tasks = [{ id: 501, title: 'تماس با مشتری', note: 'تماس با مشتری', c: 0, p: 0, s: 1, date: '${today}', time: null, done: false, rep: null, meta: { domain: 'work' } }];
+    S.tasks = [{ id: 501, title: 'نوشتن گزارش', note: 'نوشتن گزارش', c: 1, p: 0, s: slotOfTime(String(new Date().getHours()).padStart(2, '0') + ':00'), date: '${today}', time: null, done: false, rep: null, meta: { domain: 'work' } }];
     save(); render();
   `);
   const untimedHtml = h.doc.getElementById('view').innerHTML;
@@ -1983,7 +1983,12 @@ test('follow-up retry creates round 2 for tomorrow (1-click) and round 3 for cus
   assert.match(pick.textContent, /پیگیری نوبت ۳/);
   const quickBtns = pick.querySelectorAll('[data-fup-day]');
   assert.equal(quickBtns.length, 0, 'should not show فردا quick tab above calendar');
-  const dayCell = pick.querySelector(`[data-fup-cal="${day3}"]`);
+  let dayCell = pick.querySelector(`[data-fup-cal="${day3}"]`);
+  if (!dayCell) {
+    // Near a Jalali month boundary day3 falls in the next month; navigate there first.
+    pick.querySelectorAll('[data-fup-month]')[1].click();
+    dayCell = pick.querySelector(`[data-fup-cal="${day3}"]`);
+  }
   assert.ok(dayCell, 'calendar should contain day3 cell');
   dayCell.click();
   pick.querySelector('#followup-time').value = '15:30';

@@ -886,7 +886,7 @@ test('ensureTeamSync skips fetch when lastSync is within maxAgeMs and syncs when
   assert.equal(fetchCount, 4);
 });
 
-test('sw.js uses karnama-v120 cache and handles team-joined + delegation-in-progress push payloads + team-sync broadcast', async () => {
+test('sw.js uses karnama-v121 cache and handles team-joined + delegation-in-progress push payloads + team-sync broadcast', async () => {
   const handlers = {};
   const notifications = [];
   const posted = [];
@@ -917,10 +917,10 @@ test('sw.js uses karnama-v120 cache and handles team-joined + delegation-in-prog
   });
   vm.runInContext(fs.readFileSync('sw.js', 'utf8'), context);
 
-  assert.equal(vm.runInContext('C', context), 'karnama-v120');
+  assert.equal(vm.runInContext('C', context), 'karnama-v121');
   const files = JSON.parse(vm.runInContext('JSON.stringify(FILES)', context));
-  assert.ok(files.some(f => f === './team.js?v=120'));
-  assert.equal(files.some(f => f.includes('v=119')), false);
+  assert.ok(files.some(f => f === './team.js?v=121'));
+  assert.equal(files.some(f => f.includes('v=120')), false);
 
   let completion;
   handlers.push({
