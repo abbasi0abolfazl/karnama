@@ -610,3 +610,31 @@ test('V5: owner can delete an empty shared workspace, never the personal one', a
     db.close();
   }
 });
+
+test('V5: bootstrap state survives flag loss; bootstrap workspace cannot be deleted', async () => {
+  const db = openDatabase(':memory:');
+  const srv = await startTestServer(db);
+  try {
+    const owner = await bootstrapOwner(srv);
+    const sharedId = await createSharedWorkspace(srv, owner, 'اولیه');
+    // Simulate a pre-personal-bootstrap install: flag on the shared ws.
+    db.prepare('UPDATE workspaces SET bootstrap_completed = 1 WHERE id = ?').run(sharedId);
+    db.prepare('UPDATE workspaces SET bootstrap_completed = 0 WHERE id = ?').run(owner.workspaceId);
+    const del = await req(srv.baseUrl, `/api/v5/workspaces/${sharedId}`, {
+      method: 'DELETE', cookie: owner.cookie, csrfToken: owner.csrf,
+    });
+    assert.equal(del.status, 409);
+    // Even if the flag row vanished, existing users keep bootstrap closed.
+    db.prepare('UPDATE workspaces SET bootstrap_completed = 0').run();
+    const status = await req(srv.baseUrl, '/workspace/status', {cookie: owner.cookie});
+    assert.equal(status.data.bootstrapped, true);
+    const again = await req(srv.baseUrl, '/workspace/bootstrap', {
+      method: 'POST',
+      body: {displayName: 'دوم', bootstrapSecret: BOOT_SECRET},
+    });
+    assert.equal(again.status, 409);
+  } finally {
+    await srv.close();
+    db.close();
+  }
+});

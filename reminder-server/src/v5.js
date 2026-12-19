@@ -1576,6 +1576,7 @@ export function createV5Handler({db}) {
       const ws = workspaceById(workspaceId);
       if (!ws || !canAccess(ws, user.id)) throw forbidden('unauthorized_workspace');
       if (ws.kind === 'personal') throw bad('personal_workspace_cannot_be_deleted');
+      if (ws.bootstrap_completed) throw new HttpError(409, 'bootstrap_workspace_cannot_be_deleted');
       if (!isWsOwner(ws, user.id)) throw forbidden('owner_required');
       const counts = [
         ['tasks', "SELECT COUNT(*) AS n FROM tasks WHERE workspace_id = ? AND deleted_at IS NULL"],

@@ -1723,7 +1723,7 @@ function showAuth(bootstrapped,force){
     if(!bootstrapped)res=await api('/workspace/bootstrap',{method:'POST',body:JSON.stringify({displayName:fd.get('displayName'),bootstrapSecret:fd.get('bootstrapSecret'),deviceName:navigator.userAgent.slice(0,60)})});
     else if(fd.get('pairCode'))res=await api('/workspace/devices/pair/redeem',{method:'POST',body:JSON.stringify({code:String(fd.get('pairCode')).trim().toUpperCase(),deviceName:navigator.userAgent.slice(0,60)})});
     else res=await api('/workspace/invitations/redeem',{method:'POST',body:JSON.stringify({token:String(fd.get('token')||'').trim(),displayName:fd.get('displayName'),deviceName:navigator.userAgent.slice(0,60)})});
-    if(res.status>=300){err.textContent='ورود ناموفق بود؛ کد یا رمز را بررسی کنید.';return;}
+    if(res.status>=300){err.textContent=res.data&&res.data.error==='already_bootstrapped'?'حساب مالک قبلاً ساخته شده است؛ با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.':res.data&&res.data.error==='legacy_migration_required'?'حساب قبلی در سرور وجود دارد و راه‌اندازی دوباره ممکن نیست؛ با مدیر سرور تماس بگیرید.':'ورود ناموفق بود؛ کد یا رمز را بررسی کنید.';return;}
     resetInMemorySession();
     CSRF=res.data.csrfToken||null;
     closeDialog();

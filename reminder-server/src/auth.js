@@ -52,7 +52,15 @@ function audit(db, { workspaceId = null, actorUserId = null, eventType, targetId
 }
 
 export function isWorkspaceBootstrapped(db) {
-  const row = db.prepare('SELECT id FROM workspaces WHERE bootstrap_completed = 1 LIMIT 1').get();
+  // Bootstrapped if the flag workspace exists OR any workspace account/device exists (legacy team/auth users alone do not count).
+  // The flag alone is fragile: deleting the original bootstrap workspace
+  // (pre-personal-bootstrap installs) must not reopen owner bootstrap
+  // while accounts remain.
+  const row = db.prepare(
+    'SELECT id FROM workspaces WHERE bootstrap_completed = 1 LIMIT 1'
+  ).get()
+    || db.prepare('SELECT id FROM devices LIMIT 1').get()
+    || db.prepare('SELECT workspace_id AS id FROM workspace_memberships LIMIT 1').get();
   return Boolean(row);
 }
 
