@@ -41,7 +41,7 @@ async function req(baseUrl, pathName, {method = 'GET', body, cookie, csrf, heade
 async function setupTwoDevices(srv) {
   const boot = await req(srv.baseUrl, '/workspace/bootstrap', {
     method: 'POST',
-    body: {workspaceName: 'RC Sync WS', displayName: 'Owner', deviceName: 'Dev1', bootstrapSecret: BOOT_SECRET},
+    body: {displayName: 'Owner', deviceName: 'Dev1', bootstrapSecret: BOOT_SECRET},
   });
   assert.equal(boot.status, 201);
   const dev1 = {cookie: boot.setCookie.split(';')[0], csrf: boot.data.csrfToken, userId: boot.data.user.id, wsId: boot.data.workspace.id};

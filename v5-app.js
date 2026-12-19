@@ -643,19 +643,22 @@ function viewWorkspace(){
   const head='<div class="page-head"><div><h1>فضاهای کاری</h1><div class="sub">فضای شخصی خانهٔ خصوصی شماست؛ فضای مشترک با اعضا به اشتراک گذاشته می‌شود و تیم‌ها داخل همان فضا تعریف می‌شوند.</div></div></div>'+
     '<div class="toolbar"><div class="segmented" role="tablist" aria-label="انتخاب فضای کاری">'+DB.workspaces.map(w=>
       '<button type="button" role="tab" aria-selected="'+(ui.room===w.id)+'" class="'+(ui.room===w.id?'active':'')+'" data-action="room" data-id="'+esc(w.id)+'"><span class="dot" style="background:'+safeColor(w.color)+'"></span>'+esc(w.name)+(w.shared?' · مشترک':' · خصوصی')+'</button>').join('')+'</div>'+
-    '<button type="button" class="btn primary" data-action="new-task-room">'+ic('plus','sm')+'کار جدید در این فضا</button></div>';
+    '<button type="button" class="btn primary" data-action="new-task-room">'+ic('plus','sm')+'کار جدید در این فضا</button>'+
+    '<button type="button" class="btn ghost" data-action="new-workspace">'+ic('plus','sm')+'فضای کاری جدید</button></div>';
   const projectsSec='<section aria-label="پروژه‌های این فضا"><div class="sec-head"><h2 class="sec">'+ic('folder')+'پروژه‌های این فضا</h2></div>'+
     (roomProjects.length?'<div class="proj-grid">'+roomProjects.map(projCard).join('')+'</div>'
       :'<div class="card">'+emptyState('در این فضا پروژه‌ای نیست','','','')+'</div>')+'</section>';
   if(!room.shared){
     return head+
-    '<div class="room-banner" style="background:rgba(198,241,109,.07);border-color:rgba(198,241,109,.4)">'+ic('lock')+'<div><b>فضای شخصی — خصوصی</b><div class="small" style="color:var(--muted)">این فضا با کسی به اشتراک گذاشته نشده و تیمی ندارد. دانشگاه، تدریس و تحقیق پروژه‌های همین فضای شخصی‌اند؛ مقصد کار همیشه یک فضاست و پروژه فقط برچسب دسته‌بندی داخل آن فضاست.</div></div></div>'+
+    '<div class="room-banner" style="background:rgba(198,241,109,.07);border-color:rgba(198,241,109,.4)">'+ic('lock')+'<div><b>فضای شخصی — خصوصی</b><div class="small" style="color:var(--muted)">این فضا با کسی به اشتراک گذاشته نشده و تیمی ندارد. تا وقتی خودتان با دکمهٔ «فضای کاری جدید» فضای مشترکی نسازید، هیچ فضای مشترکی وجود ندارد. دانشگاه، تدریس و تحقیق پروژه‌های همین فضای شخصی‌اند؛ مقصد کار همیشه یک فضاست و پروژه فقط برچسب دسته‌بندی داخل آن فضاست.</div></div></div>'+
     projectsSec+
     '<section aria-label="کارهای شخصی" style="margin-top:22px"><div class="sec-head"><h2 class="sec">کارهای این فضا</h2></div><div class="card" style="padding:8px 14px">'+
     (roomTasks.length?roomTasks.map(t=>taskRow(t)).join(''):emptyState('هنوز کار شخصی‌ای نیست','اولین کارتان را ثبت کنید.','کار جدید','new-task-room'))+'</div></section>';
   }
   return head+
-    '<div class="room-banner">'+ic('users')+'<div><b>نمای مشترک — «'+esc(room.name)+'»</b><div class="small" style="color:var(--muted)">این فضا با اعضا به اشتراک گذاشته شده؛ تیم‌ها داخل همین فضا تعریف می‌شوند. هرچه اینجا می‌بینید برای همهٔ اعضای این فضا قابل مشاهده است. تقویم شخصی، برنامه‌ریزی خصوصی و عادت‌های شما هرگز در این نما نمایش داده نمی‌شود.</div></div></div>'+
+    '<div class="room-banner">'+ic('users')+'<div><b>نمای مشترک — «'+esc(room.name)+'»</b><div class="small" style="color:var(--muted)">این فضا با اعضا به اشتراک گذاشته شده؛ تیم‌ها داخل همین فضا تعریف می‌شوند. هرچه اینجا می‌بینید برای همهٔ اعضای این فضا قابل مشاهده است. تقویم شخصی، برنامه‌ریزی خصوصی و عادت‌های شما هرگز در این نما نمایش داده نمی‌شود.</div>'+
+    '<div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap"><button type="button" class="btn ghost sm" data-action="invite-room">دعوت عضو به این فضا</button>'+
+    '<button type="button" class="btn danger-ghost sm" data-action="delete-workspace">حذف این فضا</button></div></div></div>'+
     '<section aria-label="تیم‌های این فضا"><div class="sec-head"><h2 class="sec">'+ic('users')+'تیم‌ها</h2><button type="button" class="btn ghost sm" data-action="new-team">'+ic('plus','sm')+'تیم جدید</button></div>'+
     '<div class="team-grid">'+(room.teams||[]).map(team=>{
       const open=DB.tasks.filter(t=>t.ws===room.id&&t.teamId===team.id&&!t.done).length;
@@ -1151,6 +1154,40 @@ function startVoice(){
 }
 
 /* ---- team creation ---- */
+function openWorkspaceForm(){
+  openDialog(closeX+'<h2>فضای کاری جدید</h2><p class="small muted">فضای مشترک فقط وقتی ساخته می‌شود که خودتان بخواهید. تیم‌ها بعداً داخل همین فضا تعریف می‌شوند و اعضا با دعوت به آن می‌پیوندند.</p>'+
+  '<form id="wsForm"><div class="field" style="margin-top:14px"><label class="f" for="ws-name">نام فضای کاری *</label><input type="text" id="ws-name" name="name" required placeholder="مثلاً: تیم محصول"></div>'+
+  '<div class="field"><label class="f" for="ws-color">رنگ فضا</label><select id="ws-color" name="color">'+
+  [['#B79CFF','بنفش'],['#7CC7F2','آبی'],['#F2C46D','کهربایی'],['#FF8A7A','قرمز ملایم'],['#8FE3C0','سبز نعنایی']].map(c=>'<option value="'+c[0]+'">'+c[1]+'</option>').join('')+'</select></div>'+
+  '<div class="form-actions"><button type="submit" class="btn primary">ساختن فضای کاری</button>'+
+  '<button type="button" class="btn ghost" data-action="close-dialog">انصراف</button></div></form>');
+  $('#wsForm').addEventListener('submit',async e=>{
+    e.preventDefault();
+    const fd=new FormData(e.target);
+    const name=String(fd.get('name')||'').trim();
+    if(!name){toast('نام فضای کاری را بنویسید.');return;}
+    const {status,data}=await api('/api/v5/workspaces',{method:'POST',body:JSON.stringify({name:name,color:fd.get('color')})});
+    if(status>=300){toast('ساختن فضای کاری ناموفق بود.');return;}
+    closeDialog();
+    localStorage.removeItem('karnama-v5-dirty');
+    await loadState();
+    if(data.workspace&&data.workspace.id)ui.room=data.workspace.id;
+    ui.view='workspace';render();
+    toast('فضای کاری «'+name+'» ساخته شد. حالا می‌توانید تیم بسازید و عضو دعوت کنید.');
+  });
+}
+async function deleteCurrentWorkspace(){
+  const room=wsById(ui.room);
+  if(!room||!room.shared)return;
+  if(!confirm('فضای «'+room.name+'» حذف شود؟ فقط فضای خالی (بدون کار، پروژه، تیم و عضو دیگر) حذف می‌شود.'))return;
+  const {status,data}=await api('/api/v5/workspaces/'+encodeURIComponent(room.id),{method:'DELETE'});
+  if(status===409){toast('این فضا خالی نیست؛ اول کارها، پروژه‌ها، تیم‌ها و اعضایش را تعیین تکلیف کنید.');return;}
+  if(status>=300){toast('حذف فضا ناموفق بود.');return;}
+  ui.room=null;localStorage.removeItem('karnama-v5-dirty');
+  await loadState();ui.view='workspace';render();
+  toast('فضای «'+room.name+'» حذف شد.');
+}
+
 function openTeamForm(wsId){
   const room=wsById(wsId);
   openDialog(closeX+'<h2>تیم جدید در «'+esc(room.name)+'»</h2><p class="small muted">این فضا با اعضا به اشتراک گذاشته شده؛ تیم‌ها داخل همین فضا تعریف می‌شوند و کارهای مشترک به یک تیم و مسئول آن واگذار می‌شوند.</p>'+
@@ -1414,6 +1451,9 @@ document.addEventListener('click',e=>{
     case 'tf-step':modalManual.time=true;stepTime(el.dataset.part,+el.dataset.dir);break;
     case 'tf-clear-time':modalManual.time=true;setReminderTime(null);break;
     case 'new-team':openTeamForm(ui.room);break;
+    case 'new-workspace':openWorkspaceForm();break;
+    case 'delete-workspace':deleteCurrentWorkspace();break;
+    case 'invite-room':createInvite(ui.room);break;
     case 'add-team-member':{
       const room=wsById(ui.room);
       const team=(room.teams||[]).find(t=>t.id===id);
@@ -1599,7 +1639,7 @@ async function syncNow(){
         lsDel(sentUserId,'dirty');
         lsSet(sentUserId,'state',JSON.stringify(DB));
         setSync('همگام شد ✓');
-        if(!ui.room||!DB.workspaces.some(w=>w.id===ui.room))ui.room=(DB.workspaces.find(w=>w.shared)||personalWs()||{}).id;
+        if(!ui.room||!DB.workspaces.some(w=>w.id===ui.room))ui.room=(personalWs()||DB.workspaces[0]||{}).id;
         DB.workspaces.forEach(w=>{if(ui.calVisible[w.id]===undefined)ui.calVisible[w.id]=true;});
         render();
       }else{
@@ -1637,10 +1677,13 @@ async function showDevices(){
   if(status!==200){toast('دریافت دستگاه‌ها ناموفق بود.');return;}
   openDialog('<h2>دستگاه‌های متصل</h2>'+(data.devices||[]).map(d=>'<div class="set-row"><span class="grow"><b>'+esc(d.displayName)+'</b><br><span class="small muted">'+esc(d.status)+(d.isCurrent?' · دستگاه فعلی':'')+'</span></span>'+(d.isCurrent?'':'<button type="button" class="btn danger-ghost sm" data-revoke-device="'+esc(d.id)+'">لغو دسترسی</button>')+'</div>').join('')+'<div class="dialog-actions"><button type="button" class="btn ghost" data-action="pair-device">جفت‌سازی دستگاه جدید</button><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>');
 }
-async function createInvite(){
-  const {status,data}=await api('/workspace/invitations',{method:'POST',body:'{}'});
-  if(status>=300){toast('ساخت دعوت ناموفق بود؛ شاید مدیر فضای کاری نیستید.');return;}
-  openDialog('<h2>دعوت عضو</h2><p class="small muted">این کد را فقط به عضو مورد اعتماد بدهید:</p><p dir="ltr" style="word-break:break-all"><b>'+esc(data.token||'')+'</b></p><div class="dialog-actions"><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>');
+async function createInvite(wsId){
+  const shared=DB.workspaces.filter(w=>w.shared);
+  const target=shared.find(w=>w.id===wsId)||shared[0];
+  if(!target){toast('اول یک فضای کاری مشترک بسازید؛ دعوت عضو داخل همان فضا انجام می‌شود.');ui.view='workspace';render();return;}
+  const {status,data}=await api('/workspace/invitations',{method:'POST',body:JSON.stringify({workspaceId:target.id})});
+  if(status>=300){toast('ساخت دعوت ناموفق بود؛ شاید مدیر این فضای کاری نیستید.');return;}
+  openDialog('<h2>دعوت عضو به «'+esc(target.name)+'»</h2><p class="small muted">این کد را فقط به عضو مورد اعتماد بدهید:</p><p dir="ltr" style="word-break:break-all"><b>'+esc(data.token||'')+'</b></p><div class="dialog-actions"><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>');
 }
 function resetInMemorySession(){
   authEpoch+=1;
@@ -1672,12 +1715,12 @@ async function doLogout(){
 function showAuth(bootstrapped,force){
   const form=bootstrapped
     ? '<h2>ورود به کارنامه</h2><p class="small muted">با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.</p><form id="authForm"><label class="f">نام نمایشی<input name="displayName" required autocomplete="name"></label><label class="f">کد دعوت<input name="token" dir="ltr"></label><label class="f">یا کد جفت‌سازی (۸ نویسه)<input name="pairCode" dir="ltr" maxlength="8"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ورود</button></div></form>'
-    : '<h2>راه‌اندازی کارنامه</h2><p class="small muted">حساب مالک را بسازید. رمز راه‌اندازی در فایل محیط سرور شما تعریف شده است.</p><form id="authForm"><label class="f">نام شما<input name="displayName" required autocomplete="name"></label><label class="f">نام فضای کاری<input name="workspaceName" value="فضای کاری من"></label><label class="f">رمز راه‌اندازی<input name="bootstrapSecret" type="password" required dir="ltr"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ساخت حساب مالک</button></div></form>';
+    : '<h2>راه‌اندازی کارنامه</h2><p class="small muted">حساب مالک را بسازید. فقط فضای شخصی خصوصی شما ساخته می‌شود؛ فضای مشترک را هر وقت خواستید خودتان می‌سازید. رمز راه‌اندازی در فایل محیط سرور شما تعریف شده است.</p><form id="authForm"><label class="f">نام شما<input name="displayName" required autocomplete="name"></label><label class="f">رمز راه‌اندازی<input name="bootstrapSecret" type="password" required dir="ltr"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ساخت حساب مالک</button></div></form>';
   openDialog(form);
   document.getElementById('authForm').addEventListener('submit',async e=>{
     e.preventDefault();const fd=new FormData(e.target);const err=document.getElementById('authErr');
     let res;
-    if(!bootstrapped)res=await api('/workspace/bootstrap',{method:'POST',body:JSON.stringify({displayName:fd.get('displayName'),workspaceName:fd.get('workspaceName'),bootstrapSecret:fd.get('bootstrapSecret'),deviceName:navigator.userAgent.slice(0,60)})});
+    if(!bootstrapped)res=await api('/workspace/bootstrap',{method:'POST',body:JSON.stringify({displayName:fd.get('displayName'),bootstrapSecret:fd.get('bootstrapSecret'),deviceName:navigator.userAgent.slice(0,60)})});
     else if(fd.get('pairCode'))res=await api('/workspace/devices/pair/redeem',{method:'POST',body:JSON.stringify({code:String(fd.get('pairCode')).trim().toUpperCase(),deviceName:navigator.userAgent.slice(0,60)})});
     else res=await api('/workspace/invitations/redeem',{method:'POST',body:JSON.stringify({token:String(fd.get('token')||'').trim(),displayName:fd.get('displayName'),deviceName:navigator.userAgent.slice(0,60)})});
     if(res.status>=300){err.textContent='ورود ناموفق بود؛ کد یا رمز را بررسی کنید.';return;}
@@ -1703,7 +1746,7 @@ async function loadState(){
   const ai=document.getElementById('accountInfo');
   if(ai)ai.textContent=CURRENT_USER.displayName+(CURRENT_USER.role==='owner'?' · مالک':' · عضو');
   if(lsGet(CURRENT_USER.id,'dirty')||hasPendingDeleted()){
-    if(!ui.room)ui.room=(DB.workspaces.find(w=>w.shared)||personalWs()||{}).id;
+    if(!ui.room)ui.room=(personalWs()||DB.workspaces[0]||{}).id;
     DB.workspaces.forEach(w=>{if(ui.calVisible[w.id]===undefined)ui.calVisible[w.id]=true;});
     render();
     await syncNow();
@@ -1720,7 +1763,7 @@ async function loadState(){
   }else{
     setSync('دریافت داده از سرور ناموفق — نسخهٔ محلی نمایش داده می‌شود');
   }
-  if(!ui.room||!DB.workspaces.some(w=>w.id===ui.room))ui.room=(DB.workspaces.find(w=>w.shared)||personalWs()||{}).id;
+  if(!ui.room||!DB.workspaces.some(w=>w.id===ui.room))ui.room=(personalWs()||DB.workspaces[0]||{}).id;
   DB.workspaces.forEach(w=>{if(ui.calVisible[w.id]===undefined)ui.calVisible[w.id]=true;});
   render();
 }

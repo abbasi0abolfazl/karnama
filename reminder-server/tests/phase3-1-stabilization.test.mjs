@@ -46,16 +46,22 @@ async function req(baseUrl, pathName, {method = 'GET', body, cookie, csrf, heade
 async function bootstrapAndInvite(srv) {
   const boot = await req(srv.baseUrl, '/workspace/bootstrap', {
     method: 'POST',
-    body: {workspaceName: 'Shared WS A', displayName: 'OwnerA', deviceName: 'A1', bootstrapSecret: BOOT_SECRET},
+    body: {displayName: 'OwnerA', deviceName: 'A1', bootstrapSecret: BOOT_SECRET},
   });
   assert.equal(boot.status, 201);
+  // Bootstrap creates only the personal workspace; shared is explicit.
+  const shared = await req(srv.baseUrl, '/api/v5/workspaces', {
+    method: 'POST', cookie: boot.setCookie.split(';')[0], csrf: boot.data.csrfToken,
+    body: {name: 'Shared WS A', color: '#B79CFF'},
+  });
+  assert.equal(shared.status, 201);
   const A = {
     id: boot.data.user.id,
-    wsId: boot.data.workspace.id,
+    wsId: shared.data.workspace.id,
     cookie: boot.setCookie.split(';')[0],
     csrf: boot.data.csrfToken,
   };
-  const inv = await req(srv.baseUrl, '/workspace/invitations', {method: 'POST', cookie: A.cookie, csrf: A.csrf, body: {}});
+  const inv = await req(srv.baseUrl, '/workspace/invitations', {method: 'POST', cookie: A.cookie, csrf: A.csrf, body: {workspaceId: A.wsId}});
   assert.equal(inv.status, 201);
   const red = await req(srv.baseUrl, '/workspace/invitations/redeem', {
     method: 'POST',
