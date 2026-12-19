@@ -1741,4 +1741,7 @@ document.addEventListener('click',async e=>{
 
 render();
 loadState();
+if('serviceWorker' in navigator){
+  window.addEventListener('load',()=>{navigator.serviceWorker.register('/sw.js').catch(()=>{});});
+}
 })();

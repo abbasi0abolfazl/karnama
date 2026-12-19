@@ -1,0 +1,30 @@
+{
+  "phase": "4",
+  "verdict": "READY FOR LOCAL DAILY-USE TRIAL ONLY",
+  "branch": "private/v5-release-stabilization",
+  "previous_rc_tag": "v5.0.0-rc.1",
+  "new_rc_tag": "v5.0.0-rc.2",
+  "fork_main_sha": "d81cf598ee704f8e64e588a5b291c88aa61ba458",
+  "upstream_main_sha": "690595db8b3c9169f5617d9439f1608c1255288a",
+  "frozen_prototype_sha256": "626a5cbc948a1c310ed4d7444dae26a9a6f0f7102f86a29bdf0d8e82055dac3c",
+  "staging_rehearsal": {
+    "remote_vps_deployed": false,
+    "remote_blocker": "No remote Debian VPS SSH credentials or owner-approved HTTPS domain provided in this environment",
+    "local_docker_staging": "PASSED",
+    "node_runtime": "v24.24.0",
+    "startup_ms": 14859,
+    "restart_recovery_ms": 904,
+    "idle_mem_mib": {"backend": 18.6, "web": 10.34},
+    "active_mem_mib": {"backend": 31.89, "web": 11.32},
+    "concurrent_load_8_users": {"requests": 96, "errors": 0, "p50_ms": 126.06, "p95_ms": 138.42, "p99_ms": 168.11},
+    "backup_ms": 277,
+    "restore_ms": 75,
+    "pwa_manifest_and_sw": "PASSED"
+  },
+  "optional_integrations": {
+    "live_web_push_physical_device": "NOT VERIFIED",
+    "live_google_calendar_oauth": "NOT VERIFIED",
+    "live_gemini_api": "NOT VERIFIED",
+    "real_ios_safari_speech": "NOT VERIFIED"
+  }
+}
