@@ -75,6 +75,15 @@ const DEFAULT_PROJECTS = [
 ];
 const ASSIGNMENT_STATUSES = ['none', 'pending', 'accepted', 'clarification'];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const HEX_COLOR_RE = /^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i;
+const SAFE_V5_ID_RE = /^v5:[a-z0-9:_-]+:[A-Za-z0-9._~%-]+$/;
+const SAFE_CLIENT_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function safeColor(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return HEX_COLOR_RE.test(trimmed) ? trimmed : null;
+}
 
 class HttpError extends Error {
   constructor(status, error) { super(error); this.status = status; this.error = error; }
@@ -125,7 +134,10 @@ function cleanName(value, error = 'invalid_name') {
 }
 function cleanColor(value) {
   if (value === null || value === undefined || value === '') return null;
-  return cleanString(value, {max: 32, error: 'invalid_color'});
+  if (typeof value !== 'string') throw bad('invalid_color');
+  const trimmed = value.trim();
+  if (!HEX_COLOR_RE.test(trimmed)) throw bad('invalid_color');
+  return trimmed;
 }
 function cleanNumber(value, {min = null, error = 'invalid_number'} = {}) {
   if (value === null || value === undefined || value === '') return null;
@@ -229,12 +241,15 @@ function reminderTimeOfDay(stored) {
 function cleanId(value, error = 'invalid_id') {
   if (value === null || value === undefined || value === '') return null;
   if (typeof value !== 'string' || value.length > 200) throw bad(error);
-  return value;
+  if (UUID_RE.test(value) || SAFE_V5_ID_RE.test(value) || SAFE_CLIENT_ID_RE.test(value)) return value;
+  throw bad(error);
 }
 const mapClientId = (scope, clientId) => `v5:${scope}:${encodeURIComponent(clientId)}`;
 function serverIdFor(scope, clientId) {
   if (!clientId) return randomUUID();
-  return UUID_RE.test(clientId) || clientId.startsWith('v5:') ? clientId : mapClientId(scope, clientId);
+  if (UUID_RE.test(clientId) || SAFE_V5_ID_RE.test(clientId)) return clientId;
+  if (clientId.startsWith('v5:')) throw bad('invalid_id');
+  return mapClientId(scope, clientId);
 }
 
 async function readJsonBody(request, ctx) {
@@ -304,6 +319,26 @@ export function createV5Handler({db}) {
     return rows;
   }
   const userName = id => (id ? get('SELECT display_name AS name FROM users WHERE id = ?', id)?.name ?? null : null);
+  function userNamesMap(ids) {
+    const uniq = [...new Set(ids.filter(Boolean))];
+    if (!uniq.length) return new Map();
+    const ph = uniq.map(() => '?').join(',');
+    return new Map(all(`SELECT id, display_name AS name FROM users WHERE id IN (${ph})`, ...uniq).map(r => [r.id, r.name]));
+  }
+  function projectNamesForWorkspaces(wsIds) {
+    if (!wsIds.length) return new Map();
+    const ph = wsIds.map(() => '?').join(',');
+    return new Map(all(`SELECT id, name FROM projects WHERE workspace_id IN (${ph})`, ...wsIds).map(p => [p.id, p.name]));
+  }
+  function hasPersonalProvisioned(userId) {
+    return Boolean(
+      get("SELECT 1 AS x FROM workspaces WHERE owner_user_id = ? AND kind = 'personal'", userId)
+      && get('SELECT 1 AS x FROM v5_sync_state WHERE user_id = ?', userId),
+    );
+  }
+  function ensurePersonalIfNeeded(userId) {
+    if (!hasPersonalProvisioned(userId)) tx(() => ensurePersonal(userId));
+  }
 
   function ensureSyncState(userId) {
     run('INSERT OR IGNORE INTO v5_sync_state (user_id, version, updated_at) VALUES (?, 1, ?)', userId, nowMs());
@@ -392,11 +427,13 @@ export function createV5Handler({db}) {
   }
 
   // ---- projection ----------------------------------------------------------
-  function taskProjection(row, userId, privatePlan, projectNames, myTeamIds = new Set()) {
-    const creatorName = userName(row.creator_id);
-    const assigneeName = row.assignee_id ? userName(row.assignee_id) : row.assignee_name;
+  function taskProjection(row, userId, privatePlan, projectNames, myTeamIdsSet = new Set(), userNames = null) {
+    const creatorName = userNames ? (userNames.get(row.creator_id) ?? null) : userName(row.creator_id);
+    const assigneeName = row.assignee_id
+      ? (userNames ? (userNames.get(row.assignee_id) ?? null) : userName(row.assignee_id))
+      : row.assignee_name;
     const mine = row.assignee_id === userId;
-    const teamMine = row.assignee_name === 'team' && row.team_id && myTeamIds.has(row.team_id);
+    const teamMine = row.assignee_name === 'team' && row.team_id && myTeamIdsSet.has(row.team_id);
     const storedReminder = privatePlan?.reminder_at ?? row.reminder_at ?? null;
     return {
       id: row.id,
@@ -415,7 +452,7 @@ export function createV5Handler({db}) {
       creatorName,
       from: row.creator_id === userId ? null : creatorName,
       fromId: row.creator_id,
-      inbox: (mine || teamMine) && row.creator_id !== userId,
+      inbox: (mine || teamMine) && row.creator_id !== userId && row.assignment_status === 'pending',
       delegated: row.creator_id === userId && Boolean((row.assignee_id && !mine) || row.assignee_name),
       done: row.status === 'done',
       status: row.status,
@@ -505,7 +542,7 @@ export function createV5Handler({db}) {
       name: ws.name,
       kind: ws.kind,
       shared: ws.kind === 'shared',
-      color: ws.color ?? null,
+      color: safeColor(ws.color),
       ownerId: ws.owner_user_id,
       members: members.map(m => ({id: m.id, name: m.name, role: m.role})),
       teams,
@@ -551,6 +588,8 @@ export function createV5Handler({db}) {
       }
     }
     const today = tehranToday();
+    const viewerTeamIds = myTeamIds(user.id);
+    const uNames = userNamesMap(taskRows.flatMap(r => [r.creator_id, r.assignee_id]));
     return {
       settings: {gcal: false},
       user: {id: user.id, name: user.display_name ?? user.displayName ?? userName(user.id)},
@@ -558,9 +597,9 @@ export function createV5Handler({db}) {
       workspaces: workspaces.map(ws => workspaceProjection(ws, user.id)),
       projects: projectRows.map(p => ({
         id: p.id, name: p.name, ws: p.workspace_id, workspaceId: p.workspace_id,
-        color: p.color ?? null, archived: Boolean(p.archived),
+        color: safeColor(p.color), archived: Boolean(p.archived),
       })),
-      tasks: taskRows.map(row => taskProjection(row, user.id, plans.get(row.id), projectNames, myTeamIds(user.id))),
+      tasks: taskRows.map(row => taskProjection(row, user.id, plans.get(row.id), projectNames, viewerTeamIds, uNames)),
       blocks: blockRows.map(b => ({
         id: b.id,
         title: b.title,
@@ -591,8 +630,9 @@ export function createV5Handler({db}) {
     const row = get('SELECT * FROM tasks WHERE id = ?', taskId);
     if (!row) return null;
     const plan = get('SELECT * FROM private_plans WHERE task_id = ? AND user_id = ?', taskId, userId);
-    const projectNames = new Map(all('SELECT id, name FROM projects').map(p => [p.id, p.name]));
-    return taskProjection(row, userId, plan, projectNames, myTeamIds(userId));
+    const projectNames = projectNamesForWorkspaces([row.workspace_id]);
+    const uNames = userNamesMap([row.creator_id, row.assignee_id]);
+    return taskProjection(row, userId, plan, projectNames, myTeamIds(userId), uNames);
   }
 
   // ---- shared input resolution ---------------------------------------------
@@ -871,11 +911,16 @@ export function createV5Handler({db}) {
   }
   function upsertTeam(op, ws, input, user) {
     if (!input || typeof input !== 'object') throw bad('invalid_team');
+    if (ws.kind === 'personal') throw bad('teams_require_shared_workspace');
     const name = cleanName(input.name, 'invalid_team_name');
     const clientId = cleanId(input.id);
     let team = findExisting('workspace_teams', clientId, [`team:${ws.id}`]);
     if (team && team.workspace_id !== ws.id) throw forbidden('unauthorized_workspace');
-    if (team && team.deleted_at) team = null; // resurrect below under a fresh check
+    const canManageTeam = t => Boolean(t) && (isWsOwner(ws, user.id) || t.created_by === user.id);
+    if (team && team.deleted_at) {
+      if (!canManageTeam(team)) throw forbidden('unauthorized_team');
+      team = null; // resurrect below under a fresh check
+    }
     const now = nowMs();
     let created = false;
     if (!team) {
@@ -883,6 +928,7 @@ export function createV5Handler({db}) {
       const clash = get('SELECT * FROM workspace_teams WHERE id = ?', id);
       if (clash && clash.workspace_id !== ws.id) throw forbidden('unauthorized_workspace');
       if (clash) {
+        if (!canManageTeam(clash)) throw forbidden('unauthorized_team');
         run('UPDATE workspace_teams SET name = ?, deleted_at = NULL WHERE id = ?', name, id);
         team = get('SELECT * FROM workspace_teams WHERE id = ?', id);
       } else {
@@ -893,6 +939,7 @@ export function createV5Handler({db}) {
       created = true;
       markChanged(op, ws);
     } else if (team.name !== name) {
+      if (!canManageTeam(team)) throw forbidden('unauthorized_team');
       run('UPDATE workspace_teams SET name = ? WHERE id = ?', name, team.id);
       team = {...team, name};
       markChanged(op, ws);
@@ -900,7 +947,7 @@ export function createV5Handler({db}) {
     // Membership replacement only by workspace owner / team creator (or on
     // creation); other members' sync payloads cannot reshuffle teams.
     const wantsMembers = has(input, 'members') || has(input, 'memberNames');
-    if (wantsMembers && (created || isWsOwner(ws, user.id) || team.created_by === user.id)) {
+    if (wantsMembers) {
       const members = membersOf(ws);
       const wanted = new Set();
       const rawMembers = Array.isArray(input.members) ? input.members : [];
@@ -918,6 +965,7 @@ export function createV5Handler({db}) {
       const current = new Set(all('SELECT user_id FROM workspace_team_members WHERE team_id = ?', team.id).map(r => r.user_id));
       const same = current.size === wanted.size && [...wanted].every(id => current.has(id));
       if (!same) {
+        if (!created && !canManageTeam(team)) throw forbidden('unauthorized_team');
         run('DELETE FROM workspace_team_members WHERE team_id = ?', team.id);
         for (const id of wanted) {
           run('INSERT INTO workspace_team_members (team_id, user_id) VALUES (?, ?)', team.id, id);
@@ -950,6 +998,9 @@ export function createV5Handler({db}) {
     return tx(() => {
       const op = newOp(user.id);
       const personal = ensurePersonal(user.id);
+      const versionBefore = syncVersion(user.id);
+      const baseVersion = has(body, 'baseVersion') && Number.isInteger(body.baseVersion) ? body.baseVersion : null;
+      const staleBaseVersion = baseVersion !== null && baseVersion > 0 && baseVersion < versionBefore;
       const wsMap = new Map(); // client ref -> workspace row
       const nestedTeams = [];
 
@@ -1048,13 +1099,21 @@ export function createV5Handler({db}) {
             id, ws.id, fields.name, fields.color, fields.archived, user.id, now, now,
           );
           markChanged(op, ws);
-        } else if (project.deleted_at) {
-          run('UPDATE projects SET deleted_at = NULL WHERE id = ?', project.id);
-          project = {...project, deleted_at: null};
-          markChanged(op, ws);
-          updateRow(op, 'projects', project, fields, {ws});
         } else {
-          updateRow(op, 'projects', project, fields, {ws});
+          const canManageProject = project.created_by === user.id || isWsOwner(ws, user.id);
+          const wantsChange = project.name !== fields.name
+            || project.color !== fields.color
+            || project.archived !== fields.archived;
+          if (project.deleted_at) {
+            if (!canManageProject) throw forbidden('unauthorized_project');
+            run('UPDATE projects SET deleted_at = NULL WHERE id = ?', project.id);
+            project = {...project, deleted_at: null};
+            markChanged(op, ws);
+            updateRow(op, 'projects', project, fields, {ws});
+          } else if (wantsChange) {
+            if (!canManageProject) throw forbidden('unauthorized_project');
+            updateRow(op, 'projects', project, fields, {ws});
+          }
         }
       }
 
@@ -1312,7 +1371,7 @@ export function createV5Handler({db}) {
 
       finishOp(op);
       const stateOut = projection(user);
-      return {version: stateOut.version, state: stateOut};
+      return {version: stateOut.version, staleBaseVersion, state: stateOut};
     });
   }
 
@@ -1459,21 +1518,23 @@ export function createV5Handler({db}) {
   }
   function listTasks(user, scope) {
     if (!['mine', 'inbox', 'delegated', 'all'].includes(scope)) throw bad('invalid_scope');
-    return tx(() => {
-      ensurePersonal(user.id);
-      const plans = privatePlanMap(user.id);
-      const projectNames = new Map(all('SELECT id, name FROM projects').map(p => [p.id, p.name]));
-      const tasks = visibleTaskRows(user.id)
-        .map(row => taskProjection(row, user.id, plans.get(row.id), projectNames, myTeamIds(user.id)))
-        .filter(task => {
-          if (scope === 'all') return true;
-          if (scope === 'inbox') return task.inbox;
-          if (scope === 'delegated') return task.delegated;
-          return task.assigneeId === user.id || task.inbox
-            || (task.assigneeId === null && !task.assigneeName && task.creatorId === user.id);
-        });
-      return {tasks, version: syncVersion(user.id)};
-    });
+    ensurePersonalIfNeeded(user.id);
+    const plans = privatePlanMap(user.id);
+    const wsIds = accessibleWorkspaces(user.id).map(w => w.id);
+    const projectNames = projectNamesForWorkspaces(wsIds);
+    const rows = visibleTaskRows(user.id);
+    const viewerTeamIds = myTeamIds(user.id);
+    const uNames = userNamesMap(rows.flatMap(r => [r.creator_id, r.assignee_id]));
+    const tasks = rows
+      .map(row => taskProjection(row, user.id, plans.get(row.id), projectNames, viewerTeamIds, uNames))
+      .filter(task => {
+        if (scope === 'all') return true;
+        if (scope === 'inbox') return task.inbox;
+        if (scope === 'delegated') return task.delegated;
+        return task.assigneeId === user.id || task.inbox
+          || (task.assigneeId === null && !task.assigneeName && task.creatorId === user.id);
+      });
+    return {tasks, version: syncVersion(user.id)};
   }
   function createWorkspace(user, body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_workspace');
@@ -1600,12 +1661,13 @@ export function createV5Handler({db}) {
       }
     };
     const plans = privatePlanMap(user.id);
+    const viewerTeamIds = myTeamIds(user.id);
     for (const row of visibleTaskRows(user.id)) {
       if (row.status === 'done') continue;
       const plan = plans.get(row.id);
       const stored = plan?.reminder_at ?? (
         row.assignee_id === user.id || (row.assignee_id === null && row.creator_id === user.id)
-        || (row.assignee_name === 'team' && row.team_id && myTeamIds(user.id).has(row.team_id))
+        || (row.assignee_name === 'team' && row.team_id && viewerTeamIds.has(row.team_id))
           ? row.reminder_at : null
       );
       addStored(stored, (ms, iso) => ({
@@ -1650,7 +1712,8 @@ export function createV5Handler({db}) {
 
       if (rest.length === 1 && rest[0] === 'state') {
         if (method !== 'GET') { reply(405, {error: 'method_not_allowed'}); return true; }
-        const state = tx(() => { ensurePersonal(user.id); return projection(user); });
+        ensurePersonalIfNeeded(user.id);
+        const state = projection(user);
         reply(200, {...state, state});
         return true;
       }
@@ -1671,12 +1734,9 @@ export function createV5Handler({db}) {
       }
       if (rest[0] === 'tasks' && rest.length === 2) {
         if (method === 'GET') {
-          const data = tx(() => {
-            ensurePersonal(user.id);
-            const task = loadVisibleTask(rest[1], user);
-            return {task: singleTaskProjection(task.id, user.id), version: syncVersion(user.id)};
-          });
-          reply(200, data);
+          ensurePersonalIfNeeded(user.id);
+          const task = loadVisibleTask(rest[1], user);
+          reply(200, {task: singleTaskProjection(task.id, user.id), version: syncVersion(user.id)});
           return true;
         }
         if (method === 'PATCH') {

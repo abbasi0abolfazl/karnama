@@ -43,11 +43,17 @@ results = []
 def check(name, ok, detail=""):
     results.append((name, bool(ok), detail)); print(("PASS " if ok else "FAIL ") + name, detail)
 try:
+    ready = False
     for _ in range(50):
         try:
-            if urllib.request.urlopen("http://127.0.0.1:18099/ready", timeout=1).status == 200: break
-        except Exception: time.sleep(0.2)
-    check("backend ready", True)
+            if urllib.request.urlopen("http://127.0.0.1:18099/ready", timeout=1).status == 200:
+                ready = True
+                break
+        except Exception:
+            time.sleep(0.2)
+    check("backend ready", ready)
+    if not ready:
+        raise RuntimeError("Backend did not become ready within timeout")
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         page = browser.new_page(viewport={"width": 390, "height": 844})

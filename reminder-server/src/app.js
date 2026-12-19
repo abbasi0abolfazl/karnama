@@ -54,10 +54,41 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
   const calendar = createCalendarService({db,config,fetchImpl});
   const v5Handler = createV5Handler({db});
   const aiRateLimits = new Map();
-  let pairWindowStart = 0, pairAttempts = 0;
-  function allowPairAttempt(now = Date.now()) {
-    if (now - pairWindowStart >= 300_000) { pairWindowStart = now; pairAttempts = 0; }
-    return ++pairAttempts <= 100;
+  const authRateLimits = new Map();
+  const isTrustedProxyAddr = addr => {
+    if (!addr) return false;
+    const ip = String(addr).replace(/^::ffff:/, '');
+    return ip === '127.0.0.1' || ip === '::1' || ip.startsWith('10.') || ip.startsWith('192.168.')
+      || /^172\.(1[6-9]|2\d|3[01])\./.test(ip);
+  };
+  function clientKey(request) {
+    const remote = request.socket?.remoteAddress || 'unknown';
+    if (config.trustProxy && isTrustedProxyAddr(remote)) {
+      const xff = String(request.headers['x-forwarded-for'] || '').split(',')[0].trim();
+      if (xff && xff.length <= 64) return xff;
+    }
+    return remote;
+  }
+  function allowAuthAttempt(bucket, request, max, now = Date.now()) {
+    const windowMs = Math.max(1000, config.authRateWindowMs || 300_000);
+    const key = `${bucket}:${clientKey(request)}`;
+    if (authRateLimits.size >= 2000) {
+      for (const [k, v] of authRateLimits) {
+        if (now - v.windowStart >= windowMs) authRateLimits.delete(k);
+      }
+    }
+    const entry = authRateLimits.get(key);
+    if (!entry || now - entry.windowStart >= windowMs) {
+      if (!entry && authRateLimits.size >= 2000) return {ok: false, retryAfter: Math.ceil(windowMs / 1000)};
+      authRateLimits.set(key, {windowStart: now, count: 1});
+      return {ok: true};
+    }
+    if (entry.count >= max) {
+      const retryAfter = Math.max(1, Math.ceil((windowMs - (now - entry.windowStart)) / 1000));
+      return {ok: false, retryAfter};
+    }
+    entry.count += 1;
+    return {ok: true};
   }
   const checkAiRateLimit = (userId, now = Date.now()) => {
     if (aiRateLimits.size >= 1000) {
@@ -136,6 +167,8 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       });
     }
     if (path === '/workspace/bootstrap' && request.method === 'POST') {
+      const rl = allowAuthAttempt('bootstrap', request, config.bootstrapRateLimit || 20);
+      if (!rl.ok) { response.setHeader('Retry-After', String(rl.retryAfter)); return reply(429, { error: 'rate_limited' }); }
       const parsed = await readJsonBody(request, 8192);
       if (!parsed.ok) return reply(parsed.status, { error: parsed.error });
       const res = bootstrapOwner(db, {
@@ -150,6 +183,8 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       return reply(201, { workspace: res.workspace, user: res.user, device: res.device, csrfToken: res.csrfToken });
     }
     if (path === '/workspace/invitations/redeem' && request.method === 'POST') {
+      const rl = allowAuthAttempt('invite', request, config.inviteRateLimit || 30);
+      if (!rl.ok) { response.setHeader('Retry-After', String(rl.retryAfter)); return reply(429, { error: 'rate_limited' }); }
       const parsed = await readJsonBody(request, 8192);
       if (!parsed.ok) return reply(parsed.status, { error: parsed.error });
       const res = redeemInvitation(db, {
@@ -162,7 +197,8 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       return reply(201, { user: res.user, device: res.device, csrfToken: res.csrfToken });
     }
     if (path === '/workspace/devices/pair/redeem' && request.method === 'POST') {
-      if (!allowPairAttempt()) return reply(429, { error: 'rate_limited' });
+      const rl = allowAuthAttempt('pair', request, config.pairRateLimit || 100);
+      if (!rl.ok) { response.setHeader('Retry-After', String(rl.retryAfter)); return reply(429, { error: 'rate_limited' }); }
       const parsed = await readJsonBody(request, 4096);
       if (!parsed.ok) return reply(parsed.status, { error: parsed.error });
       if (!/^[A-Fa-f0-9]{8}$/.test(parsed.data?.code || '')) return reply(400, { error: 'invalid_or_expired_pairing' });

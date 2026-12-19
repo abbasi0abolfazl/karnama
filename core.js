@@ -1,4 +1,26 @@
 /* ================= data ================= */
+function resolveKarnamaApiBase(){
+  const raw=globalThis.KARNAMA_CONFIG?.apiBase ?? globalThis.KARNAMA_API_BASE;
+  if(typeof raw==='string'){
+    const trimmed=raw.trim().replace(/\/+$/,'');
+    if(!trimmed)return '';
+    if(trimmed.startsWith('//'))return '';
+    if(trimmed.startsWith('/')){
+      if(trimmed.includes('?')||trimmed.includes('#')||trimmed.includes('\\'))return '';
+      return trimmed;
+    }
+    try{
+      const u=new URL(trimmed);
+      if((u.protocol==='http:'||u.protocol==='https:')&&!u.username&&!u.password&&!u.search&&!u.hash){
+        return u.origin+u.pathname.replace(/\/+$/,'');
+      }
+    }catch{}
+    return '';
+  }
+  const host=globalThis.location?.hostname;
+  if(host==='hosseinihsa-dev.github.io')return 'https://karnama-reminders.hosseini-hsa.workers.dev';
+  return '';
+}
 const CATS=[
  {name:'جلسه و قرار',h:255,kw:['جلسه','قرار','ملاقات','دکتر','دندان','مصاحبه','همایش','کلاس','وقت'],ic:'M17 3h-1V1h-2v2H8V1H6v2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2m0 16H5V9h12zM5 7V5h12v2z'},
  {name:'کتاب و مطالعه',h:150,kw:['کتاب','بخونم','مطالعه','فصل','رمان','مقاله','بخوانم'],ic:'M12 6.2C10.6 5.2 8.7 4.6 6.5 4.6c-1.3 0-2.6.2-3.8.6-.4.1-.7.5-.7.9v11.6c0 .7.6 1.1 1.2.9 1-.3 2.1-.5 3.3-.5 1.9 0 3.7.5 5 1.4.3.2.7.2 1 0 1.3-.9 3.1-1.4 5-1.4 1.2 0 2.3.2 3.3.5.6.2 1.2-.2 1.2-.9V6.1c0-.4-.3-.8-.7-.9-1.2-.4-2.5-.6-3.8-.6-2.2 0-4.1.6-5.5 1.6'},

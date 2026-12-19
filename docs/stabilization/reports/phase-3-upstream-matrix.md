@@ -314,3 +314,10 @@ Every step: port Worker logic to `reminder-server/src/`, never import
 `worker.js`/`schema.sql`/D1 migrations; new self-host migrations continue the
 `00N_*.sql` sequence; full test suite + matrix update per step. See
 `docs/architecture/UPSTREAM_INTEGRATION_POLICY.md`.
+
+## Phase 3.1 Verification Addendum (2026-12-19)
+
+- **Remote heads re-verified:** `origin/main` = `d81cf598ee704f8e64e588a5b291c88aa61ba458` (unchanged); `upstream/main` (`https://github.com/hosseinihsa-dev/karnama.git`) fetched to `refs/remotes/upstream/main` = `690595db8b3c9169f5617d9439f1608c1255288a` (unchanged).
+- **`690595d` (`upstream/main` v121) directly verified from git objects:** Confirmed `migration-v6.sql` adds `push_devices.token_hash` (token-hash device identity — **REJECTED** in favor of Phase 2 `devices` + `auth_sessions` + `push_devices.device_id`). Logout/devices/revocation are **ALREADY IMPLEMENTED** (stronger) on `/workspace/*`. Legacy team-level invite rotation and team-level member removal remain **DEFERRED**.
+- **`1c910ad` (v117) correction:** `278c1ff` already contained `1c910ad`'s parser logic. Phase 3's wholesale `core.js` copy from `d81cf59` accidentally deleted `resolveKarnamaApiBase()` (`ARCH-001`). Phase 3.1 restored `resolveKarnamaApiBase()` in `core.js`, verified `docs/stabilization/repro/phase0d1-regression.test.mjs` (3/3 PASS), and wired `v5.html` / `v5-app.js` to load and invoke `core.js`'s real `classify()` + `titleFrom()` parser.
+- **`d81cf59` (fork v121) constraints:** Adopted `1024px` desktop sidebar breakpoint (`max-width:1023px` for tablet rail) and `12px` typography floor on `.bottomnav .badge` while preserving the approved V5 prototype structure.

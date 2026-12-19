@@ -13,3 +13,8 @@ docs
 *.test.js
 *.test.py
 reminder-server/tests
+reminder-server/*.test.cjs
+reminder-server/worker.js
+reminder-server/wrangler.toml
+reminder-server/schema.sql
+reminder-server/migration-v*.sql

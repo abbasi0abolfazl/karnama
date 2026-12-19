@@ -13,5 +13,10 @@ export function loadConfig(env = process.env) {
     googleStateSecret: (env.GOOGLE_STATE_SECRET || '').trim(),
     googleClientId: (env.GOOGLE_CLIENT_ID || '').trim(),
     googleClientSecret: (env.GOOGLE_CLIENT_SECRET || '').trim(),
+    trustProxy: env.TRUST_PROXY === 'true' || env.TRUST_PROXY === '1',
+    authRateWindowMs: Number(env.AUTH_RATE_WINDOW_MS || 300_000),
+    bootstrapRateLimit: Number(env.BOOTSTRAP_RATE_LIMIT || 20),
+    inviteRateLimit: Number(env.INVITE_RATE_LIMIT || 30),
+    pairRateLimit: Number(env.PAIR_RATE_LIMIT || 100),
   };
 }
