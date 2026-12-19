@@ -34,7 +34,8 @@ const P={
  chevD:'<path d="M5 9l7 7 7-7"/>',
  chevU:'<path d="M5 15l7-7 7 7"/>',
  user:'<circle cx="12" cy="8" r="3.6"/><path d="M4.5 20.5a7.5 7.5 0 0 1 15 0"/>',
- folder:'<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8A2 2 0 0 1 21 9.5V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/>'
+ folder:'<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8A2 2 0 0 1 21 9.5V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/>',
+ archive:'<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/>'
 };
 const ic=(n,cls)=>'<svg class="ic '+(cls||'')+'" viewBox="0 0 24 24" aria-hidden="true">'+P[n]+'</svg>';
 
@@ -108,6 +109,18 @@ function isoDowIdx(isoStr){
 function canEditBlock(block,userId){
   if(!block)return false;
   return !block.ownerId||!userId||block.ownerId===userId;
+}
+/* Archived projects leave the pickers, filters and project groups, but
+   their tasks keep the project label and stay in Today/Tasks/calendar.
+   The currently-selected project stays listed (editing a task/block that
+   already points at an archived project) so the label is never silently
+   dropped; it is marked «آرشیوشده» in the picker. */
+function visibleProjects(projects,wsId,currentId){
+  return (projects||[]).filter(p=>(wsId===undefined||wsId===null||p.ws===wsId)
+    &&(!p.archived||p.id===currentId));
+}
+function archivedProjects(projects){
+  return (projects||[]).filter(p=>p.archived);
 }
 /* Task recurrence model (stored as a Persian string):
    'روزانه' | 'هفتگی' | 'روزهای انتخابی: شنبه، دوشنبه' (Saturday-first). */
@@ -395,7 +408,7 @@ function ensureShape(db){
     });
   });
   ['projects','tasks','blocks','habits'].forEach(k=>{if(!Array.isArray(db[k]))db[k]=[];});
-  db.projects.forEach(p=>{p.color=safeColor(p.color,'#A8AFBB');});
+  db.projects.forEach(p=>{p.color=safeColor(p.color,'#A8AFBB');p.archived=Boolean(p.archived);});
   return db;
 }
 function save(){
@@ -1000,20 +1013,36 @@ function projCard(p){
     '<span class="small muted">'+faNum(pct)+'٪ پیشرفت</span></button>'+
     '<div class="proj-actions">'+
       '<button type="button" class="btn ghost sm" data-action="edit-project" data-id="'+esc(p.id)+'">'+ic('edit','sm')+'ویرایش</button>'+
+      '<button type="button" class="btn ghost sm" data-action="archive-project" data-id="'+esc(p.id)+'">'+ic('archive','sm')+'آرشیو</button>'+
       '<button type="button" class="btn danger-ghost sm" data-action="delete-project" data-id="'+esc(p.id)+'">'+ic('trash','sm')+'حذف</button>'+
     '</div></article>';
 }
+function archivedProjRow(p){
+  const ts=DB.tasks.filter(t=>t.project===p.id);
+  const open=ts.filter(t=>!t.done).length,done=ts.filter(t=>t.done).length;
+  return '<div class="member"><span class="dot" style="background:'+safeColor(p.color,'#A8AFBB')+'"></span>'+
+    '<span class="grow" style="flex:1;min-width:0"><b>'+esc(p.name)+'</b>'+
+    '<br><span class="tiny muted">فضای «'+esc(wsById(p.ws).name)+'» · '+faNum(open)+' کار باز · '+faNum(done)+' انجام‌شده</span></span>'+
+    '<button type="button" class="btn ghost sm" data-action="unarchive-project" data-id="'+esc(p.id)+'">'+ic('habit','sm')+'بازگردانی</button>'+
+    '<button type="button" class="btn danger-ghost sm" data-action="delete-project" data-id="'+esc(p.id)+'">'+ic('trash','sm')+'حذف</button></div>';
+}
 function viewProjects(){
   const groups=DB.workspaces.map(w=>{
-    const ps=DB.projects.filter(pr=>pr.ws===w.id);
+    const ps=visibleProjects(DB.projects,w.id);
     return '<div class="proj-group-head"><span class="dot" style="background:'+safeColor(w.color)+'"></span><h2 style="font-size:16px;font-weight:800">پروژه‌های فضای «'+esc(w.name)+'»</h2>'+
       '<span class="sub">'+(w.shared?'این فضا با اعضا به اشتراک گذاشته شده است؛ تیم‌ها داخل همین فضا تعریف می‌شوند.':'خصوصی؛ فقط خودتان می‌بینید.')+'</span>'+
       '<button type="button" class="btn ghost sm" style="margin-inline-start:auto" data-action="new-project" data-id="'+esc(w.id)+'">'+ic('plus','sm')+'پروژهٔ جدید</button></div>'+
       (ps.length?'<div class="proj-grid">'+ps.map(projCard).join('')+'</div>'
         :emptyState('در این فضا پروژه‌ای نیست','پروژه‌ها را خودتان بسازید تا کارها را دسته‌بندی کنید.','',''));
   }).join('');
-  return '<div class="page-head"><div><h1>پروژه‌ها</h1><div class="sub">هر پروژه به یک فضای کاری تعلق دارد و فقط برچسب دسته‌بندی کارهای همان فضاست، نه مقصد کار. با انتخاب پروژه، کارهایش در نمای کارها فیلتر می‌شود.</div></div>'+
-    '<button type="button" class="btn primary" data-action="new-project">'+ic('plus','sm')+'پروژهٔ جدید</button></div>'+groups;
+  const archived=archivedProjects(DB.projects);
+  const archivedSec=archived.length
+    ?'<div class="proj-group-head"><span class="dot" style="background:var(--muted)"></span><h2 style="font-size:16px;font-weight:800">آرشیوشده‌ها</h2>'+
+      '<span class="sub">در انتخاب‌گرها و فیلترها دیده نمی‌شوند؛ کارهایشان سر جایشان می‌مانند.</span></div>'+
+      '<div class="card" style="padding:6px 18px">'+archived.map(archivedProjRow).join('')+'</div>'
+    :'';
+  return '<div class="page-head"><div><h1>پروژه‌ها</h1><div class="sub">هر پروژه به یک فضای کاری تعلق دارد و فقط برچسب دسته‌بندی کارهای همان فضاست، نه مقصد کار. با انتخاب پروژه، کارهایش در نمای کارها فیلتر می‌شود. پروژهٔ تمام‌شده را آرشیو کنید تا از انتخاب‌گرها کنار برود، بدون اینکه کارهایش حذف شوند.</div></div>'+
+    '<button type="button" class="btn primary" data-action="new-project">'+ic('plus','sm')+'پروژهٔ جدید</button></div>'+groups+archivedSec;
 }
 
 /* ---- workspace member management ----
@@ -1091,7 +1120,7 @@ async function removeMember(wsId,userId,name){
 function viewWorkspace(){
   const room=wsById(ui.room);
   const roomTasks=DB.tasks.filter(t=>t.ws===room.id);
-  const roomProjects=DB.projects.filter(pr=>pr.ws===room.id);
+  const roomProjects=visibleProjects(DB.projects,room.id);
   // Upcoming occurrences (recurring series expanded over the next month),
   // plus undated/past one-off blocks of this room at the end.
   const roomBlocks=DB.blocks.filter(b=>b.ws===room.id)
@@ -1247,8 +1276,8 @@ function assigneeOptions(wsId,teamId,val){
   return names.map(name=>memberOption(name,val)).join('');
 }
 function projectOptions(wsId,val){
-  return '<option value="">بدون پروژه</option>'+DB.projects.filter(pr=>pr.ws===wsId).map(pr=>
-    '<option value="'+esc(pr.id)+'"'+(pr.id===val?' selected':'')+'>'+esc(pr.name)+'</option>').join('');
+  return '<option value="">بدون پروژه</option>'+visibleProjects(DB.projects,wsId,val).map(pr=>
+    '<option value="'+esc(pr.id)+'"'+(pr.id===val?' selected':'')+'>'+esc(pr.name)+(pr.archived?' (آرشیوشده)':'')+'</option>').join('');
 }
 let modalParse=null;
 let modalManual={date:false,time:false};
@@ -1312,9 +1341,9 @@ function destLabelText(){
   return w.name+(team?' · '+team.name:'')+' · '+assigneeLabel(a);
 }
 function projectPickerHTML(wsId,val){
-  const ps=DB.projects.filter(pr=>pr.ws===wsId);
+  const ps=visibleProjects(DB.projects,wsId,val);
   return '<button type="button" class="opt" role="option" aria-selected="'+(!val)+'" data-action="tf-opt" data-kind="project" data-value="">بدون پروژه</button>'+
-    ps.map(pr=>'<button type="button" class="opt" role="option" aria-selected="'+(pr.id===val)+'" data-action="tf-opt" data-kind="project" data-value="'+esc(pr.id)+'"><span class="dot" style="background:'+safeColor(pr.color,'#A8AFBB')+'"></span>'+esc(pr.name)+'</button>').join('')+
+    ps.map(pr=>'<button type="button" class="opt" role="option" aria-selected="'+(pr.id===val)+'" data-action="tf-opt" data-kind="project" data-value="'+esc(pr.id)+'"><span class="dot" style="background:'+safeColor(pr.color,'#A8AFBB')+'"></span>'+esc(pr.name)+(pr.archived?' (آرشیوشده)':'')+'</button>').join('')+
     (ps.length?'':'<div class="tiny muted" style="padding:8px 12px">در این فضا پروژه‌ای تعریف نشده است.</div>');
 }
 function updateDestUI(){
@@ -1724,7 +1753,7 @@ function openProjectForm(wsId,existing){
     const name=String(fd.get('name')||'').trim();
     if(!name){toast('نام پروژه را بنویسید.');return;}
     const ws=existing?p.ws:String(fd.get('ws')||personalWsId());
-    if(DB.projects.some(pr=>pr.ws===ws&&pr.name===name&&(!existing||pr.id!==existing.id))){
+    if(DB.projects.some(pr=>pr.ws===ws&&!pr.archived&&pr.name===name&&(!existing||pr.id!==existing.id))){
       toast('پروژه‌ای با این نام در این فضا وجود دارد.');return;
     }
     if(existing){
@@ -1733,11 +1762,25 @@ function openProjectForm(wsId,existing){
       save();closeDialog();render();
       toast('پروژهٔ «'+name+'» ویرایش شد.');
     }else{
-      DB.projects.push({id:uid(),name:name,ws:ws,color:String(fd.get('color'))});
+      DB.projects.push({id:uid(),name:name,ws:ws,color:String(fd.get('color')),archived:false});
       save();closeDialog();render();
       toast('پروژهٔ «'+name+'» در فضای «'+wsById(ws).name+'» ساخته شد.');
     }
   });
+}
+/* Archiving is allowed with open tasks (unlike delete): the project
+   leaves pickers/filters/groups, its tasks stay exactly where they are.
+   In a shared workspace it applies to every member, same as editing. */
+function setProjectArchived(id,archived){
+  const p=projById(id);if(!p||Boolean(p.archived)===archived)return;
+  const prevFilter=ui.filters.project;
+  p.archived=archived;
+  if(archived&&ui.filters.project===id)ui.filters.project='';
+  save();render();
+  toast(archived
+    ?'پروژهٔ «'+p.name+'» آرشیو شد؛ کارهایش سر جایشان می‌مانند.'
+    :'پروژهٔ «'+p.name+'» از آرشیو بازگردانده شد.',
+    ()=>{p.archived=!archived;if(!ui.filters.project)ui.filters.project=prevFilter;save();render();});
 }
 function deleteProject(id){
   const idx=DB.projects.findIndex(pr=>pr.id===id);if(idx<0)return;
@@ -1870,7 +1913,7 @@ function openFilters(){
   openDialog(closeX+'<h2>فیلترها</h2><p class="small muted">فیلترها با هم ترکیب می‌شوند و در بالای فهرست به‌صورت برچسب قابل حذف دیده می‌شوند.</p>'+
   '<form id="filterForm" style="margin-top:14px"><div class="grid2">'+
     sel('f-ws','فضای کاری',[['','همهٔ فضاها']].concat(DB.workspaces.map(w=>[w.id,w.name])),f.ws)+
-    sel('f-project','پروژه',[['','همهٔ پروژه‌ها']].concat(DB.projects.map(p=>[p.id,p.name+' — '+wsById(p.ws).name])),f.project)+
+    sel('f-project','پروژه',[['','همهٔ پروژه‌ها']].concat(visibleProjects(DB.projects).map(p=>[p.id,p.name+' — '+wsById(p.ws).name])),f.project)+
     sel('f-status','وضعیت',[['','باز و انجام‌شده'],['open','فقط باز'],['done','فقط انجام‌شده']],f.status)+
     sel('f-date','تاریخ',[['','همهٔ تاریخ‌ها'],['today','امروز'],['week','این هفته'],['overdue','گذشته از مهلت'],['none','بدون تاریخ']],f.date)+
     sel('f-reminder','یادآور',[['','همه'],['yes','دارای یادآور'],['no','بدون یادآور']],f.reminder)+
@@ -1939,6 +1982,10 @@ const VIEWS={today:viewToday,tasks:viewTasks,calendar:viewCalendar,habits:viewHa
   projects:viewProjects,workspace:viewWorkspace,review:viewReview,settings:viewSettings};
 function render(){
   syncClock();
+  if(ui.filters.project){
+    const fp=projById(ui.filters.project);
+    if(!fp||fp.archived)ui.filters.project='';
+  }
   renderNav();
   $('#main').innerHTML=VIEWS[ui.view]();
   if(ui.view==='settings'&&NOTIF.stale)queueMicrotask(()=>refreshNotificationStatus());
@@ -2170,6 +2217,8 @@ document.addEventListener('click',e=>{
       ui.taskTab='mine';ui.filters.project=id;go('tasks');break;
     case 'new-project':openProjectForm(id||null,null);break;
     case 'edit-project':{const p=projById(id);if(p)openProjectForm(p.ws,p);break;}
+    case 'archive-project':setProjectArchived(id,true);break;
+    case 'unarchive-project':setProjectArchived(id,false);break;
     case 'delete-project':deleteProject(id);break;
     case 'remove-member':removeMember(ui.room,id,el.dataset.name||'این عضو');break;
     case 'recovery-generate':generateRecoveryCode();break;

@@ -839,7 +839,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       return null;
     }
     const byName = get(
-      'SELECT * FROM projects WHERE workspace_id = ? AND name = ? AND deleted_at IS NULL ORDER BY created_at ASC',
+      'SELECT * FROM projects WHERE workspace_id = ? AND name = ? AND deleted_at IS NULL ORDER BY archived ASC, created_at ASC',
       ws.id, ref,
     );
     if (byName) return byName;
@@ -1497,10 +1497,13 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
           continue;
         }
         if (!project) {
-          project = get(
-            'SELECT * FROM projects WHERE workspace_id = ? AND name = ? AND deleted_at IS NULL ORDER BY created_at ASC',
+          const byName = get(
+            'SELECT * FROM projects WHERE workspace_id = ? AND name = ? AND deleted_at IS NULL ORDER BY archived ASC, created_at ASC',
             ws.id, name,
           );
+          if (byName && Boolean(byName.archived) === (entry.archived === true)) {
+            project = byName;
+          }
         }
         if (project && project.workspace_id !== ws.id) {
           const otherWs = workspaceById(project.workspace_id);
