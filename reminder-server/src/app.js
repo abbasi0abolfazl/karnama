@@ -64,8 +64,17 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
   function clientKey(request) {
     const remote = request.socket?.remoteAddress || 'unknown';
     if (config.trustProxy && isTrustedProxyAddr(remote)) {
-      const xff = String(request.headers['x-forwarded-for'] || '').split(',')[0].trim();
-      if (xff && xff.length <= 64) return xff;
+      const realIp = String(request.headers['x-real-ip'] || '').trim();
+      if (realIp && realIp.length <= 64 && !isTrustedProxyAddr(realIp)) return realIp;
+      const parts = String(request.headers['x-forwarded-for'] || '')
+        .split(',')
+        .map(s => s.trim())
+        .filter(s => s && s.length <= 64);
+      // Walk from right to left (proxy-appended end) and pick the first non-trusted-proxy hop.
+      for (let i = parts.length - 1; i >= 0; i--) {
+        if (!isTrustedProxyAddr(parts[i])) return parts[i];
+      }
+      if (realIp && realIp.length <= 64) return realIp;
     }
     return remote;
   }

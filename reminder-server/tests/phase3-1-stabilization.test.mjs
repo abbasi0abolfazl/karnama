@@ -291,3 +291,29 @@ test('Phase 3.1 E1: auth rate limiting on bootstrap & invite redeem resists spoo
     db.close();
   }
 });
+
+test('Phase 3.1 E1-proxy: TRUST_PROXY=true uses rightmost non-proxy IP / X-Real-IP and resists leftmost XFF spoofing', async () => {
+  const db = openDatabase(':memory:');
+  const srv = await startServer(db, {BOOTSTRAP_RATE_LIMIT: '4', TRUST_PROXY: 'true'});
+  try {
+    let boot429 = false;
+    for (let i = 0; i < 6; i++) {
+      const r = await req(srv.baseUrl, '/workspace/bootstrap', {
+        method: 'POST',
+        headers: {
+          'X-Forwarded-For': `198.51.100.${i + 1}, 203.0.113.42`,
+          'X-Real-IP': '203.0.113.42',
+        },
+        body: {displayName: 'Attacker', bootstrapSecret: 'wrong-secret'},
+      });
+      if (r.status === 429) {
+        boot429 = true;
+        break;
+      }
+    }
+    assert.equal(boot429, true, 'Expected 429 when TRUST_PROXY=true even with rotating leftmost spoofed XFF');
+  } finally {
+    await srv.close();
+    db.close();
+  }
+});

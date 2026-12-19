@@ -1416,7 +1416,7 @@ document.addEventListener('click',e=>{
     case 'add-team-member':{
       const room=wsById(ui.room);
       const team=(room.teams||[]).find(t=>t.id===id);
-      const sel=document.querySelector('[data-team-add="'+id+'"]');
+      const sel=[...document.querySelectorAll('[data-team-add]')].find(el=>el.dataset.teamAdd===id);
       if(team&&sel&&sel.value&&!team.members.includes(sel.value)){
         team.members.push(sel.value);save();render();
         toast('«'+sel.value+'» به تیم «'+team.name+'» اضافه شد.');

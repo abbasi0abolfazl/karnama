@@ -1,0 +1,23 @@
+{
+  "phase": "3.1",
+  "verdict": "READY FOR SELF-HOSTED RELEASE REVIEW",
+  "branch": "private/v5-release-stabilization",
+  "recovery_tag": "phase3-1-recovery-base",
+  "baseline_sha": "d70babdf254d81d0033d5db7ce59cc2a1640ec7b",
+  "fork_main_reviewed": "d81cf598ee704f8e64e588a5b291c88aa61ba458",
+  "upstream_main_reviewed": "690595db8b3c9169f5617d9439f1608c1255288a",
+  "tests": {
+    "node_legacy": "103/103 PASS",
+    "backend_mjs": "20/20 PASS",
+    "phase0d1_regression": "3/3 PASS",
+    "phase3_e2e_browser": "17/17 PASS",
+    "phase3_1_browser": "19/19 PASS",
+    "docker_compose": "PASS (non-root, CSP/headers, restart, down/up, backup/restore)",
+    "live_google": "NOT VERIFIED",
+    "live_gemini": "NOT VERIFIED",
+    "physical_push": "NOT VERIFIED",
+    "ios_safari_speech": "NOT VERIFIED"
+  },
+  "unresolved_critical": 0,
+  "unresolved_high": 0
+}
