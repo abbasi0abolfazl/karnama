@@ -170,7 +170,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
     return db.prepare('SELECT u.id, u.display_name, u.created_at FROM user_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?').get(tokenHash) || null;
   };
 
-  return async (request, response) => {
+  const handler = async (request, response) => {
     const url = new URL(request.url, `http://${request.headers.host || 'localhost'}`);
     const path = url.pathname;
     const reply = (status, data = {}) => {
@@ -431,7 +431,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       }
       const devDel = /^\/workspace\/devices\/([^/]+)$/.exec(path);
       if (devDel && request.method === 'DELETE') {
-        const res = revokeDevice(db, { actorUserId: user.id, actorRole: user.role, workspaceId: user.workspaceId, deviceId: decodeURIComponent(devDel[1]) });
+        const res = revokeDevice(db, { actorUserId: user.id, workspaceId: user.workspaceId, deviceId: decodeURIComponent(devDel[1]) });
         if (!res.error) {
           notifyAuthChange(res);
           v5Handler.closeStreams({deviceId: res.revokedDeviceId});
@@ -897,5 +897,32 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
     }
 
     return reply(404);
+  };
+
+  // Top-level guard: an unhandled error anywhere above is logged
+  // server-side (method + path + stack; never headers, body, or the
+  // query string, which can carry tokens, and id-like path segments are
+  // redacted) and answered with a generic 500 instead of hanging or
+  // leaking internals. The v5 handler keeps its own try/catch and
+  // {error:'internal'} shape; this only sees what escapes it.
+  return async (request, response) => {
+    try {
+      await handler(request, response);
+    } catch (err) {
+      let path = '(unparseable url)';
+      try {
+        path = new URL(request.url, 'http://localhost').pathname
+          .split('/')
+          .map(seg => (/^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(seg) || /^[0-9a-f]{32,}$/i.test(seg) ? ':id' : seg))
+          .join('/');
+      } catch { /* keep placeholder */ }
+      console.error(`[karnama] unhandled error ${request.method || '?'} ${path}`, err);
+      if (!response.headersSent) {
+        response.writeHead(500, {'Content-Type': 'application/json', 'Cache-Control': 'no-store'});
+        response.end(JSON.stringify({error: 'internal'}));
+      } else if (!response.writableEnded) {
+        response.end();
+      }
+    }
   };
 }

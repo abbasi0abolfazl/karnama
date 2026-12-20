@@ -10,6 +10,16 @@ services:
       TRUST_PROXY: "true"
     volumes:
       - karnama_data:/data
+    # Small-VPS guardrails: a runaway process cannot starve the host or fill
+    # the disk with logs. mem_limit/cpus are honored by Docker Compose
+    # (non-Swarm); logging caps each service at ~30 MB of retained logs.
+    mem_limit: 512m
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 5s
@@ -27,6 +37,13 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+    mem_limit: 256m
+    cpus: 0.5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1/health"]
       interval: 10s

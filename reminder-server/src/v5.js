@@ -35,6 +35,13 @@
 //                                        are written to the caller's own
 //                                        private_plans row only. baseVersion is
 //                                        advisory (last-write-wins reconcile);
+//                                        a stale baseVersion whose payload
+//                                        overwrites entities modified on the
+//                                        server after baseVersion is accepted
+//                                        but reported as staleWarning
+//                                        {overwrittenCount, overwritten:
+//                                        [{type,id,title}], message} plus a
+//                                        warnings entry (see syncState).
 //                                        version bumps only when something
 //                                        actually changed, so retrying the same
 //                                        payload is a no-op returning the same
@@ -78,6 +85,7 @@
 // row. Personal and V5-created shared workspaces get no owner membership row
 // (see migration 006 note about authenticateSession's LIMIT 1 join).
 import {createHash, randomUUID} from 'node:crypto';
+import {recordSyncVersion, syncVersionCreatedAt} from './auth.js';
 
 // Matches nginx client_max_body_size 4m (deploy/nginx.conf): whole-state
 // sync payloads for large accounts must not 413 at either layer.
@@ -512,7 +520,9 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
   }
 
   function ensureSyncState(userId) {
-    run('INSERT OR IGNORE INTO v5_sync_state (user_id, version, updated_at) VALUES (?, 1, ?)', userId, nowMs());
+    const now = nowMs();
+    const info = run('INSERT OR IGNORE INTO v5_sync_state (user_id, version, updated_at) VALUES (?, 1, ?)', userId, now);
+    if (info.changes) recordSyncVersion(db, userId, now);
   }
   const syncVersion = userId => get('SELECT version FROM v5_sync_state WHERE user_id = ?', userId)?.version ?? 1;
   function bumpVersions(userIds) {
@@ -523,6 +533,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
          ON CONFLICT(user_id) DO UPDATE SET version = version + 1, updated_at = excluded.updated_at`,
         id, now,
       );
+      recordSyncVersion(db, id, now);
     }
     queueNotify(userIds);
   }
@@ -1344,6 +1355,89 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     return team;
   }
 
+  // ---- stale-overwrite detection ---------------------------------------------
+  // Snapshot of every entity a sync payload can change, taken before and
+  // after reconcile. An entity counts as overwritten when this sync
+  // changed/deleted it AND it had been modified on the server after the
+  // client's baseVersion became current (entity updated_at vs the
+  // v5_sync_version_log timestamp for baseVersion; millisecond
+  // resolution, so a change in the same ms as the base bump can be
+  // missed). Workspaces/teams carry no updated_at, and baseVersions
+  // predating the log have no timestamp: both fall back to counting any
+  // change this sync makes, i.e. warning conservatively rather than
+  // silently. Private plans report as their task, habit entries as
+  // their habit, so the summary names what the user recognizes.
+  function snapshotSyncEntities(userId) {
+    const snap = new Map();
+    const put = (key, type, id, title, updatedAt, row) => {
+      const {updated_at, version, deleted_at, ...content} = row;
+      snap.set(key, {
+        type, id, title: title ?? null, updatedAt: updatedAt ?? null,
+        fingerprint: JSON.stringify(content),
+      });
+    };
+    const workspaces = accessibleWorkspaces(userId);
+    const wsIds = workspaces.map(w => w.id);
+    for (const ws of workspaces) put(`workspace:${ws.id}`, 'workspace', ws.id, ws.name, null, ws);
+    if (wsIds.length) {
+      const ph = wsIds.map(() => '?').join(',');
+      for (const p of all(`SELECT * FROM projects WHERE workspace_id IN (${ph}) AND deleted_at IS NULL`, ...wsIds)) {
+        put(`project:${p.id}`, 'project', p.id, p.name, p.updated_at, p);
+      }
+      const teamRows = all(
+        `SELECT * FROM workspace_teams WHERE workspace_id IN (${ph}) AND deleted_at IS NULL`, ...wsIds);
+      for (const t of teamRows) {
+        const members = all(
+          'SELECT user_id FROM workspace_team_members WHERE team_id = ? ORDER BY user_id', t.id,
+        ).map(r => r.user_id);
+        put(`team:${t.id}`, 'team', t.id, t.name, null, {...t, members});
+      }
+    }
+    const taskRows = visibleTaskRows(userId);
+    const taskTitles = new Map(taskRows.map(t => [t.id, t.title]));
+    for (const t of taskRows) put(`task:${t.id}`, 'task', t.id, t.title, t.updated_at, t);
+    for (const plan of all('SELECT * FROM private_plans WHERE user_id = ?', userId)) {
+      put(`plan:${plan.task_id}`, 'task', plan.task_id,
+        taskTitles.get(plan.task_id) ?? null, plan.updated_at, plan);
+    }
+    for (const b of all(
+      `SELECT b.* FROM time_blocks b
+       JOIN workspaces w ON w.id = b.workspace_id
+       LEFT JOIN workspace_memberships wm
+         ON wm.workspace_id = w.id AND wm.user_id = ? AND wm.status = 'active'
+       WHERE b.deleted_at IS NULL
+         AND (b.owner_id = ? OR (b.visibility = 'shared' AND (w.owner_user_id = ? OR wm.user_id IS NOT NULL)))`,
+      userId, userId, userId,
+    )) {
+      put(`block:${b.id}`, 'block', b.id, b.title, b.updated_at, b);
+    }
+    const habitRows = all('SELECT * FROM habits WHERE user_id = ? AND deleted_at IS NULL', userId);
+    const habitNames = new Map(habitRows.map(h => [h.id, h.name]));
+    for (const h of habitRows) put(`habit:${h.id}`, 'habit', h.id, h.name, h.updated_at, h);
+    for (const e of all('SELECT * FROM habit_entries WHERE user_id = ?', userId)) {
+      put(`entry:${e.habit_id}:${e.date}`, 'habit', e.habit_id,
+        habitNames.get(e.habit_id) ?? null, e.updated_at, e);
+    }
+    return snap;
+  }
+  function overwrittenEntities(before, after, baseVersionAt) {
+    const byEntity = new Map();
+    for (const [key, prev] of before) {
+      const next = after.get(key);
+      if (next && next.fingerprint === prev.fingerprint) continue;
+      const modifiedAfterBase = baseVersionAt === null
+        || prev.updatedAt === null
+        || prev.updatedAt > baseVersionAt;
+      if (!modifiedAfterBase) continue;
+      const entityKey = `${prev.type}:${prev.id}`;
+      if (!byEntity.has(entityKey)) {
+        byEntity.set(entityKey, {type: prev.type, id: prev.id, title: prev.title});
+      }
+    }
+    return [...byEntity.values()];
+  }
+  const faDigits = n => String(n).replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[d]);
+
   // ---- sync ------------------------------------------------------------------
   function syncState(user, body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_sync');
@@ -1382,6 +1476,22 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       const versionBefore = syncVersion(user.id);
       const baseVersion = has(body, 'baseVersion') && Number.isInteger(body.baseVersion) ? body.baseVersion : null;
       const staleBaseVersion = baseVersion !== null && baseVersion > 0 && baseVersion < versionBefore;
+      // Stale-overwrite policy: accept-but-warn, never reject-and-repull.
+      // Rejecting a stale sync would wedge the client: its dirty cache
+      // retries the same payload forever and pullState refuses to run
+      // while dirty, so the offline edits in that payload could never
+      // land and there is no merge UI to resolve them with. The server
+      // also cannot distinguish "no local edits, payload is the old
+      // snapshot" (safe to reject) from "offline edits to exactly the
+      // entities that changed on the server" (rejecting loses them).
+      // So reconcile stays last-write-wins, the response carries the
+      // fresh state the client adopts, and staleWarning names the
+      // entities whose newer server changes were overwritten so the
+      // user can redo them. Snapshot only when stale: fresh syncs (the
+      // overwhelmingly common case) pay nothing.
+      const staleSnapshot = staleBaseVersion ? snapshotSyncEntities(user.id) : null;
+      const baseVersionAt = staleBaseVersion
+        ? syncVersionCreatedAt(db, user.id, baseVersion) : null;
       const wsMap = new Map(); // client ref -> workspace row
       const deletedWsRefs = new Set(); // refs to tombstoned workspaces
       const nestedTeams = [];
@@ -1871,9 +1981,35 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         markChanged(op, ws);
       }
 
+      let staleWarning = null;
+      if (staleSnapshot) {
+        const overwritten = overwrittenEntities(
+          staleSnapshot, snapshotSyncEntities(user.id), baseVersionAt);
+        if (overwritten.length) {
+          const titles = overwritten.map(o => o.title).filter(Boolean).slice(0, 3);
+          const message = 'نسخهٔ کهنهٔ این دستگاه روی تغییرات تازه‌تر بازنویسی شد ('
+            + faDigits(overwritten.length) + ' مورد'
+            + (titles.length ? ': ' + titles.map(t => `«${t}»`).join('، ') : '')
+            + '). تغییرات تازه‌تر آن موردها از دست رفت؛ در صورت نیاز دوباره اعمالشان کنید.';
+          staleWarning = {
+            type: 'stale_overwrite',
+            baseVersion,
+            serverVersion: versionBefore,
+            overwrittenCount: overwritten.length,
+            overwritten: overwritten.slice(0, 20),
+            message,
+          };
+          // Also a plain warnings entry so older clients, which only
+          // render warnings, still tell the user instead of staying silent.
+          warn(syncCtx, 'stale_overwrite', null, message);
+        }
+      }
       finishOp(op);
       const stateOut = projection(user);
-      return {version: stateOut.version, staleBaseVersion, warnings: syncCtx.warnings, state: stateOut};
+      return {
+        version: stateOut.version, staleBaseVersion, staleWarning,
+        warnings: syncCtx.warnings, state: stateOut,
+      };
     });
   }
 

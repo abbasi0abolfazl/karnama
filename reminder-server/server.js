@@ -20,10 +20,19 @@ const app = createApp({db, config});
 const scheduler = startScheduler(db, config);
 
 const server = createServer((req, res) => {
-  app(req, res).catch(() => {
+  // Last resort only: app.js already catches, logs, and answers generic
+  // 500s itself. If anything still escapes (e.g. the response write
+  // failed), log method + path (no query/headers: they can carry
+  // tokens) with the stack and answer the same generic shape.
+  app(req, res).catch(err => {
+    let path = '(unparseable url)';
+    try { path = new URL(req.url, 'http://localhost').pathname; } catch { /* keep placeholder */ }
+    console.error(`[karnama] unhandled error ${req.method || '?'} ${path}`, err);
     if (!res.headersSent) {
       res.writeHead(500, {'Content-Type': 'application/json', 'Cache-Control': 'no-store'});
-      res.end(JSON.stringify({error: 'internal_error'}));
+      res.end(JSON.stringify({error: 'internal'}));
+    } else if (!res.writableEnded) {
+      res.end();
     }
   });
 });

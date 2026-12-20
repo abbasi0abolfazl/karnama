@@ -291,6 +291,22 @@ function habitHistoryLabels(todayIso){
   const short=['ش','ی','د','س','چ','پ','ج'];
   return Array.from({length:7},(_,i)=>short[isoDowIdx(isoAddDays(todayIso,i-6))]);
 }
+/* Stale-overwrite warning from a sync response: this device's old
+   snapshot overwrote newer server changes (server accepted the sync,
+   last-write-wins, and names what was lost). Returns the Persian toast
+   text, or null when the response carries no such warning. Self-
+   contained digit conversion so the pure-logic tests can run it as-is. */
+function staleOverwriteMessage(data){
+  const w=data&&data.staleWarning;
+  if(!w||!(w.overwrittenCount>0))return null;
+  const fa=n=>String(n).replace(/\d/g,d=>'۰۱۲۳۴۵۶۷۸۹'[d]);
+  const titles=(Array.isArray(w.overwritten)?w.overwritten:[])
+    .map(o=>o&&o.title).filter(Boolean).slice(0,3);
+  return 'نسخهٔ کهنهٔ این دستگاه روی تغییرات تازه‌تر بازنویسی شد ('
+    +fa(w.overwrittenCount)+' مورد'
+    +(titles.length?': '+titles.map(t=>'«'+t+'»').join('، '):'')
+    +'). تغییرات تازه‌تر آن موردها از دست رفت؛ در صورت نیاز دوباره اعمالشان کنید.';
+}
 /* == end v5 pure logic == */
 
 /* ================= seed data ================= */
@@ -2654,7 +2670,18 @@ async function syncNow(force){
     if(sentEpoch!==authEpoch||CURRENT_USER?.id!==sentUserId){syncing=false;return;}
     if(status===200){
       noteSyncSuccess();
-      showSyncWarnings(data.warnings);
+      /* Stale overwrite: the server accepted this device's old snapshot
+         over newer changes and says what was lost. Toast it once, here:
+         SYNC_VERSION advances to the response version below, so the
+         next sync is no longer stale and this cannot loop. The same
+         warning also rides in data.warnings for older clients; drop
+         that copy so it is not shown twice. The response state adopted
+         below is the fresh server state either way. */
+      const staleMsg=staleOverwriteMessage(data);
+      showSyncWarnings(staleMsg&&Array.isArray(data.warnings)
+        ?data.warnings.filter(w=>!w||w.type!=='stale_overwrite')
+        :data.warnings);
+      if(staleMsg)toast(staleMsg);
       SYNC_VERSION=data.version||SYNC_VERSION;
       lsSet(sentUserId,'version',String(SYNC_VERSION));
       subtractDeleted(sentDeleted);

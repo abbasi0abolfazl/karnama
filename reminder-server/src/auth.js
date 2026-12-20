@@ -521,11 +521,32 @@ export function authorizeAndRedeemPairing(db, { code, deviceName = 'دستگاه
   }
 }
 
-export function revokeDevice(db, { actorUserId, actorRole, workspaceId, deviceId }) {
+export function revokeDevice(db, { actorUserId, workspaceId, deviceId }) {
   const dev = db.prepare('SELECT id, user_id, status FROM devices WHERE id = ?').get(deviceId);
   if (!dev) return { status: 404, error: 'device_not_found' };
-  if (dev.user_id !== actorUserId && actorRole !== 'owner') {
-    return { status: 403, error: 'forbidden' };
+  // Authorization is per-device-owner, never from the actor's session
+  // role: every bootstrapped user is 'owner' of their personal
+  // workspace, so the old actorRole check let any owner revoke any
+  // device whose UUID they knew. Allowed: the device's own user
+  // (settings device list), or the owner of a shared workspace the
+  // device's user actively belongs to. A co-owner (owner-role member)
+  // may not revoke the workspace owner's own device.
+  let auditWorkspaceId = workspaceId;
+  if (dev.user_id !== actorUserId) {
+    const shared = db.prepare(
+      `SELECT w.id FROM workspaces w
+       LEFT JOIN workspace_memberships actor_m
+         ON actor_m.workspace_id = w.id AND actor_m.user_id = ? AND actor_m.status = 'active'
+       LEFT JOIN workspace_memberships target_m
+         ON target_m.workspace_id = w.id AND target_m.user_id = ? AND target_m.status = 'active'
+       WHERE w.kind = 'shared'
+         AND (w.owner_user_id = ? OR actor_m.role = 'owner')
+         AND (target_m.user_id IS NOT NULL OR w.owner_user_id = ?)
+         AND NOT (w.owner_user_id = ? AND w.owner_user_id <> ?)
+       LIMIT 1`
+    ).get(actorUserId, dev.user_id, actorUserId, dev.user_id, dev.user_id, actorUserId);
+    if (!shared) return { status: 403, error: 'forbidden' };
+    auditWorkspaceId = shared.id;
   }
   const now = Date.now();
   db.exec('BEGIN IMMEDIATE');
@@ -534,7 +555,7 @@ export function revokeDevice(db, { actorUserId, actorRole, workspaceId, deviceId
     db.prepare('UPDATE auth_sessions SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL').run(now, deviceId);
     db.prepare('DELETE FROM device_pairing_requests WHERE authorized_device_id = ? AND redeemed_at IS NULL').run(deviceId);
     db.prepare('DELETE FROM push_devices WHERE device_id = ?').run(deviceId);
-    audit(db, { workspaceId, actorUserId, eventType: 'device_revoked', targetId: deviceId, now });
+    audit(db, { workspaceId: auditWorkspaceId, actorUserId, eventType: 'device_revoked', targetId: deviceId, now });
     bumpSyncVersions(db, [dev.user_id], now);
     db.exec('COMMIT');
     return { status: 200, ok: true, notifyUserIds: [dev.user_id], revokedDeviceId: deviceId, revokedUserId: dev.user_id };
@@ -542,6 +563,30 @@ export function revokeDevice(db, { actorUserId, actorRole, workspaceId, deviceId
     try { db.exec('ROLLBACK'); } catch {}
     throw err;
   }
+}
+
+// A recovery code must not outlive the account's last workspace
+// membership: redeemRecoveryCode re-provisions a personal workspace +
+// owner membership for a user with none, so a member removed from their
+// only workspace could otherwise resurrect a working account with a
+// code generated before removal. Device/session revocation alone does
+// NOT invalidate the code while a membership remains — regaining access
+// after losing every device is exactly what the code exists for (the
+// legacy revokeMember below kills all devices/sessions, but a target
+// who still belongs to another workspace keeps their way back in).
+// Call inside the removal transaction, after the membership update.
+function invalidateRecoveryCodeIfNoMemberships(db, { userId, actorUserId, workspaceId, now }) {
+  const active = db.prepare(
+    "SELECT COUNT(*) AS n FROM workspace_memberships WHERE user_id = ? AND status = 'active'"
+  ).get(userId).n;
+  if (active > 0) return false;
+  const info = db.prepare(
+    'UPDATE users SET recovery_code_hash = NULL WHERE id = ? AND recovery_code_hash IS NOT NULL'
+  ).run(userId);
+  if (info.changes > 0) {
+    audit(db, { workspaceId, actorUserId, eventType: 'recovery_code_invalidated', targetId: userId, now });
+  }
+  return info.changes > 0;
 }
 
 export function revokeMember(db, { actorUserId, workspaceId, targetUserId }) {
@@ -578,6 +623,7 @@ export function revokeMember(db, { actorUserId, workspaceId, targetUserId }) {
       db.exec('ROLLBACK');
       return { status: 404, error: 'member_not_found' };
     }
+    invalidateRecoveryCodeIfNoMemberships(db, { userId: targetUserId, actorUserId, workspaceId, now });
     db.prepare('UPDATE devices SET status = ?, revoked_at = ? WHERE user_id = ?').run('revoked', now, targetUserId);
     db.prepare('UPDATE auth_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(now, targetUserId);
     db.prepare('DELETE FROM device_pairing_requests WHERE user_id = ? AND redeemed_at IS NULL').run(targetUserId);
@@ -710,6 +756,50 @@ export function redeemRecoveryCode(db, { code, deviceName = 'دستگاه باز
 // workspace and keep everything else.
 // ---------------------------------------------------------------------------
 
+// Sync-version timestamp log: when each per-user sync version became
+// current. v5.js stale-overwrite detection compares entity updated_at
+// against the moment the client's baseVersion was current to tell
+// "modified on the server after baseVersion" apart from a legitimate
+// offline edit of an untouched entity. Lazily created like
+// pairing_attempts (no migration); versions that predate the log have
+// no row and stale detection falls back to warning conservatively.
+// Only the newest 1000 versions per user are kept.
+function ensureSyncVersionLog(db) {
+  // No ready-cache: this runs inside caller transactions, and a rollback
+  // would undo the CREATE while a cache still claimed the table exists.
+  db.exec(`CREATE TABLE IF NOT EXISTS v5_sync_version_log (
+    user_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, version)
+  )`);
+}
+
+// Record the user's current v5_sync_state version as becoming current
+// at `now`. Call right after bumping (or first creating) the row,
+// inside the same transaction.
+export function recordSyncVersion(db, userId, now = Date.now()) {
+  ensureSyncVersionLog(db);
+  const row = db.prepare('SELECT version FROM v5_sync_state WHERE user_id = ?').get(userId);
+  if (!row) return;
+  db.prepare(
+    `INSERT INTO v5_sync_version_log (user_id, version, created_at) VALUES (?, ?, ?)
+     ON CONFLICT(user_id, version) DO UPDATE SET created_at = excluded.created_at`
+  ).run(userId, row.version, now);
+  db.prepare('DELETE FROM v5_sync_version_log WHERE user_id = ? AND version < ?')
+    .run(userId, row.version - 1000);
+}
+
+// When `version` became current for the user, or null when unknown
+// (predates the log, pruned, or never existed).
+export function syncVersionCreatedAt(db, userId, version) {
+  ensureSyncVersionLog(db);
+  const row = db.prepare(
+    'SELECT created_at FROM v5_sync_version_log WHERE user_id = ? AND version = ?'
+  ).get(userId, version);
+  return row ? row.created_at : null;
+}
+
 // Mirror of v5.js bumpVersions() without the SSE push (the subscriber map
 // lives in the v5 handler closure). Callers return the bumped user ids as
 // notifyUserIds and app.js pushes them through v5Handler.notifyUsers so
@@ -720,6 +810,7 @@ function bumpSyncVersions(db, userIds, now) {
       `INSERT INTO v5_sync_state (user_id, version, updated_at) VALUES (?, 1, ?)
        ON CONFLICT(user_id) DO UPDATE SET version = version + 1, updated_at = excluded.updated_at`
     ).run(id, now);
+    recordSyncVersion(db, id, now);
   }
 }
 
@@ -805,6 +896,11 @@ export function removeWorkspaceMember(db, { workspaceId, actorUserId, targetUser
       db.exec('ROLLBACK');
       return { status: 404, error: 'member_not_found' };
     }
+    // Losing the last active membership also kills the recovery code
+    // (see invalidateRecoveryCodeIfNoMemberships); sessions/devices are
+    // deliberately left alone below, they simply stop authenticating
+    // when no active membership remains.
+    invalidateRecoveryCodeIfNoMemberships(db, { userId: targetUserId, actorUserId, workspaceId, now });
     // Team memberships in this workspace's teams only.
     db.prepare(
       `DELETE FROM workspace_team_members

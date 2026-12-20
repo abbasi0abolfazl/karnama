@@ -208,7 +208,7 @@ test('W1-RECOVERY-RATE: redeem attempts eventually 429', async () => {
   }
 });
 
-test('W1-RECOVERY-LOCKOUT: member removed from only workspace recovers into a working session', async () => {
+test('W1-RECOVERY-LOCKOUT: removal from last workspace invalidates the recovery code', async () => {
   const db = openDatabase(':memory:');
   const srv = await startTestServer(db);
   try {
@@ -222,20 +222,17 @@ test('W1-RECOVERY-LOCKOUT: member removed from only workspace recovers into a wo
     const del = await req(srv.baseUrl, `/workspace/members?workspaceId=${wsId}&userId=${member.id}`,
       {method: 'DELETE', cookie: owner.cookie, csrfToken: owner.csrf});
     assert.equal(del.status, 200, JSON.stringify(del.data));
-    // No active membership left: old session no longer authenticates.
+    // No active membership left: old session no longer authenticates,
+    // and the pre-removal recovery code is invalidated with it — it
+    // must not resurrect a personal account for the removed member.
     assert.equal((await req(srv.baseUrl, '/workspace/status', {cookie: member.cookie})).data.authenticated, false);
-
+    assert.equal(
+      db.prepare('SELECT recovery_code_hash FROM users WHERE id = ?').get(member.id).recovery_code_hash,
+      null);
     const rec = await req(srv.baseUrl, '/auth/recover',
       {method: 'POST', body: {code: gen.data.recoveryCode}});
-    assert.equal(rec.status, 201, JSON.stringify(rec.data));
-    const recCookie = rec.setCookie.split(';')[0];
-    const status = await req(srv.baseUrl, '/workspace/status', {cookie: recCookie});
-    assert.equal(status.data.authenticated, true);
-    assert.equal(status.data.user.id, member.id);
-    // Recovered into their own personal workspace, not the shared one.
-    const state = await req(srv.baseUrl, '/api/v5/state', {cookie: recCookie});
-    assert.equal(state.status, 200, JSON.stringify(state.data));
-    assert.ok(!state.data.state.workspaces.some(w => w.id === wsId));
+    assert.equal(rec.status, 400, JSON.stringify(rec.data));
+    assert.deepEqual(rec.data, {error: 'invalid_recovery_code'});
   } finally {
     await srv.close();
     db.close();
