@@ -105,18 +105,20 @@ test('join landing: #join= fragment, name-only form, info + redeem endpoints', (
   const end = source.indexOf('}else if(bootstrapped&&landing.invite){');
   assert.ok(start >= 0 && end > start, 'dedicated join branch before workspace invite');
   const branch = source.slice(start, end);
-  assert.match(branch, /<h2>دعوت به کارنامه<\/h2>/);
-  assert.match(branch, /name="joinToken"/);
-  assert.match(branch, /نام نمایشی شما/);
-  assert.match(branch, /ساخت حساب و ورود/);
+  assert.match(branch, /mountAuth\(authJoinHTML\(landing\.join\)\)/);
+  assert.match(source, /به کارنامه دعوت شده‌اید/);
+  assert.match(source, /name="joinToken"/);
+  assert.match(source, /نام نمایشی شما/);
+  assert.match(source, /ساخت حساب و ورود/);
   assert.ok(!branch.includes('bootstrapSecret'), 'no bootstrap secret on join landing');
   assert.ok(!branch.includes('pairCode'), 'no pairing field on join landing');
   assert.match(source, /api\('\/site\/invitations\/info',\{method:'POST',body:JSON\.stringify\(\{token:landing\.join\}\)\}\)/);
   assert.match(source, /api\('\/site\/invitations\/redeem',\{method:'POST',body:JSON\.stringify\(\{token:String\(fd\.get\('joinToken'\)/);
-  assert.match(source, /landing\.join\?'ساخت حساب ناموفق بود/);
+  assert.match(source, /kind==='join'/);
+  assert.match(source, /ساخت حساب ناموفق بود/);
 });
 
 test('service worker: cache bumped and /site/ treated as API', () => {
-  assert.match(sw, /karnama-v125-private/);
+  assert.match(sw, /karnama-v126-private/);
   assert.match(sw, /p\.startsWith\('\/site\/'\)/);
 });

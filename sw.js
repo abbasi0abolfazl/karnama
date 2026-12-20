@@ -1,4 +1,4 @@
-const C = 'karnama-v125-private';
+const C = 'karnama-v126-private';
 const FILES = ['./', './v5.html', './v5-app.js', './qr.js', './index.html', './core.js?v=114', './memory.js?v=114', './behavior.js?v=114', './study.js?v=114', './graph.js?v=114', './decision.js?v=114', './clarify.js?v=114', './team.js?v=114', './views.js?v=114', './style.css?v=114', './manifest.json?v=114', './icon-192.png?v=114', './icon-512.png?v=114', './icon-maskable.png?v=114', './logo-karnama.png?v=114'];
 const PUBLIC_ASSET_PATHS = new Set(['/', '/v5.html', '/v5-app.js', '/qr.js', '/index.html', '/core.js', '/memory.js', '/behavior.js', '/study.js', '/graph.js', '/decision.js', '/clarify.js', '/team.js', '/views.js', '/style.css', '/manifest.json', '/icon-192.png', '/icon-512.png', '/icon-maskable.png', '/logo-karnama.png']);
 self.addEventListener('install', e => {

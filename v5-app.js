@@ -35,6 +35,11 @@ const P={
  chevU:'<path d="M5 15l7-7 7 7"/>',
  user:'<circle cx="12" cy="8" r="3.6"/><path d="M4.5 20.5a7.5 7.5 0 0 1 15 0"/>',
  folder:'<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8A2 2 0 0 1 21 9.5V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/>',
+ phone:'<rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M10.5 18.5h3"/>',
+ link:'<path d="M10 14a5 5 0 0 0 7.1 0l2.4-2.4a5 5 0 0 0-7.1-7.1L11 5.9"/><path d="M14 10a5 5 0 0 0-7.1 0L4.5 12.4a5 5 0 0 0 7.1 7.1L13 18.1"/>',
+ shield:'<path d="M12 3l7 2.8V12c0 4.4-2.9 7.4-7 9-4.1-1.6-7-4.6-7-9V5.8L12 3z"/><path d="M9 11.8l2.2 2.2L15.5 9.7"/>',
+ key:'<circle cx="8" cy="15.5" r="4.5"/><path d="M11.3 12.2L20 3.5M16.5 7l3 3M13.8 9.7l2.4 2.4"/>',
+ eyeOff:'<path d="M2.5 12S6 5.5 12 5.5c1.9 0 3.6.5 5.1 1.3M21.5 12S18 18.5 12 18.5c-1.7 0-3.3-.4-4.7-1.1"/><path d="M9.6 9.8a3 3 0 0 0 4.4 4M4 4l16 16"/>',
  archive:'<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/>'
 };
 const ic=(n,cls)=>'<svg class="ic '+(cls||'')+'" viewBox="0 0 24 24" aria-hidden="true">'+P[n]+'</svg>';
@@ -2850,6 +2855,7 @@ document.addEventListener('click',e=>{
     case 'recovery-generate':generateRecoveryCode();break;
     case 'auth-recovery':showRecoveryForm();break;
     case 'auth-back':showAuth(true);break;
+    case 'auth-cancel-landing':clearLandingParams();showAuth(true);break;
     case 'room':ui.room=id;render();break;
     case 'carry-over':{
       const t=taskById(id);if(!t)break;
@@ -3593,146 +3599,438 @@ function clearLandingParams(){
   LANDING={invite:'',join:'',pair:'',view:'',tab:'',gcal:'',gcalReason:''};
   try{history.replaceState(null,'',location.pathname);}catch(e){}
 }
-/* Account recovery: reachable only from the generic auth screen, so the
-   dedicated invite/pair landings are untouched. The dialog stays locked
-   exactly like the other auth forms. */
-function showRecoveryForm(){
+/* ================= full-page auth (login redesign) =================
+   Replaces the locked modal over the empty app with a branded full-page
+   entry. Security behavior is unchanged: fragment tokens were already
+   cleared from the URL by landingParams(), the app behind stays covered
+   (and inert) until authenticated, endpoints/rate limits/generic errors
+   are the server's, exactly as before. */
+/* == auth screen builders (pure, tested) == */
+function authBrandHTML(){
+  return '<aside class="auth-brand">'+
+    '<div class="auth-brand-row"><span class="auth-mark" aria-hidden="true">ک</span>'+
+    '<span><span class="auth-wordmark">کارنامه</span><span class="auth-tagline">کابین شخصی شما</span></span></div>'+
+    '<p class="auth-lead">کارها، زمان و عادت‌ها؛<br><span class="lime">همه در یک کابین آرام.</span></p>'+
+    '<p class="auth-sub">بدون رمز عبور و بدون حساب گوگل. هر دستگاه با کد خودش وصل می‌شود و برنامهٔ خصوصی شما همیشه خصوصی می‌ماند.</p>'+
+    '<ul class="auth-cabin">'+
+    '<li><span class="ci">'+ic('tasks')+'</span><span><b>کارها و پروژه‌ها</b><span>شخصی یا مشترک، با زیرکار و گزارش پیشرفت</span></span></li>'+
+    '<li><span class="ci">'+ic('cal')+'</span><span><b>بلوک‌های زمانی و تقویم</b><span>روزتان را پیش از شروعش ببینید</span></span></li>'+
+    '<li><span class="ci">'+ic('habit')+'</span><span><b>عادت‌ها و مرور هفتگی</b><span>پیشرفت آرام، بدون بازی و امتیاز</span></span></li>'+
+    '</ul>'+
+    '<p class="auth-foot">'+ic('shield','sm')+'داده‌های شما روی سرور خودتان می‌ماند.</p>'+
+  '</aside>';
+}
+function authShellHTML(card,under){
+  return '<div class="auth-entry">'+authBrandHTML()+
+    '<main class="auth-col"><section class="auth-panel">'+card+
+    (under?'<p class="auth-under">'+under+'</p>':'')+
+    '</section></main></div>';
+}
+function authErrHTML(id){
+  return '<p class="auth-err" id="'+id+'" role="alert"></p>';
+}
+function authEyeHTML(targetId,label){
+  return '<button type="button" class="auth-eye" data-auth-eye="'+targetId+'" aria-label="نمایش '+label+'">'+ic('eye')+'</button>';
+}
+function authLoginHTML(){
+  return authShellHTML(
+  '<div class="auth-card"><h1>خوش برگشتید</h1>'+
+  '<p class="lede">برای ورود به کارنامه، یکی از دو کد را وارد کنید.</p>'+
+  '<div class="auth-seg" role="tablist" aria-label="روش ورود">'+
+    '<button type="button" role="tab" data-auth-method="pair" aria-selected="true">'+ic('phone','sm')+'کد جفت‌سازی</button>'+
+    '<button type="button" role="tab" data-auth-method="invite" aria-selected="false">'+ic('link','sm')+'کد دعوت</button>'+
+  '</div>'+
+  '<form id="authForm" data-auth-kind="login-pair" novalidate>'+
+    '<div class="field"><label for="authPairCode">کد جفت‌سازی</label>'+
+    '<input class="auth-code" id="authPairCode" name="pairCode" type="text" dir="ltr" maxlength="17" placeholder="XXXX-XXXX-XXXX" autocomplete="one-time-code" autocapitalize="characters" autocorrect="off" spellcheck="false" aria-describedby="authPairHint authPairErr">'+
+    '<p class="auth-hint" id="authPairHint">کد ۱۲ نویسه‌ای را از دستگاه اصلی بگیرید: تنظیمات ← دستگاه‌ها ← جفت‌سازی دستگاه جدید. <span class="count" id="authPairCount"></span></p>'+
+    authErrHTML('authPairErr')+'</div>'+
+    '<button class="auth-btn-primary" type="submit" data-loading="در حال بررسی کد…">ورود به کارنامه</button>'+
+  '</form>'+
+  '<form id="authFormInvite" data-auth-kind="login-invite" novalidate hidden>'+
+    '<div class="field"><label for="authInviteName">نام نمایشی شما</label>'+
+    '<input id="authInviteName" name="displayName" type="text" maxlength="60" autocomplete="name" placeholder="مثلاً: سارا محمدی" aria-describedby="authInviteNameErr">'+
+    authErrHTML('authInviteNameErr')+'</div>'+
+    '<div class="field"><label for="authInviteToken">کد دعوت</label>'+
+    '<div class="auth-input-wrap has-eye"><input class="auth-token" id="authInviteToken" name="token" type="password" dir="ltr" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Paste the invite code" aria-describedby="authInviteHint authInviteTokenErr">'+
+    authEyeHTML('authInviteToken','کد دعوت')+'</div>'+
+    '<p class="auth-hint" id="authInviteHint">اگر لینک دعوت دارید، همان لینک را باز کنید؛ دیگر نیازی به وارد کردن کد نیست.</p>'+
+    authErrHTML('authInviteTokenErr')+'</div>'+
+    '<button class="auth-btn-primary" type="submit" data-loading="در حال بررسی دعوت…">ورود به کارنامه</button>'+
+  '</form>'+
+  '<div class="auth-or" aria-hidden="true">دستگاه‌تان را از دست داده‌اید؟</div>'+
+  '<button type="button" class="auth-quiet" data-action="auth-recovery">'+ic('lock','sm')+'بازیابی حساب با کد بازیابی</button>'+
+  '</div>',
+  'کارنامه رمز عبور ندارد؛ همین کد یک‌بارمصرف، این دستگاه را به حساب شما وصل می‌کند.');
+}
+function authInviteHTML(token){
+  return authShellHTML(
+  '<div class="auth-card"><h1>دعوت به فضای کاری</h1>'+
+  '<p class="lede">فقط نام نمایشی‌تان را وارد کنید تا به این فضا بپیوندید.</p>'+
+  '<div id="authInviteState"><p class="auth-checking"><span class="auth-spinner on-dark" aria-hidden="true"></span>در حال بررسی دعوت…</p>'+
+  '<div class="auth-skel" aria-hidden="true"><i></i><i></i></div></div>'+
+  '<form id="authForm" data-auth-kind="invite" novalidate hidden>'+
+    '<input type="hidden" name="token" value="'+esc(token)+'">'+
+    '<div class="field"><label for="authName">نام نمایشی شما</label>'+
+    '<input id="authName" name="displayName" type="text" maxlength="60" autocomplete="name" placeholder="مثلاً: سارا محمدی" aria-describedby="authNameHint authNameErr">'+
+    '<p class="auth-hint" id="authNameHint">همین نام را اعضای فضا روی کارها و گزارش‌ها می‌بینند.</p>'+
+    authErrHTML('authNameErr')+'</div>'+
+    '<button class="auth-btn-primary" type="submit" id="inviteSubmit" data-loading="در حال پیوستن…">پیوستن به فضا</button>'+
+  '</form>'+
+  '<ul class="auth-assure"><li>'+ic('lock','sm')+'<span>برنامه، یادداشت و فضای شخصی شما <b>هرگز برای اعضای فضا دیده نمی‌شود</b>.</span></li></ul>'+
+  '</div>',
+  'این لینک یک‌بارمصرف است و بعد از پیوستن شما دیگر کار نمی‌کند.');
+}
+function authJoinHTML(token){
+  return authShellHTML(
+  '<div class="auth-card"><h1>به کارنامه دعوت شده‌اید</h1>'+
+  '<p class="lede" id="authJoinLede">فقط نام نمایشی‌تان را وارد کنید.</p>'+
+  '<div id="authJoinState"><p class="auth-checking"><span class="auth-spinner on-dark" aria-hidden="true"></span>در حال بررسی دعوت…</p>'+
+  '<div class="auth-skel" aria-hidden="true"><i></i><i></i></div></div>'+
+  '<form id="authForm" data-auth-kind="join" novalidate hidden>'+
+    '<input type="hidden" name="joinToken" value="'+esc(token)+'">'+
+    '<div class="field"><label for="authName">نام نمایشی شما</label>'+
+    '<input id="authName" name="displayName" type="text" maxlength="60" autocomplete="name" placeholder="مثلاً: سارا محمدی" aria-describedby="authNameErr">'+
+    authErrHTML('authNameErr')+'</div>'+
+    '<button class="auth-btn-primary" type="submit" id="joinSubmit" data-loading="در حال ساخت حساب…">ساخت حساب و ورود</button>'+
+  '</form>'+
+  '<ul class="auth-assure">'+
+  '<li>'+ic('check','sm')+'<span><b>بدون رمز عبور و بدون ایمیل</b>؛ همین دستگاه، کلید ورود شماست.</span></li>'+
+  '<li>'+ic('lock','sm')+'<span>داده‌هایتان را <b>هیچ‌کس دیگری نمی‌بیند</b>، حتی دعوت‌کننده.</span></li>'+
+  '</ul></div>',
+  'بعد از ورود، از تنظیمات یک کد بازیابی بسازید تا اگر این دستگاه را از دست دادید، راه برگشت داشته باشید.');
+}
+function authPairHTML(code){
+  return authShellHTML(
+  '<div class="auth-card"><h1>افزودن این دستگاه</h1>'+
+  '<p class="lede">این دستگاه به حساب کارنامهٔ شما اضافه می‌شود و از این پس بدون کد وارد می‌شوید.</p>'+
+  '<div class="auth-who"><span class="avatar lime-a" aria-hidden="true">'+ic('phone')+'</span>'+
+  '<span><b>این دستگاه</b><span class="sub">کد جفت‌سازی از لینک خوانده شد</span><br>'+
+  '<span class="auth-chip"><span class="dot lime"></span>آمادهٔ اتصال</span></span></div>'+
+  '<form id="authForm" data-auth-kind="pair" novalidate>'+
+    '<input type="hidden" name="pairCode" value="'+esc(code)+'">'+
+    authErrHTML('authPairErr')+
+    '<button class="auth-btn-primary" type="submit" data-loading="در حال افزودن دستگاه…">افزودن این دستگاه</button>'+
+  '</form>'+
+  '<button type="button" class="auth-quiet" data-action="auth-cancel-landing" style="margin-top:8px">این من نیستم؛ انصراف</button>'+
+  '<ul class="auth-assure"><li>'+ic('shield','sm')+'<span>فقط وقتی ادامه دهید که <b>خودتان</b> این کد را از دستگاه اصلی ساخته‌اید. هر وقت خواستید، از تنظیمات این دستگاه را قطع می‌کنید.</span></li></ul>'+
+  '</div>',
+  'کد جفت‌سازی یک‌بارمصرف است و چند دقیقه بیشتر اعتبار ندارد.');
+}
+function authRecoveryHTML(){
+  return authShellHTML(
+  '<div class="auth-card">'+
+  '<button type="button" class="auth-back" data-action="auth-back">'+ic('chevR','sm')+'بازگشت به ورود</button>'+
+  '<h1>بازیابی حساب</h1>'+
+  '<p class="lede">کد بازیابی‌ای را که قبلاً از تنظیمات ساخته‌اید وارد کنید تا این دستگاه به حساب شما وصل شود.</p>'+
+  '<form id="recoveryForm" data-auth-kind="recovery" novalidate>'+
+    '<div class="field"><label for="authRecoveryCode">کد بازیابی</label>'+
+    '<div class="auth-input-wrap has-eye"><input class="auth-code" id="authRecoveryCode" name="code" type="password" dir="ltr" placeholder="KRN-XXXX-XXXX" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" aria-describedby="authRecoveryHint authRecoveryErr">'+
+    authEyeHTML('authRecoveryCode','کد بازیابی')+'</div>'+
+    '<p class="auth-hint" id="authRecoveryHint">کد با <span dir="ltr">KRN-</span> شروع می‌شود. خط تیره‌ها مهم نیستند؛ همان‌طور که ذخیره‌اش کرده‌اید بچسبانید.</p>'+
+    authErrHTML('authRecoveryErr')+'</div>'+
+    '<button class="auth-btn-primary" type="submit" data-loading="در حال بررسی کد…">بازیابی و ورود</button>'+
+  '</form>'+
+  '<ul class="auth-assure"><li>'+ic('key','sm')+'<span>بعد از ورود، از تنظیمات <b>کد بازیابی تازه</b> بسازید؛ ساخت کد تازه، کد قبلی را باطل می‌کند.</span></li></ul>'+
+  '</div>',
+  'کد بازیابی را با کسی به اشتراک نگذارید؛ هر کس آن را داشته باشد وارد حساب شما می‌شود.');
+}
+function authBootstrapHTML(){
+  return authShellHTML(
+  '<div class="auth-card"><h1>راه‌اندازی کارنامه</h1>'+
+  '<p class="lede">حساب مالک را بسازید. فقط فضای شخصی خصوصی شما ساخته می‌شود؛ فضای مشترک را هر وقت خواستید خودتان می‌سازید. رمز راه‌اندازی در فایل محیط سرور شما تعریف شده است.</p>'+
+  '<form id="authForm" data-auth-kind="bootstrap" novalidate>'+
+    '<div class="field"><label for="authName">نام شما</label>'+
+    '<input id="authName" name="displayName" type="text" maxlength="60" autocomplete="name" placeholder="مثلاً: ابوالفضل" aria-describedby="authNameErr">'+
+    authErrHTML('authNameErr')+'</div>'+
+    '<div class="field"><label for="authBootstrapSecret">رمز راه‌اندازی</label>'+
+    '<div class="auth-input-wrap has-eye"><input id="authBootstrapSecret" name="bootstrapSecret" type="password" dir="ltr" autocomplete="off" aria-describedby="authSecretErr">'+
+    authEyeHTML('authBootstrapSecret','رمز راه‌اندازی')+'</div>'+
+    authErrHTML('authSecretErr')+'</div>'+
+    '<button class="auth-btn-primary" type="submit" data-loading="در حال ساخت حساب…">ساخت حساب مالک</button>'+
+  '</form></div>',
+  'این صفحه فقط یک بار، هنگام راه‌اندازی نخست، دیده می‌شود.');
+}
+/* == end auth screen builders == */
+function mountAuth(html){
   authDialogLocked=true;
-  openDialog('<h2>بازیابی حساب</h2>'+
-    '<p class="small muted">کد بازیابی‌ای را که قبلاً از تنظیمات ساخته‌اید وارد کنید تا این دستگاه به حساب شما وصل شود.</p>'+
-    '<form id="recoveryForm"><label class="f">کد بازیابی<input name="code" required dir="ltr" autocomplete="off" placeholder="KRN-XXXX-XXXX"></label>'+
-    '<p class="small" id="authErr" role="alert"></p>'+
-    '<div class="dialog-actions"><button type="button" class="btn ghost" data-action="auth-back">بازگشت به ورود</button>'+
-    '<button class="btn primary" type="submit">بازیابی و ورود</button></div></form>');
-  document.getElementById('recoveryForm').addEventListener('submit',async e=>{
-    e.preventDefault();
-    const fd=new FormData(e.target);
-    const err=document.getElementById('authErr');
-    const btn=e.target.querySelector('[type="submit"]');
-    if(btn)btn.disabled=true;
-    try{
-      const res=await api('/auth/recover',{method:'POST',body:JSON.stringify({
-        code:String(fd.get('code')||'').trim(),
-        deviceName:navigator.userAgent.slice(0,60),
-      })});
-      if(res.status>=300){
-        err.textContent=res.status===429
-          ?'تلاش‌های زیادی انجام شده است؛ چند دقیقه بعد دوباره تلاش کنید.'
-          :(res.data&&res.data.error==='invalid_recovery_code')||res.status===400
-            ?'کد بازیابی معتبر نیست؛ کد را بررسی کنید و دوباره وارد کنید.'
-            :'بازیابی ناموفق بود؛ دوباره تلاش کنید.';
-        if(btn)btn.disabled=false;
-        return;
+  const wrap=$('#authWrap');
+  wrap.innerHTML=html;
+  wrap.hidden=false;
+  document.querySelector('.app')?.setAttribute('inert','');
+  document.querySelector('.bottomnav')?.setAttribute('inert','');
+  wireAuthCommon();
+  const first=wrap.querySelector('form:not([hidden]) input:not([type=hidden])');
+  if(first&&window.matchMedia('(min-width:861px)').matches)first.focus();
+}
+function unmountAuth(){
+  authDialogLocked=false;
+  const wrap=$('#authWrap');
+  wrap.hidden=true;
+  wrap.innerHTML='';
+  document.querySelector('.app')?.removeAttribute('inert');
+  document.querySelector('.bottomnav')?.removeAttribute('inert');
+}
+function setAuthFieldError(input,errId,msg){
+  const err=document.getElementById(errId);
+  if(!err)return !msg;
+  if(msg){
+    err.innerHTML=ic('alert','sm')+'<span></span>';
+    err.querySelector('span').textContent=msg;
+    err.classList.add('show');
+    if(input)input.setAttribute('aria-invalid','true');
+  }else{
+    err.classList.remove('show');
+    err.textContent='';
+    if(input)input.removeAttribute('aria-invalid');
+  }
+  return !msg;
+}
+function setAuthLoading(form,loading){
+  const btn=form.querySelector('[type="submit"]');
+  form.querySelectorAll('input,button').forEach(el=>{el.disabled=loading;});
+  if(!btn)return;
+  if(loading){
+    btn.dataset.label=btn.textContent;
+    btn.setAttribute('aria-busy','true');
+    btn.innerHTML='<span class="auth-spinner" aria-hidden="true"></span><span></span>';
+    btn.querySelector('span:last-child').textContent=btn.dataset.loading||'در حال بررسی…';
+  }else{
+    btn.removeAttribute('aria-busy');
+    if(btn.dataset.label)btn.textContent=btn.dataset.label;
+  }
+}
+function wireAuthCommon(){
+  const wrap=$('#authWrap');
+  wrap.querySelectorAll('[data-auth-eye]').forEach(btn=>{
+    btn.addEventListener('click',()=>{
+      const input=document.getElementById(btn.dataset.authEye);
+      if(!input)return;
+      const show=input.type==='password';
+      input.type=show?'text':'password';
+      btn.innerHTML=ic(show?'eyeOff':'eye');
+      btn.setAttribute('aria-label',(show?'پنهان کردن ':'نمایش ')+
+        (input.id==='authRecoveryCode'?'کد بازیابی':input.id==='authBootstrapSecret'?'رمز راه‌اندازی':'کد دعوت'));
+      input.focus();
+    });
+  });
+  wrap.querySelectorAll('[data-auth-method]').forEach(btn=>{
+    btn.addEventListener('click',()=>{
+      wrap.querySelectorAll('[data-auth-method]').forEach(x=>
+        x.setAttribute('aria-selected',String(x===btn)));
+      const pair=btn.dataset.authMethod==='pair';
+      document.getElementById('authForm').hidden=!pair;
+      document.getElementById('authFormInvite').hidden=pair;
+      const f=document.getElementById(pair?'authPairCode':'authInviteName');
+      if(f&&window.matchMedia('(min-width:861px)').matches)f.focus();
+    });
+  });
+  const pair=document.getElementById('authPairCode');
+  if(pair){
+    pair.addEventListener('input',()=>{
+      const raw=pair.value.replace(/[^0-9A-Za-z]/g,'').toUpperCase().slice(0,12);
+      pair.value=raw.replace(/(.{4})(?=.)/g,'$1-');
+      const count=document.getElementById('authPairCount');
+      if(count){
+        count.textContent=raw.length?'· '+faNum(raw.length)+' از '+faNum(12)+' نویسه':'';
+        count.classList.toggle('ok',raw.length===12);
       }
-      resetInMemorySession();
-      CSRF=res.data.csrfToken||null;
-      clearLandingParams();
-      authDialogLocked=false;
-      closeDialog(true);
-      await loadState();
-    }catch(e2){
-      err.textContent='اتصال برقرار نشد؛ اینترنت را بررسی و دوباره تلاش کنید.';
-      if(btn)btn.disabled=false;
-    }
+      if(raw.length===12)setAuthFieldError(pair,'authPairErr','');
+    });
+  }
+  wrap.querySelectorAll('input:not([type=hidden])').forEach(input=>{
+    input.addEventListener('input',()=>{
+      if(!input.value.trim())return;
+      const errId=(input.getAttribute('aria-describedby')||'').split(' ')
+        .find(id=>/Err$/.test(id));
+      if(errId)setAuthFieldError(input,errId,'');
+    });
   });
 }
-function showAuth(bootstrapped,force){
-  authDialogLocked=true;
-  const landing=landingParams();
-  let form;
-  if(bootstrapped&&landing.join){
-    // Dedicated site-invite screen («دعوت به کارنامه»): name only, like
-    // the workspace invite landing; redeeming creates an isolated
-    // account with its own personal workspace.
-    form='<h2>دعوت به کارنامه</h2>'+
-      '<p class="small muted" id="joinInfo">در حال بررسی دعوت…</p>'+
-      '<form id="authForm"><input type="hidden" name="joinToken" value="'+esc(landing.join)+'">'+
-      '<label class="f">نام نمایشی شما<input name="displayName" required maxlength="60" autocomplete="name" placeholder="مثلاً: سارا محمدی"></label>'+
-      '<p class="small" id="authErr" role="alert"></p>'+
-      '<div class="dialog-actions"><button class="btn primary" type="submit" id="joinSubmit">ساخت حساب و ورود</button></div></form>';
-  }else if(bootstrapped&&landing.invite){
-    // Dedicated invite screen: only the display name is asked; the token
-    // stays hidden and workspace details are fetched for recognition.
-    form='<h2>دعوت به فضای کاری</h2>'+
-      '<p class="small muted" id="inviteInfo">در حال بررسی دعوت…</p>'+
-      '<form id="authForm"><input type="hidden" name="token" value="'+esc(landing.invite)+'">'+
-      '<label class="f">نام نمایشی شما<input name="displayName" required maxlength="60" autocomplete="name" placeholder="مثلاً: سارا محمدی"></label>'+
-      '<p class="small" id="authErr" role="alert"></p>'+
-      '<div class="dialog-actions"><button class="btn primary" type="submit" id="inviteSubmit">پیوستن به فضا</button></div></form>';
-  }else if(bootstrapped&&landing.pair){
-    form='<h2>افزودن این دستگاه</h2>'+
-      '<p class="small muted">این دستگاه به حساب کارنامهٔ شما اضافه می‌شود.</p>'+
-      '<form id="authForm"><input type="hidden" name="pairCode" value="'+esc(landing.pair)+'">'+
-      '<label class="f">نام نمایشی شما<input name="displayName" required maxlength="60" autocomplete="name"></label>'+
-      '<p class="small" id="authErr" role="alert"></p>'+
-      '<div class="dialog-actions"><button class="btn primary" type="submit">افزودن این دستگاه</button></div></form>';
-  }else if(bootstrapped){
-    form='<h2>ورود به کارنامه</h2><p class="small muted">با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.</p><form id="authForm"><label class="f">نام نمایشی<input name="displayName" required maxlength="60" autocomplete="name"></label><label class="f">کد دعوت<input name="token" dir="ltr"></label><label class="f">یا کد جفت‌سازی (۱۲ نویسه)<input name="pairCode" dir="ltr" maxlength="17" placeholder="XXXX-XXXX-XXXX" autocomplete="one-time-code" style="text-align:center;letter-spacing:2px"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ورود</button></div></form>'+
-      '<div style="margin-top:14px;text-align:center"><button type="button" class="btn ghost sm" data-action="auth-recovery">'+ic('lock','sm')+'بازیابی حساب با کد بازیابی</button></div>';
-  }else{
-    form='<h2>راه‌اندازی کارنامه</h2><p class="small muted">حساب مالک را بسازید. فقط فضای شخصی خصوصی شما ساخته می‌شود؛ فضای مشترک را هر وقت خواستید خودتان می‌سازید. رمز راه‌اندازی در فایل محیط سرور شما تعریف شده است.</p><form id="authForm"><label class="f">نام شما<input name="displayName" required maxlength="60" autocomplete="name"></label><label class="f">رمز راه‌اندازی<input name="bootstrapSecret" type="password" required dir="ltr"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ساخت حساب مالک</button></div></form>';
+async function finishAuth(res){
+  resetInMemorySession();
+  CSRF=res.data.csrfToken||null;
+  clearLandingParams();
+  unmountAuth();
+  closeDialog(true);
+  await loadState();
+}
+function authNameValid(input,errId){
+  const v=input.value.trim();
+  if(!v)return setAuthFieldError(input,errId,'نام نمایشی‌تان را وارد کنید.');
+  if(v.length<2)return setAuthFieldError(input,errId,'نام کمی کوتاه است؛ همان نامی را بنویسید که دیگران شما را با آن می‌شناسند.');
+  return setAuthFieldError(input,errId,'');
+}
+function wireAuthForm(form,bootstrapped){
+  form.addEventListener('submit',async e=>{
+    e.preventDefault();
+    const kind=form.dataset.authKind;
+    const fd=new FormData(form);
+    const landing=landingParams();
+    // Client-side validation only mirrors the server's; the server stays
+    // authoritative and its errors remain generic.
+    if(kind==='login-pair'){
+      const input=document.getElementById('authPairCode');
+      const raw=input.value.replace(/[^0-9A-Za-z]/g,'');
+      if(!raw){setAuthFieldError(input,'authPairErr','کد جفت‌سازی را وارد کنید.');input.focus();return;}
+      if(raw.length<12){setAuthFieldError(input,'authPairErr','کد جفت‌سازی ۱۲ نویسه است؛ کاملش کنید.');input.focus();return;}
+    }
+    if(kind==='login-invite'){
+      const name=document.getElementById('authInviteName');
+      const token=document.getElementById('authInviteToken');
+      if(!authNameValid(name,'authInviteNameErr')){name.focus();return;}
+      if(!token.value.trim()){setAuthFieldError(token,'authInviteTokenErr','کد دعوت را وارد کنید.');token.focus();return;}
+    }
+    if(kind==='invite'||kind==='join'||kind==='bootstrap'){
+      const name=document.getElementById('authName');
+      if(!authNameValid(name,'authNameErr')){name.focus();return;}
+    }
+    if(kind==='bootstrap'){
+      const secret=document.getElementById('authBootstrapSecret');
+      if(!secret.value){setAuthFieldError(secret,'authSecretErr','رمز راه‌اندازی را وارد کنید.');secret.focus();return;}
+    }
+    if(kind==='recovery'){
+      const code=document.getElementById('authRecoveryCode');
+      if(!code.value.trim()){setAuthFieldError(code,'authRecoveryErr','کد بازیابی را وارد کنید.');code.focus();return;}
+    }
+    setAuthLoading(form,true);
+    let res;
+    try{
+      if(kind==='bootstrap')res=await api('/workspace/bootstrap',{method:'POST',body:JSON.stringify({displayName:fd.get('displayName'),bootstrapSecret:fd.get('bootstrapSecret'),deviceName:navigator.userAgent.slice(0,60)})});
+      else if(kind==='join')res=await api('/site/invitations/redeem',{method:'POST',body:JSON.stringify({token:String(fd.get('joinToken')||'').trim(),displayName:fd.get('displayName'),deviceName:navigator.userAgent.slice(0,60)})});
+      else if(kind==='pair'||kind==='login-pair')res=await api('/workspace/devices/pair/redeem',{method:'POST',body:JSON.stringify({code:String(fd.get('pairCode')||'').replace(/[^0-9A-Za-z]/g,'').toUpperCase(),deviceName:navigator.userAgent.slice(0,60)})});
+      else if(kind==='recovery')res=await api('/auth/recover',{method:'POST',body:JSON.stringify({code:String(fd.get('code')||'').trim(),deviceName:navigator.userAgent.slice(0,60)})});
+      else res=await api('/workspace/invitations/redeem',{method:'POST',body:JSON.stringify({token:String(fd.get('token')||'').trim(),displayName:fd.get('displayName'),deviceName:navigator.userAgent.slice(0,60)})});
+    }catch(err){
+      setAuthLoading(form,false);
+      const target={recovery:['authRecoveryCode','authRecoveryErr'],'login-pair':['authPairCode','authPairErr'],
+        'login-invite':['authInviteToken','authInviteTokenErr'],pair:[null,'authPairErr'],
+        invite:['authName','authNameErr'],join:['authName','authNameErr'],
+        bootstrap:['authBootstrapSecret','authSecretErr']}[kind]||[null,'authNameErr'];
+      setAuthFieldError(target[0]?document.getElementById(target[0]):null,target[1],
+        'اتصال برقرار نشد؛ اینترنت را بررسی و دوباره تلاش کنید. چیزی که وارد کرده‌اید سر جایش می‌ماند.');
+      return;
+    }
+    if(res.status>=300){
+      setAuthLoading(form,false);
+      const code=res.data&&res.data.error;
+      const show=(inputId,errId,msg)=>{
+        const input=inputId?document.getElementById(inputId):null;
+        setAuthFieldError(input,errId,msg);
+        if(input)input.focus();
+      };
+      if(code==='pairing_locked'||res.status===429&&kind!=='recovery')
+        show(kind==='login-pair'?'authPairCode':null,'authPairErr','تلاش‌های ناموفق زیاد بوده است؛ چند دقیقه صبر کنید و دوباره تلاش کنید.');
+      else if(kind==='recovery')
+        show('authRecoveryCode','authRecoveryErr',res.status===429
+          ?'تلاش‌های زیادی انجام شده است؛ چند دقیقه بعد دوباره تلاش کنید.'
+          :code==='invalid_recovery_code'||res.status===400
+            ?'کد بازیابی معتبر نیست؛ کد را بررسی کنید و دوباره وارد کنید.'
+            :'بازیابی ناموفق بود؛ دوباره تلاش کنید.');
+      else if(code==='already_bootstrapped')
+        show('authBootstrapSecret','authSecretErr','حساب مالک قبلاً ساخته شده است؛ با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.');
+      else if(code==='legacy_migration_required')
+        show('authBootstrapSecret','authSecretErr','حساب قبلی در سرور وجود دارد و راه‌اندازی دوباره ممکن نیست؛ با مدیر سرور تماس بگیرید.');
+      else if(kind==='join')
+        show('authName','authNameErr','ساخت حساب ناموفق بود؛ این دعوت معتبر نیست یا منقضی شده است. از دعوت‌کننده لینک تازه بخواهید.');
+      else if(kind==='invite')
+        show('authName','authNameErr','پیوستن ناموفق بود؛ این دعوت معتبر نیست یا منقضی شده است. از دعوت‌کننده لینک تازه بخواهید.');
+      else if(kind==='pair')
+        show(null,'authPairErr','افزودن دستگاه ناموفق بود؛ کد جفت‌سازی منقضی شده است، از دستگاه اصلی کد تازه بگیرید.');
+      else if(kind==='login-pair')
+        show('authPairCode','authPairErr','ورود ناموفق بود؛ کد را بررسی کنید. کد جفت‌سازی یک‌بارمصرف است و زود منقضی می‌شود؛ از دستگاه اصلی کد تازه بگیرید.');
+      else if(kind==='login-invite')
+        show('authInviteToken','authInviteTokenErr','ورود ناموفق بود؛ کد دعوت را بررسی کنید، یا اگر لینک دعوت دارید همان لینک را باز کنید.');
+      else
+        show('authName','authNameErr','ورود ناموفق بود؛ کد یا رمز را بررسی کنید.');
+      return;
+    }
+    await finishAuth(res);
+  });
+}
+function showRecoveryForm(){
+  mountAuth(authRecoveryHTML());
+  wireAuthForm(document.getElementById('recoveryForm'),true);
+}
+function authInviteStateHTML(kind,status,data){
+  if(status===200&&kind==='invite'&&data.workspaceName){
+    return '<div class="auth-who"><span class="avatar" aria-hidden="true">'+esc(String(data.workspaceName).trim()[0]||'؟')+'</span>'+
+      '<span><b>'+esc(data.workspaceName)+'</b>'+
+      '<span class="sub">'+(data.inviterName?'دعوت از طرف '+esc(data.inviterName):'دعوت به فضای مشترک')+'</span><br>'+
+      '<span class="auth-chip"><span class="dot"></span>فضای مشترک</span></span></div>';
   }
-  openDialog(form);
+  if(status===200&&kind==='join'){
+    return '<div class="auth-who"><span class="avatar lime-a" aria-hidden="true">'+ic('user')+'</span>'+
+      '<span><b>حساب مستقل خودتان</b><span class="sub">با فضای شخصی خصوصی، جدا از همه</span><br>'+
+      '<span class="auth-chip"><span class="dot lime"></span>دعوت به کارنامه</span></span></div>';
+  }
+  const msg=status===429
+    ?'تلاش‌های زیادی انجام شده است؛ چند دقیقه بعد دوباره لینک را باز کنید.'
+    :'این لینک دعوت معتبر نیست یا منقضی و لغو شده است. از دعوت‌کننده لینک تازه بخواهید.';
+  return '<div class="auth-alert" role="alert">'+ic('alert','sm')+'<span><b>این لینک دیگر کار نمی‌کند</b><br>'+msg+'</span></div>'+
+    '<button type="button" class="auth-quiet" data-action="auth-cancel-landing" style="margin-top:8px">رفتن به صفحهٔ ورود</button>';
+}
+function showAuth(bootstrapped,force){
+  const landing=landingParams();
   if(bootstrapped&&landing.join){
+    mountAuth(authJoinHTML(landing.join));
+    wireAuthForm(document.getElementById('authForm'),bootstrapped);
     api('/site/invitations/info',{method:'POST',body:JSON.stringify({token:landing.join})})
       .then(({status,data})=>{
-        const info=document.getElementById('joinInfo');
-        const btn=document.getElementById('joinSubmit');
-        if(!info)return;
+        const state=document.getElementById('authJoinState');
+        const form=document.getElementById('authForm');
+        if(!state||!form)return;
+        state.innerHTML=authInviteStateHTML('join',status,data||{});
         if(status===200){
-          info.textContent='شما'+(data.inviterName?' از طرف '+data.inviterName:'')+
-            ' به کارنامه دعوت شده‌اید. فقط نام نمایشی‌تان را وارد کنید تا حساب مستقل و فضای شخصی خودتان ساخته شود.';
-        }else if(status===429){
-          info.textContent='تلاش‌های زیادی انجام شده است؛ چند دقیقه بعد دوباره لینک را باز کنید.';
-          if(btn)btn.disabled=true;
-        }else{
-          info.textContent='این لینک دعوت معتبر نیست یا منقضی و لغو شده است. از دعوت‌کننده لینک تازه بخواهید.';
-          if(btn)btn.disabled=true;
+          const lede=document.getElementById('authJoinLede');
+          if(lede&&data.inviterName)lede.textContent=data.inviterName+' شما را به کارنامه دعوت کرده است. فقط نام نمایشی‌تان را وارد کنید.';
+          form.hidden=false;
+          const name=document.getElementById('authName');
+          if(name&&window.matchMedia('(min-width:861px)').matches)name.focus();
         }
       })
       .catch(()=>{
-        const info=document.getElementById('joinInfo');
-        if(info)info.textContent='شما به کارنامه دعوت شده‌اید؛ فقط نام نمایشی‌تان را وارد کنید.';
+        const state=document.getElementById('authJoinState');
+        const form=document.getElementById('authForm');
+        if(!state||!form)return;
+        state.innerHTML=authInviteStateHTML('join',200,{});
+        form.hidden=false;
       });
-  }
-  if(bootstrapped&&landing.invite&&!landing.join){
+  }else if(bootstrapped&&landing.invite){
+    mountAuth(authInviteHTML(landing.invite));
+    wireAuthForm(document.getElementById('authForm'),bootstrapped);
     api('/workspace/invitations/info',{method:'POST',body:JSON.stringify({token:landing.invite})})
       .then(({status,data})=>{
-        const info=document.getElementById('inviteInfo');
-        const btn=document.getElementById('inviteSubmit');
-        if(!info)return;
+        const state=document.getElementById('authInviteState');
+        const form=document.getElementById('authForm');
+        if(!state||!form)return;
+        state.innerHTML=authInviteStateHTML('invite',status,data||{});
         if(status===200&&data.workspaceName){
-          info.textContent='شما به فضای کاری «'+data.workspaceName+'» دعوت شده‌اید'+
-            (data.inviterName?' (دعوت از طرف '+data.inviterName+')':'')+
-            '. فقط نام نمایشی‌تان را وارد کنید.';
-        }else if(status===429){
-          info.textContent='تلاش‌های زیادی انجام شده است؛ چند دقیقه بعد دوباره لینک را باز کنید.';
-          if(btn)btn.disabled=true;
-        }else{
-          info.textContent='این لینک دعوت معتبر نیست یا منقضی و لغو شده است. از دعوت‌کننده لینک تازه بخواهید.';
-          if(btn)btn.disabled=true;
+          form.hidden=false;
+          const name=document.getElementById('authName');
+          if(name&&window.matchMedia('(min-width:861px)').matches)name.focus();
         }
       })
       .catch(()=>{
-        const info=document.getElementById('inviteInfo');
-        if(info)info.textContent='شما به یک فضای کاری دعوت شده‌اید؛ فقط نام نمایشی‌تان را وارد کنید.';
+        const state=document.getElementById('authInviteState');
+        const form=document.getElementById('authForm');
+        if(!state||!form)return;
+        state.innerHTML='<div class="auth-who"><span class="avatar" aria-hidden="true">؟</span>'+
+          '<span><b>فضای کاری</b><span class="sub">دعوت به فضای مشترک</span><br>'+
+          '<span class="auth-chip"><span class="dot"></span>فضای مشترک</span></span></div>';
+        form.hidden=false;
       });
+  }else if(bootstrapped&&landing.pair){
+    mountAuth(authPairHTML(landing.pair));
+    wireAuthForm(document.getElementById('authForm'),bootstrapped);
+  }else if(bootstrapped){
+    mountAuth(authLoginHTML());
+    wireAuthForm(document.getElementById('authForm'),bootstrapped);
+    wireAuthForm(document.getElementById('authFormInvite'),bootstrapped);
+  }else{
+    mountAuth(authBootstrapHTML());
+    wireAuthForm(document.getElementById('authForm'),bootstrapped);
   }
-  document.getElementById('authForm').addEventListener('submit',async e=>{
-    e.preventDefault();const fd=new FormData(e.target);const err=document.getElementById('authErr');
-    let res;
-    if(!bootstrapped)res=await api('/workspace/bootstrap',{method:'POST',body:JSON.stringify({displayName:fd.get('displayName'),bootstrapSecret:fd.get('bootstrapSecret'),deviceName:navigator.userAgent.slice(0,60)})});
-    else if(fd.get('joinToken'))res=await api('/site/invitations/redeem',{method:'POST',body:JSON.stringify({token:String(fd.get('joinToken')||'').trim(),displayName:fd.get('displayName'),deviceName:navigator.userAgent.slice(0,60)})});
-    else if(fd.get('pairCode'))res=await api('/workspace/devices/pair/redeem',{method:'POST',body:JSON.stringify({code:String(fd.get('pairCode')).replace(/[^0-9A-Za-z]/g,'').toUpperCase(),deviceName:navigator.userAgent.slice(0,60)})});
-    else res=await api('/workspace/invitations/redeem',{method:'POST',body:JSON.stringify({token:String(fd.get('token')||'').trim(),displayName:fd.get('displayName'),deviceName:navigator.userAgent.slice(0,60)})});
-    if(res.status>=300){err.textContent=res.data&&res.data.error==='pairing_locked'?'تلاش‌های ناموفق زیاد بوده است؛ چند دقیقه صبر کنید و دوباره تلاش کنید.':res.data&&res.data.error==='already_bootstrapped'?'حساب مالک قبلاً ساخته شده است؛ با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.':res.data&&res.data.error==='legacy_migration_required'?'حساب قبلی در سرور وجود دارد و راه‌اندازی دوباره ممکن نیست؛ با مدیر سرور تماس بگیرید.':landing.join?'ساخت حساب ناموفق بود؛ این دعوت معتبر نیست یا منقضی شده است.':landing.invite?'پیوستن ناموفق بود؛ این دعوت معتبر نیست یا منقضی شده است.':landing.pair?'افزودن دستگاه ناموفق بود؛ کد جفت‌سازی منقضی شده است، از دستگاه اصلی کد تازه بگیرید.':'ورود ناموفق بود؛ کد یا رمز را بررسی کنید.';return;}
-    resetInMemorySession();
-    CSRF=res.data.csrfToken||null;
-    clearLandingParams();
-    authDialogLocked=false;
-    closeDialog(true);
-    await loadState();
-  });
 }
 /* Notification deep links: /#view=tasks&tab=inbox, /#view=today,
    /#view=habits, /#view=settings (see sw.js showV5Notification). */
