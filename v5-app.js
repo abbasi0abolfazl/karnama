@@ -307,6 +307,34 @@ function staleOverwriteMessage(data){
     +(titles.length?': '+titles.map(t=>'«'+t+'»').join('، '):'')
     +'). تغییرات تازه‌تر آن موردها از دست رفت؛ در صورت نیاز دوباره اعمالشان کنید.';
 }
+/* Habits: weekdays are Saturday-first indexes (0=شنبه..6=جمعه, same as
+   DOW/isoDowIdx). null/empty means every day (legacy habits). */
+function habitWeekdays(h){
+  const days=[...new Set((Array.isArray(h?.weekdays)?h.weekdays:[]).map(Number)
+    .filter(d=>Number.isInteger(d)&&d>=0&&d<=6))].sort((a,b)=>a-b);
+  return days.length?days:[0,1,2,3,4,5,6];
+}
+function habitDueOn(h,isoStr){return habitWeekdays(h).includes(isoDowIdx(isoStr));}
+function activeHabits(habits){return (habits||[]).filter(h=>!h.archived);}
+function archivedHabits(habits){return (habits||[]).filter(h=>h.archived);}
+function sortHabits(habits){
+  return [...(habits||[])].sort((a,b)=>
+    ((a.sortOrder??1e9)-(b.sortOrder??1e9)));
+}
+/* Weekly progress counts only selected weekdays in the trailing 7 days;
+   the denominator never exceeds the number of selected days. */
+function habitWeeklyProgress(h,todayIso){
+  const days=habitWeekdays(h);
+  const hist=Array.isArray(h.history)?h.history:[];
+  let done=0;
+  for(let i=0;i<7;i++){
+    if(!days.includes(isoDowIdx(isoAddDays(todayIso,i-6))))continue;
+    const v=Number(hist[i]||0);
+    if(h.type==='bool'?v>0:v>=(h.target||1))done++;
+  }
+  const target=Math.max(1,Math.min(Number(h.weeklyTarget)||days.length,days.length));
+  return {done,target};
+}
 /* == end v5 pure logic == */
 
 /* ================= seed data ================= */
@@ -425,6 +453,10 @@ function ensureShape(db){
   });
   ['projects','tasks','blocks','habits'].forEach(k=>{if(!Array.isArray(db[k]))db[k]=[];});
   db.projects.forEach(p=>{p.color=safeColor(p.color,'#A8AFBB');p.archived=Boolean(p.archived);});
+  db.habits.forEach((h,i)=>{h.archived=Boolean(h.archived);
+    h.weekdays=habitWeekdays(h);
+    if(!Number.isFinite(h.sortOrder))h.sortOrder=i;
+    if(!Array.isArray(h.history)||h.history.length!==7)h.history=[0,0,0,0,0,0,Number(h.value||0)];});
   return db;
 }
 function save(){
@@ -751,20 +783,29 @@ function habitRow(h,full){
   let hist='';
   if(full){
     const labels=habitHistoryLabels(dstr(0));
-    hist='<div class="hist" aria-label="تاریخچهٔ هفت روز گذشته">'+(h.history||[0,0,0,0,0,0,0]).map((v,i)=>{
-      if(h.type==='bool')return '<span class="d"><span class="hdot'+(v?' on':'')+'"></span>'+labels[i]+'</span>';
-      const hp=Math.min(100,Math.round(v/(h.target||1)*100));
-      return '<span class="d"><span class="bar" title="'+faNum(v)+' '+esc(h.unit)+'"><i style="height:'+hp+'%"></i></span>'+labels[i]+'</span>';
+    hist='<div class="hist" aria-label="تاریخچهٔ هفت روز گذشته؛ برای اصلاح هر روز روی آن بزنید">'+(h.history||[0,0,0,0,0,0,0]).map((v,i)=>{
+      const dateIso=isoAddDays(dstr(0),i-6);
+      const off=!habitDueOn(h,dateIso);
+      const inner=h.type==='bool'
+        ?'<span class="hdot'+(v?' on':'')+'"></span>'
+        :'<span class="bar" title="'+faNum(v)+' '+esc(h.unit)+'"><i style="height:'+Math.min(100,Math.round(v/(h.target||1)*100))+'%"></i></span>';
+      return '<button type="button" class="d" data-action="habit-day" data-id="'+esc(h.id)+'" data-i="'+i+'" '
+        +'aria-label="اصلاح '+esc(h.name)+' در روز '+labels[i]+(off?' (روز برنامه نیست)':'')+'" '
+        +'style="background:none;border:0;cursor:pointer;opacity:'+(off?'.35':'1')+'">'+inner+labels[i]+'</button>';
     }).join('')+'</div>';
   }
   return '<div class="habit-row"><div class="habit-top">'+
     '<span class="habit-name">'+esc(h.name)+'</span>'+
     (h.type!=='bool'?'<span class="habit-val"><b>'+faNum(h.value)+'</b> از '+faNum(h.target)+' '+esc(h.unit)+'</span>':'<span class="habit-val">'+(h.value?'امروز انجام شد':'هنوز ثبت نشده')+'</span>')+
-    habitControls(h)+
-    (full?'<button type="button" class="icon-btn" data-action="delete-habit" data-id="'+esc(h.id)+'" aria-label="حذف عادت «'+esc(h.name)+'»" style="width:38px;height:38px">'+ic('trash','sm')+'</button>':'')+
+    (habitDueOn(h,dstr(0))?habitControls(h):'<span class="week-note">امروز روز این عادت نیست</span>')+
+    (full?'<button type="button" class="icon-btn" data-action="habit-move" data-id="'+esc(h.id)+'" data-d="-1" aria-label="بالا بردن «'+esc(h.name)+'»" style="width:38px;height:38px">↑</button>'
+      +'<button type="button" class="icon-btn" data-action="habit-move" data-id="'+esc(h.id)+'" data-d="1" aria-label="پایین بردن «'+esc(h.name)+'»" style="width:38px;height:38px">↓</button>'
+      +'<button type="button" class="icon-btn" data-action="edit-habit" data-id="'+esc(h.id)+'" aria-label="ویرایش عادت «'+esc(h.name)+'»" style="width:38px;height:38px">'+ic('edit','sm')+'</button>'
+      +'<button type="button" class="icon-btn" data-action="archive-habit" data-id="'+esc(h.id)+'" aria-label="آرشیو عادت «'+esc(h.name)+'»" style="width:38px;height:38px">'+ic('archive','sm')+'</button>'
+      +'<button type="button" class="icon-btn" data-action="delete-habit" data-id="'+esc(h.id)+'" aria-label="حذف عادت «'+esc(h.name)+'»" style="width:38px;height:38px">'+ic('trash','sm')+'</button>':'')+
     '</div>'+
     '<div class="progress" role="progressbar" aria-valuenow="'+pct+'" aria-valuemin="0" aria-valuemax="100" aria-label="پیشرفت امروز '+esc(h.name)+'"><i style="width:'+pct+'%"></i></div>'+
-    '<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap"><span class="week-note">هدف هفتگی: <b>'+faNum(h.weeklyDone)+' از '+faNum(h.weeklyTarget)+' روز</b></span>'+
+    '<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap"><span class="week-note">هدف هفتگی: <b>'+faNum(habitWeeklyProgress(h,dstr(0)).done)+' از '+faNum(habitWeeklyProgress(h,dstr(0)).target)+' روز</b></span>'+
     (h.reminder?'<span class="week-note">'+ic('bell','sm')+' یادآور ساعت '+esc(faNum(String(h.reminder).match(/\d{1,2}:\d{2}/)?.[0]||h.reminder))+'</span>':'')+
     (done?'<span class="week-note"><b>هدف امروز محقق شد</b></span>':'<span class="week-note">'+faNum(pct)+'٪ هدف امروز</span>')+'</div>'+
     hist+'</div>';
@@ -1010,11 +1051,20 @@ function viewCalendar(){
 }
 
 function viewHabits(){
+  const act=sortHabits(activeHabits(DB.habits));
+  const arch=sortHabits(archivedHabits(DB.habits));
   return '<div class="page-head"><div><h1>عادت‌ها</h1><div class="sub">عادت‌ها همیشه خصوصی‌اند و به هیچ فضای مشترکی متصل نمی‌شوند.</div></div>'+
     '<button type="button" class="btn primary" data-action="new-habit">'+ic('plus','sm')+'عادت جدید</button></div>'+
     '<div class="card" style="max-width:880px;padding:6px 18px">'+
-    (DB.habits.length?DB.habits.map(h=>habitRow(h,true)).join(''):emptyState('هنوز عادتی ثبت نشده','با یک عادت ساده شروع کنید؛ مثلاً مطالعهٔ روزانه.','ساختن عادت','new-habit'))+
-    '</div>';
+    (act.length?act.map(h=>habitRow(h,true)).join(''):emptyState('هنوز عادتی ثبت نشده','با یک عادت ساده شروع کنید؛ مثلاً مطالعهٔ روزانه.','ساختن عادت','new-habit'))+
+    '</div>'+
+    (arch.length?'<section aria-label="عادت‌های آرشیوشده" style="max-width:880px;margin-top:22px"><div class="sec-head"><h2 class="sec">'+ic('archive')+'آرشیوشده‌ها</h2></div>'
+      +'<div class="card" style="padding:6px 18px">'+arch.map(h=>
+        '<div class="habit-row"><div class="habit-top"><span class="habit-name">'+esc(h.name)+'</span>'
+        +'<span class="week-note">یادآور و نمایش روزانه متوقف است؛ تاریخچه حفظ شده</span>'
+        +'<button type="button" class="btn ghost sm" data-action="unarchive-habit" data-id="'+esc(h.id)+'">بازگردانی</button>'
+        +'<button type="button" class="icon-btn" data-action="delete-habit" data-id="'+esc(h.id)+'" aria-label="حذف عادت «'+esc(h.name)+'»" style="width:38px;height:38px">'+ic('trash','sm')+'</button>'
+        +'</div></div>').join('')+'</div></section>':'');
 }
 
 function projCard(p){
@@ -1216,8 +1266,8 @@ function viewReview(){
       :emptyState('مهلتی در هفتهٔ پیش رو نیست','','',''))+'</div></section>'+
   '</div><div class="col-stack">'+
     '<section aria-label="پایبندی به عادت‌ها"><div class="sec-head"><h2 class="sec">پایبندی به عادت‌ها</h2></div><div class="card">'+
-    DB.habits.map(h=>{const pct=Math.round(h.weeklyDone/h.weeklyTarget*100);
-      return '<div class="bar-row"><span>'+esc(h.name)+'</span><span class="bar-track"><i style="width:'+Math.min(100,pct)+'%;background:var(--lime)"></i></span><span class="muted">'+faNum(h.weeklyDone)+'/'+faNum(h.weeklyTarget)+'</span></div>';}).join('')+
+    sortHabits(activeHabits(DB.habits)).map(h=>{const pr=habitWeeklyProgress(h,dstr(0));const pct=Math.round(pr.done/pr.target*100);
+      return '<div class="bar-row"><span>'+esc(h.name)+'</span><span class="bar-track"><i style="width:'+Math.min(100,pct)+'%;background:var(--lime)"></i></span><span class="muted">'+faNum(pr.done)+'/'+faNum(pr.target)+'</span></div>';}).join('')+
     '<p class="small muted" style="margin-top:8px">اگر عادتی مدام جا می‌ماند، هدف هفتگی‌اش را واقع‌بینانه‌تر کنید.</p></div></section>'+
     '<section aria-label="حجم کار بر اساس فضا"><div class="sec-head"><h2 class="sec">حجم کار باز بر اساس فضا</h2></div><div class="card">'+
     DB.workspaces.map(w=>{const n=DB.tasks.filter(t=>t.ws===w.id&&!t.done).length;
@@ -1900,28 +1950,75 @@ function openBlockForm(existing,prefill){
       existing?null:()=>{DB.blocks=DB.blocks.filter(x=>x.id!==blk.id);trackDelete('blocks',blk.id);save();render();});
   });
 }
-function openHabitForm(){
-  openDialog(closeX+'<h2>عادت جدید</h2><p class="small muted">عادت‌ها خصوصی‌اند؛ بدون امتیاز و رقابت، فقط ثبت سادهٔ پیشرفت.</p>'+
-  '<form id="habitForm"><div class="field" style="margin-top:14px"><label class="f" for="hf-name">نام عادت *</label><input type="text" id="hf-name" name="name" required maxlength="120" placeholder="مثلاً: مطالعهٔ کتاب"></div>'+
-  '<div class="grid2"><div class="field"><label class="f" for="hf-type">نوع</label><select id="hf-type" name="type"><option value="bool">انجام شد / نشد</option><option value="qty">مقدار عددی</option><option value="duration">مدت زمان (دقیقه)</option></select></div>'+
-  '<div class="field"><label class="f" for="hf-target">هدف روزانه</label><input type="number" id="hf-target" name="target" min="1" value="1"></div></div>'+
-  '<div class="grid2"><div class="field"><label class="f" for="hf-unit">واحد (برای مقدار عددی)</label><input type="text" id="hf-unit" name="unit" maxlength="32" placeholder="صفحه، لیوان، تکرار…"></div>'+
-  '<div class="field"><label class="f" for="hf-weekly">هدف هفتگی (روز)</label><input type="number" id="hf-weekly" name="weekly" min="1" max="7" value="5"></div></div>'+
-  '<div class="field"><label class="f" for="hf-reminder">ساعت یادآور (اختیاری)</label><input type="time" id="hf-reminder" name="reminder">'+
-  '<div class="small muted" style="margin-top:6px">یادآور عادت هر روز در همین ساعت ارسال می‌شود؛ اگر اعلان‌ها در تنظیمات فعال باشند و عادت آن روز انجام نشده باشد.</div></div>'+
-  '<div class="form-actions"><button type="submit" class="btn primary">ساختن عادت</button><button type="button" class="btn ghost" data-action="close-dialog">انصراف</button></div></form>');
+function openHabitForm(existing){
+  const h=existing||{name:'',type:'bool',target:1,unit:'',weeklyTarget:5,reminder:null,weekdays:[0,1,2,3,4,5,6]};
+  const days=new Set(habitWeekdays(h));
+  const reminderTime=h.reminder?String(h.reminder).match(/\d{1,2}:\d{2}/)?.[0]||'':'';
+  const sel=(v)=>h.type===v?' selected':'';
+  openDialog(closeX+'<h2>'+(existing?'ویرایش عادت':'عادت جدید')+'</h2><p class="small muted">عادت‌ها خصوصی‌اند؛ بدون امتیاز و رقابت، فقط ثبت سادهٔ پیشرفت.</p>'+
+  '<form id="habitForm"><div class="field" style="margin-top:14px"><label class="f" for="hf-name">نام عادت *</label><input type="text" id="hf-name" name="name" required maxlength="120" value="'+esc(h.name)+'" placeholder="مثلاً: مطالعهٔ کتاب"></div>'+
+  '<div class="grid2"><div class="field"><label class="f" for="hf-type">نوع</label><select id="hf-type" name="type"><option value="bool"'+sel('bool')+'>انجام شد / نشد</option><option value="qty"'+sel('qty')+'>مقدار عددی</option><option value="duration"'+sel('duration')+'>مدت زمان (دقیقه)</option></select></div>'+
+  '<div class="field"><label class="f" for="hf-target">هدف روزانه</label><input type="number" id="hf-target" name="target" min="1" value="'+esc(h.target||1)+'"></div></div>'+
+  '<div class="grid2"><div class="field"><label class="f" for="hf-unit">واحد (برای مقدار عددی)</label><input type="text" id="hf-unit" name="unit" maxlength="32" value="'+esc(h.type==='duration'?'':(h.unit||''))+'" placeholder="صفحه، لیوان، تکرار…"></div>'+
+  '<div class="field"><label class="f" for="hf-weekly">هدف هفتگی (روز)</label><input type="number" id="hf-weekly" name="weekly" min="1" max="7" value="'+esc(h.weeklyTarget||5)+'"></div></div>'+
+  '<div class="field"><label class="f">روزهای هفته</label><div class="day-toggles" id="hf-days">'+
+    DOW.map((d,i)=>'<button type="button" data-day="'+i+'" aria-pressed="'+days.has(i)+'">'+d+'</button>').join('')+'</div>'+
+  '<div class="small muted" style="margin-top:6px">عادت فقط در روزهای انتخاب‌شده انتظار و یادآوری می‌شود؛ هدف هفتگی از شمار این روزها بیشتر نمی‌شود.</div></div>'+
+  '<div class="field"><label class="f" for="hf-reminder">ساعت یادآور (اختیاری)</label><input type="time" id="hf-reminder" name="reminder" value="'+esc(reminderTime)+'">'+
+  '<div class="small muted" style="margin-top:6px">یادآور در روزهای انتخاب‌شده و همین ساعت ارسال می‌شود؛ اگر اعلان‌ها فعال باشند و عادت آن روز انجام نشده باشد.</div></div>'+
+  '<div class="form-actions"><button type="submit" class="btn primary">'+(existing?'ذخیرهٔ تغییرات':'ساختن عادت')+'</button><button type="button" class="btn ghost" data-action="close-dialog">انصراف</button></div></form>');
+  document.querySelectorAll('#hf-days button').forEach(btn=>btn.addEventListener('click',()=>{
+    btn.setAttribute('aria-pressed',btn.getAttribute('aria-pressed')!=='true');
+  }));
   $('#habitForm').addEventListener('submit',e=>{
     e.preventDefault();const fd=new FormData(e.target);
     const name=String(fd.get('name')||'').trim();if(!name)return;
     const type=String(fd.get('type'));
-    DB.habits.push({id:uid(),name:name,type:type,
-      unit:type==='duration'?'دقیقه':String(fd.get('unit')||''),
-      target:type==='bool'?1:Math.max(1,+fd.get('target')||1),value:0,
-      weeklyTarget:Math.min(7,Math.max(1,+fd.get('weekly')||5)),weeklyDone:0,
-      reminder:String(fd.get('reminder')||'').trim()||null,
-      history:[0,0,0,0,0,0,0]});
-    save();closeDialog();render();toast('عادت «'+name+'» ساخته شد.');
+    const chosen=[...document.querySelectorAll('#hf-days button[aria-pressed="true"]')]
+      .map(b=>Number(b.dataset.day)).sort((a,b)=>a-b);
+    if(!chosen.length){toast('دست‌کم یک روز هفته را انتخاب کنید.');return;}
+    const fields={name:name,type:type,
+      unit:type==='duration'?'دقیقه':type==='bool'?'':String(fd.get('unit')||'').trim(),
+      target:type==='bool'?1:Math.max(1,+fd.get('target')||1),
+      weeklyTarget:Math.min(chosen.length,Math.max(1,+fd.get('weekly')||chosen.length)),
+      weekdays:chosen,
+      reminder:String(fd.get('reminder')||'').trim()||null};
+    if(existing){
+      Object.assign(existing,fields);
+      existing.history[6]=existing.value;
+      existing.weeklyDone=habitWeeklyProgress(existing,dstr(0)).done;
+      save();closeDialog();render();toast('عادت «'+name+'» ویرایش شد.');
+    }else{
+      const maxOrder=DB.habits.reduce((m,x)=>Math.max(m,Number(x.sortOrder)||0),-1);
+      DB.habits.push({id:uid(),...fields,value:0,weeklyDone:0,archived:false,
+        sortOrder:maxOrder+1,history:[0,0,0,0,0,0,0]});
+      save();closeDialog();render();toast('عادت «'+name+'» ساخته شد.');
+    }
   });
+}
+function setHabitArchived(id,archived){
+  const h=DB.habits.find(x=>x.id===id);if(!h)return;
+  h.archived=archived;save();render();
+  toast(archived?'عادت «'+h.name+'» آرشیو شد.':'عادت «'+h.name+'» بازگردانی شد.',
+    ()=>{h.archived=!archived;save();render();});
+}
+function openHabitDayForm(h,i){
+  const dateIso=isoAddDays(dstr(0),i-6);
+  const label=i===6?'امروز':DOW[isoDowIdx(dateIso)];
+  openDialog(closeX+'<h2>اصلاح «'+esc(h.name)+'»</h2><p class="small muted">'+label+' — مقدار ثبت‌شده را اصلاح کنید.</p>'+
+  '<form id="habitDayForm"><div class="field" style="margin-top:14px"><label class="f" for="hd-value">مقدار'+(h.unit?' ('+esc(h.unit)+')':'')+'</label>'+
+  '<input type="number" id="hd-value" name="value" min="0" step="any" value="'+esc(Number(h.history[i]||0))+'"></div>'+
+  '<div class="form-actions"><button type="submit" class="btn primary">ذخیره</button>'+
+  '<button type="button" class="btn danger-ghost" id="hd-clear">پاک کردن</button>'+
+  '<button type="button" class="btn ghost" data-action="close-dialog">انصراف</button></div></form>');
+  const apply=v=>{
+    h.history[i]=Math.max(0,Number(v)||0);
+    if(i===6)h.value=h.history[6];
+    h.weeklyDone=habitWeeklyProgress(h,dstr(0)).done;
+    save();closeDialog();render();toast('ثبت '+label+' اصلاح شد.');
+  };
+  $('#habitDayForm').addEventListener('submit',e=>{e.preventDefault();apply($('#hd-value').value);});
+  $('#hd-clear').addEventListener('click',()=>apply(0));
 }
 function openFilters(){
   const f=ui.filters;
@@ -2016,7 +2113,8 @@ function render(){
     inp.addEventListener('change',()=>{
       const h=DB.habits.find(x=>x.id===inp.dataset.habitInput);if(!h)return;
       h.value=Math.max(0,+toEn(inp.value)||0);
-      h.history[6]=h.value;save();render();
+      h.history[6]=h.value;
+      h.weeklyDone=habitWeeklyProgress(h,dstr(0)).done;save();render();
     });
   });
 }
@@ -2204,6 +2302,26 @@ document.addEventListener('click',e=>{
       openBlockForm(null,{date:el.dataset.date,start:+el.dataset.start,end:Math.min(+el.dataset.end,+el.dataset.start+120)});
       break;
     case 'new-habit':openHabitForm();break;
+    case 'edit-habit':{const h=DB.habits.find(x=>x.id===id);if(h)openHabitForm(h);break;}
+    case 'archive-habit':setHabitArchived(id,true);break;
+    case 'unarchive-habit':setHabitArchived(id,false);break;
+    case 'habit-move':{
+      const act=sortHabits(activeHabits(DB.habits));
+      const idx=act.findIndex(h=>h.id===id);const j=idx+(+el.dataset.d||0);
+      if(idx<0||j<0||j>=act.length)break;
+      [act[idx],act[j]]=[act[j],act[idx]];
+      act.forEach((h,k)=>{h.sortOrder=k;});
+      save();render();break;}
+    case 'habit-day':{
+      const h=DB.habits.find(x=>x.id===id);if(!h)break;
+      const i=Math.min(6,Math.max(0,+el.dataset.i||0));
+      if(h.type==='bool'){
+        h.history[i]=h.history[i]?0:1;
+        if(i===6)h.value=h.history[6];
+        h.weeklyDone=habitWeeklyProgress(h,dstr(0)).done;
+        save();render();
+      }else openHabitDayForm(h,i);
+      break;}
     case 'delete-habit':{
       const idx=DB.habits.findIndex(h=>h.id===id);if(idx<0)break;
       const removed=DB.habits.splice(idx,1)[0];
@@ -2219,15 +2337,13 @@ document.addEventListener('click',e=>{
     case 'habit-toggle':{
       const h=DB.habits.find(x=>x.id===id);if(!h)break;
       h.value=h.value?0:1;h.history[6]=h.value;
-      h.weeklyDone=Math.max(0,h.weeklyDone+(h.value?1:-1));
+      h.weeklyDone=habitWeeklyProgress(h,dstr(0)).done;
       save();render();break;}
     case 'habit-step':{
       const h=DB.habits.find(x=>x.id===id);if(!h)break;
-      const was=h.value>=h.target;
       h.value=Math.max(0,h.value+(+el.dataset.d));
       h.history[6]=h.value;
-      if(!was&&h.value>=h.target)h.weeklyDone=Math.min(7,h.weeklyDone+1);
-      if(was&&h.value<h.target)h.weeklyDone=Math.max(0,h.weeklyDone-1);
+      h.weeklyDone=habitWeeklyProgress(h,dstr(0)).done;
       save();render();break;}
     case 'open-project':
       ui.taskTab='mine';ui.filters.project=id;go('tasks');break;

@@ -688,7 +688,12 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       weeklyTarget: row.weekly_target ?? null,
       // Days in the trailing 7 (including today) meeting the daily target,
       // matching the prototype's weeklyTarget-in-days semantics.
-      weeklyDone: history.filter(h => (row.target ? h.value >= row.target : h.value > 0)).length,
+      weeklyDone: history.filter(h => {
+        const days = row.weekdays_json ? JSON.parse(row.weekdays_json) : null;
+        const dow = (new Date(`${h.date}T00:00:00Z`).getUTCDay() + 1) % 7;
+        if (Array.isArray(days) && days.length && !days.includes(dow)) return false;
+        return row.target ? h.value >= row.target : h.value > 0;
+      }).length,
       weeklySum: history.reduce((sum, h) => sum + h.value, 0),
       monthlyTarget: row.monthly_target ?? null,
       weekdays: row.weekdays_json ? JSON.parse(row.weekdays_json) : null,
@@ -696,6 +701,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       endDate: row.end_date ?? null,
       reminder: row.reminder_at ?? null,
       archived: Boolean(row.archived),
+      sortOrder: row.sort_order ?? 0,
       // Prototype shape: 7 numbers, oldest first, history[6] is today.
       history: history.map(h => h.value),
       entries: history,
@@ -802,7 +808,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         tasks: [...(blockTasks.get(b.id) ?? [])],
       })),
       habits: all(
-        'SELECT * FROM habits WHERE user_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC',
+        'SELECT * FROM habits WHERE user_id = ? AND deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC, id ASC',
         user.id,
       ).map(row => habitProjection(row, user.id, today)),
     };
@@ -1254,11 +1260,15 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       if (typeof input.archived !== 'boolean') throw bad('invalid_archived');
       archived = input.archived ? 1 : 0;
     }
+    const sortOrder = has(input, 'sortOrder')
+      ? Math.trunc(cleanNumber(input.sortOrder, {error: 'invalid_sort_order'}) ?? 0)
+      : (existing?.sort_order ?? 0);
     return {
       name,
       type,
       unit,
       target,
+      sort_order: sortOrder,
       weekly_target: weeklyTarget,
       monthly_target: monthlyTarget,
       weekdays_json: weekdays ? JSON.stringify(weekdays) : null,
@@ -1749,11 +1759,11 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
           const id = serverIdFor(`habit:${user.id}`, clientId);
           run(
             `INSERT INTO habits (id, user_id, name, type, unit, target, weekly_target, monthly_target,
-             weekdays_json, start_date, end_date, reminder_at, archived, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             weekdays_json, start_date, end_date, reminder_at, archived, sort_order, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             id, user.id, fields.name, fields.type, fields.unit, fields.target, fields.weekly_target,
             fields.monthly_target, fields.weekdays_json, fields.start_date, fields.end_date,
-            fields.reminder_at, fields.archived, now, now,
+            fields.reminder_at, fields.archived, fields.sort_order, now, now,
           );
           habit = get('SELECT * FROM habits WHERE id = ?', id);
           markChanged(op);
@@ -2272,11 +2282,11 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       } else {
         run(
           `INSERT INTO habits (id, user_id, name, type, unit, target, weekly_target, monthly_target,
-           weekdays_json, start_date, end_date, reminder_at, archived, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           weekdays_json, start_date, end_date, reminder_at, archived, sort_order, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           id, user.id, fields.name, fields.type, fields.unit, fields.target, fields.weekly_target,
           fields.monthly_target, fields.weekdays_json, fields.start_date, fields.end_date,
-          fields.reminder_at, fields.archived, now, now,
+          fields.reminder_at, fields.archived, fields.sort_order, now, now,
         );
       }
       markChanged(op);
@@ -2325,7 +2335,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     const add = item => {
       if (item.at >= start && item.at <= end) items.set(`${item.type}:${item.id}:${item.at}`, item);
     };
-    const addStored = (stored, make) => {
+    const addStored = (stored, make, dateOk = null) => {
       if (!stored) return;
       const ms = reminderToMs(stored);
       if (ms !== null) { add(make(ms, stored)); return; }
@@ -2334,7 +2344,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       const lastDate = tehranToday(new Date(end));
       for (let i = 0; i < 40 && date <= lastDate; i++) {
         const occurrence = Date.parse(`${date}T${stored}:00+03:30`);
-        add(make(occurrence, new Date(occurrence).toISOString()));
+        if (!dateOk || dateOk(date)) add(make(occurrence, new Date(occurrence).toISOString()));
         date = addDays(date, 1);
       }
     };
@@ -2353,10 +2363,12 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     for (const habit of all(
       'SELECT * FROM habits WHERE user_id = ? AND deleted_at IS NULL AND archived = 0', user.id,
     )) {
+      const days = habit.weekdays_json ? JSON.parse(habit.weekdays_json) : null;
       addStored(habit.reminder_at, (ms, iso) => ({
         type: 'habit', id: habit.id, habitId: habit.id, title: habit.name,
         reminderAt: iso, at: ms,
-      }));
+      }), date => !Array.isArray(days) || !days.length
+        || days.includes((new Date(`${date}T00:00:00Z`).getUTCDay() + 1) % 7));
     }
     return {
       reminders: [...items.values()].sort((a, b) => a.at - b.at),

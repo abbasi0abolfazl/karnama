@@ -4,7 +4,8 @@
 // - Task reminder: exactly at the owner's private-plan reminder_at.
 //   Only the plan owner is notified; the payload carries the task title
 //   and nothing else private (no notes, no private plan details).
-// - Habit reminder: every day at the habit's reminder time
+// - Habit reminder: on the habit's selected weekdays (all days when
+//   unset) at the habit's reminder time
 //   (Asia/Tehran), unless already completed that day. Payload carries
 //   the habit name only.
 // - Assignment: when a task is created for, or reassigned to, another
@@ -230,6 +231,12 @@ async function dispatchReminders(db, sender, now, logger) {
       const date = tehranDate(at);
       if (habit.start_date && date < habit.start_date) continue;
       if (habit.end_date && date > habit.end_date) continue;
+      // Weekdays are Saturday-first (0=شنبه); empty/null means every day.
+      try {
+        const days = habit.weekdays_json ? JSON.parse(habit.weekdays_json) : null;
+        const dow = (new Date(`${date}T00:00:00Z`).getUTCDay() + 1) % 7;
+        if (Array.isArray(days) && days.length && !days.includes(dow)) continue;
+      } catch { /* malformed weekdays: remind as before */ }
       // Already done that day: no nag. (No claim is written, so
       // un-completing inside the grace window still reminds.)
       const entry = db.prepare(
