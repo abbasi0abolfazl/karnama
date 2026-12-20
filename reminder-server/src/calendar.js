@@ -405,7 +405,7 @@ export function createCalendarService({db, config, fetchImpl = fetch}) {
     const fallback=safeCalendarReturnUrl(null,env.APP_ORIGIN);
     let state;
     try {state=await verifyOAuthState(url.searchParams.get('state'),env);} catch {}
-    if (!state || !state.nonce || !db.prepare('SELECT 1 FROM users WHERE id=?').get(state.userId) || !canSync(state.userId)) return redirectCalendarResult(fallback,'error','invalid_oauth_callback');
+    if (!state || !state.nonce || !db.prepare('SELECT 1 FROM users WHERE id=? AND disabled_at IS NULL').get(state.userId) || !canSync(state.userId)) return redirectCalendarResult(fallback,'error','invalid_oauth_callback');
     const returnUrl=safeCalendarReturnUrl(state.returnUrl,env.APP_ORIGIN);
     // Atomic single-use state, only after signature verification.
     const consumed=db.prepare('DELETE FROM calendar_oauth_states WHERE nonce=? AND user_id=? AND expires_at>=?').run(state.nonce,state.userId,Date.now());

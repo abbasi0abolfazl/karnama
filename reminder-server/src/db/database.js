@@ -16,14 +16,31 @@ export function openDatabase(dbPath, migrationsDir = path.resolve(import.meta.di
   for (const file of files) {
     if (check.get(file)) continue;
     const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
-    db.exec('BEGIN;');
+    // A migration that rebuilds a table referenced by foreign keys (the
+    // SQLite 12-step procedure, e.g. widening a CHECK constraint) opts in
+    // with this marker: enforcement is disabled around the transaction —
+    // PRAGMA foreign_keys is a no-op inside one — and the rebuilt schema
+    // must pass foreign_key_check before the migration commits.
+    const fkOff = sql.includes('-- karnama:foreign-keys-off');
+    if (fkOff) db.exec('PRAGMA foreign_keys = OFF;');
     try {
-      db.exec(sql);
-      record.run(file, new Date().toISOString());
-      db.exec('COMMIT;');
-    } catch (err) {
-      db.exec('ROLLBACK;');
-      throw err;
+      db.exec('BEGIN;');
+      try {
+        db.exec(sql);
+        if (fkOff) {
+          const violations = db.prepare('PRAGMA foreign_key_check').all();
+          if (violations.length) {
+            throw new Error(`migration ${file}: foreign_key_check failed (${violations.length} violations)`);
+          }
+        }
+        record.run(file, new Date().toISOString());
+        db.exec('COMMIT;');
+      } catch (err) {
+        db.exec('ROLLBACK;');
+        throw err;
+      }
+    } finally {
+      if (fkOff) db.exec('PRAGMA foreign_keys = ON;');
     }
   }
   return db;

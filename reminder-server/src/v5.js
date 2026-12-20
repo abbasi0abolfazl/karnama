@@ -69,6 +69,19 @@
 //                                        tasks/private_plans/habits and exposed
 //                                        here for the scheduler instead.
 //
+// Task detail (migration 012): tasks.status is open|in_progress|done
+// (باز/در حال انجام/بسته); `done` stays the boolean twin, and a stale
+// client sending only done=false never clears in_progress. Subtasks and
+// progress reports ride the whole-state sync as state.subtasks /
+// state.reports (+ deleted:{subtasks,reports}); a payload without those
+// keys leaves them untouched. Both inherit the parent task's visibility:
+// personal-task subtasks/reports are owner-only, shared-task ones are
+// visible to workspace members. Subtasks are editable by the task
+// creator, the workspace owner, or the assignee; reports are append-only,
+// deletable by their author, and never trigger push notifications. The
+// projection also carries state.taskHistory (system events, newest
+// first, capped per task) and per-task subtaskProgress/lastReport.
+//
 // Privacy: private_plans and habits are only ever projected to their owner.
 // Personal-workspace tasks/blocks/projects are only visible to the owner.
 // Shared-workspace tasks are visible to workspace members; a member's private
@@ -97,6 +110,7 @@ const PERSONAL_NAME = 'شخصی';
 // id and is unaffected.
 const SEED_PROJECT_IDS = new Set(['p-uni', 'p-teach', 'p-research']);
 const ASSIGNMENT_STATUSES = ['none', 'pending', 'accepted', 'clarification'];
+const TASK_STATUSES = ['open', 'in_progress', 'done'];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX_COLOR_RE = /^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i;
 const SAFE_V5_ID_RE = /^v5:[a-z0-9:_-]+:[A-Za-z0-9._~%-]+$/;
@@ -603,9 +617,28 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     run('INSERT INTO task_history (id, task_id, actor_id, event, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)',
       randomUUID(), taskId, actorId, event, detail, nowMs());
   }
+  // Status transitions keep the legacy completed/reopened events for
+  // done-boundary crossings; moves involving in_progress log a 'status'
+  // event whose detail is the new status. History is projected to task
+  // viewers, so detail never carries private-plan data.
+  function statusHistory(taskId, actorId, from, to) {
+    if (!to || from === to) return;
+    if (to === 'done') history(taskId, actorId, 'completed');
+    else if (from === 'done' && to === 'open') history(taskId, actorId, 'reopened');
+    else history(taskId, actorId, 'status', to);
+  }
+  // Who may change a task's subtasks: its creator, the workspace owner,
+  // or the assignee (a team assignee means any team member). Other
+  // workspace members see subtasks/reports but cannot edit subtasks.
+  function canEditSubtasks(task, ws, userId) {
+    return task.creator_id === userId
+      || isWsOwner(ws, userId)
+      || task.assignee_id === userId
+      || (task.assignee_name === 'team' && task.team_id && myTeamIds(userId).has(task.team_id));
+  }
 
   // ---- projection ----------------------------------------------------------
-  function taskProjection(row, userId, privatePlan, projectNames, myTeamIdsSet = new Set(), userNames = null) {
+  function taskProjection(row, userId, privatePlan, projectNames, myTeamIdsSet = new Set(), userNames = null, extras = null) {
     const creatorName = userNames ? (userNames.get(row.creator_id) ?? null) : userName(row.creator_id);
     const assigneeName = row.assignee_id
       ? (userNames ? (userNames.get(row.assignee_id) ?? null) : userName(row.assignee_id))
@@ -646,9 +679,85 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       blockId: privatePlan?.block_id ?? null,
       privateNote: privatePlan?.private_note ?? '',
       assignmentStatus: row.assignment_status,
+      // Derived detail extras (read-only twins; sync ignores them):
+      // subtask progress counts and the newest visible progress report.
+      subtaskProgress: extras?.subtaskProgress ?? {done: 0, total: 0},
+      lastReport: extras?.lastReport ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       version: row.version,
+    };
+  }
+  const subtaskProjection = (row, userNames = null) => ({
+    id: row.id,
+    taskId: row.task_id,
+    title: row.title,
+    done: Boolean(row.done),
+    sortOrder: row.sort_order,
+    createdBy: row.created_by,
+    createdByName: userNames ? (userNames.get(row.created_by) ?? null) : userName(row.created_by),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+  const reportProjection = (row, userNames = null) => ({
+    id: row.id,
+    taskId: row.task_id,
+    authorId: row.author_id,
+    authorName: userNames ? (userNames.get(row.author_id) ?? null) : userName(row.author_id),
+    body: row.body,
+    createdAt: row.created_at,
+  });
+  // Subtasks/reports/history for a set of already-authorized task ids.
+  // Callers pass only tasks the viewer may see, which is exactly the
+  // visibility rule for all three collections (personal = owner-only
+  // because only the owner sees the task; shared = workspace members).
+  function taskDetailCollections(taskIds) {
+    if (!taskIds.length) return {subtasks: [], reports: [], taskHistory: [], extras: new Map()};
+    const ph = taskIds.map(() => '?').join(',');
+    const subtaskRows = all(
+      `SELECT * FROM subtasks WHERE task_id IN (${ph}) AND deleted_at IS NULL
+       ORDER BY task_id ASC, sort_order ASC, created_at ASC, id ASC`, ...taskIds);
+    const reportRows = all(
+      `SELECT * FROM task_reports WHERE task_id IN (${ph}) AND deleted_at IS NULL
+       ORDER BY created_at DESC, id DESC`, ...taskIds);
+    // Newest 200 system events per task: enough for the history tab
+    // without letting a long-lived task bloat every state pull.
+    const historyRows = all(
+      `SELECT id, task_id, actor_id, event, detail, created_at FROM (
+         SELECT *, ROW_NUMBER() OVER (
+           PARTITION BY task_id ORDER BY created_at DESC, id DESC) AS rn
+         FROM task_history WHERE task_id IN (${ph})
+       ) WHERE rn <= 200 ORDER BY created_at DESC, id DESC`, ...taskIds);
+    const names = userNamesMap([
+      ...subtaskRows.map(r => r.created_by),
+      ...reportRows.map(r => r.author_id),
+      ...historyRows.map(r => r.actor_id),
+    ]);
+    const extras = new Map(taskIds.map(id => [id, {
+      subtaskProgress: {done: 0, total: 0}, lastReport: null,
+    }]));
+    for (const row of subtaskRows) {
+      const e = extras.get(row.task_id);
+      e.subtaskProgress.total += 1;
+      if (row.done) e.subtaskProgress.done += 1;
+    }
+    for (const row of reportRows) { // newest first: first per task wins
+      const e = extras.get(row.task_id);
+      if (e && !e.lastReport) e.lastReport = reportProjection(row, names);
+    }
+    return {
+      subtasks: subtaskRows.map(r => subtaskProjection(r, names)),
+      reports: reportRows.map(r => reportProjection(r, names)),
+      taskHistory: historyRows.map(r => ({
+        id: r.id,
+        taskId: r.task_id,
+        actorId: r.actor_id,
+        actorName: r.actor_id ? (names.get(r.actor_id) ?? null) : null,
+        event: r.event,
+        detail: r.detail,
+        createdAt: r.created_at,
+      })),
+      extras,
     };
   }
   function visibleTaskRows(userId) {
@@ -777,6 +886,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     const today = tehranToday();
     const viewerTeamIds = myTeamIds(user.id);
     const uNames = userNamesMap(taskRows.flatMap(r => [r.creator_id, r.assignee_id]));
+    const detail = taskDetailCollections(taskRows.map(r => r.id));
     return {
       settings: {},
       user: {id: user.id, name: user.display_name ?? user.displayName ?? userName(user.id)},
@@ -786,7 +896,11 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         id: p.id, name: p.name, ws: p.workspace_id, workspaceId: p.workspace_id,
         color: safeColor(p.color), archived: Boolean(p.archived),
       })),
-      tasks: taskRows.map(row => taskProjection(row, user.id, plans.get(row.id), projectNames, viewerTeamIds, uNames)),
+      tasks: taskRows.map(row => taskProjection(
+        row, user.id, plans.get(row.id), projectNames, viewerTeamIds, uNames, detail.extras.get(row.id))),
+      subtasks: detail.subtasks,
+      reports: detail.reports,
+      taskHistory: detail.taskHistory,
       blocks: blockRows.map(b => ({
         id: b.id,
         title: b.title,
@@ -819,7 +933,8 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     const plan = get('SELECT * FROM private_plans WHERE task_id = ? AND user_id = ?', taskId, userId);
     const projectNames = projectNamesForWorkspaces([row.workspace_id]);
     const uNames = userNamesMap([row.creator_id, row.assignee_id]);
-    return taskProjection(row, userId, plan, projectNames, myTeamIds(userId), uNames);
+    const detail = taskDetailCollections([row.id]);
+    return taskProjection(row, userId, plan, projectNames, myTeamIds(userId), uNames, detail.extras.get(row.id));
   }
 
   // ---- shared input resolution ---------------------------------------------
@@ -1148,13 +1263,29 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     const recurrence = has(input, 'recurrence')
       ? cleanRecurrence(input.recurrence)
       : (existing?.recurrence ?? null);
+    // Status (open|in_progress|done) with the boolean `done` twin.
+    // A consistent pair from a current client is taken as-is. A stale
+    // client sends only `done`: true completes, false reopens a done
+    // task but never clears in_progress it cannot represent. When the
+    // pair contradicts on done-ness, the short edited field wins.
     let status = existing?.status ?? 'open';
-    if (has(input, 'done') && input.done !== undefined) {
-      if (typeof input.done !== 'boolean') throw bad('invalid_done');
-      status = input.done ? 'done' : 'open';
-    } else if (has(input, 'status') && input.status !== undefined) {
-      if (!['open', 'done'].includes(input.status)) throw bad('invalid_status');
-      status = input.status;
+    const hasDone = has(input, 'done') && input.done !== undefined;
+    if (hasDone && typeof input.done !== 'boolean') throw bad('invalid_done');
+    if (has(input, 'status') && input.status !== undefined) {
+      if (!TASK_STATUSES.includes(input.status)) {
+        if (!syncCtx) throw bad('invalid_status');
+        warn(syncCtx, 'invalid_status', warnId,
+          'وضعیت این کار معتبر نبود و مقدار قبلی حفظ شد.');
+        if (hasDone) status = input.done ? 'done' : (status === 'in_progress' ? status : 'open');
+      } else if (hasDone && input.done && input.status !== 'done') {
+        status = 'done';
+      } else if (hasDone && !input.done && input.status === 'done') {
+        status = 'open';
+      } else {
+        status = input.status;
+      }
+    } else if (hasDone) {
+      status = input.done ? 'done' : (status === 'in_progress' ? status : 'open');
     }
     // Assignment status: a changed assignee resets it (pending for anyone
     // other than the creator/the caller, none for creator/me/unassigned),
@@ -1410,6 +1541,21 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       put(`plan:${plan.task_id}`, 'task', plan.task_id,
         taskTitles.get(plan.task_id) ?? null, plan.updated_at, plan);
     }
+    // Subtasks/reports report as their parent task, like private plans.
+    if (taskRows.length) {
+      const ph = taskRows.map(() => '?').join(',');
+      const taskIds = taskRows.map(t => t.id);
+      for (const s of all(
+        `SELECT * FROM subtasks WHERE task_id IN (${ph}) AND deleted_at IS NULL`, ...taskIds)) {
+        put(`subtask:${s.id}`, 'task', s.task_id,
+          taskTitles.get(s.task_id) ?? null, s.updated_at, s);
+      }
+      for (const r of all(
+        `SELECT * FROM task_reports WHERE task_id IN (${ph}) AND deleted_at IS NULL`, ...taskIds)) {
+        put(`report:${r.id}`, 'task', r.task_id,
+          taskTitles.get(r.task_id) ?? null, r.created_at, r);
+      }
+    }
     for (const b of all(
       `SELECT b.* FROM time_blocks b
        JOIN workspaces w ON w.id = b.workspace_id
@@ -1460,6 +1606,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     for (const [alias, key] of [
       ['deletedProjects', 'projects'], ['deletedTasks', 'tasks'],
       ['deletedBlocks', 'blocks'], ['deletedHabits', 'habits'],
+      ['deletedSubtasks', 'subtasks'], ['deletedReports', 'reports'],
     ]) {
       const extra = body[alias] ?? state[alias];
       if (extra !== undefined) {
@@ -1473,7 +1620,16 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       if (!Array.isArray(value) || value.length > 5000) throw bad(`invalid_${key}`);
       arrays[key] = value;
     }
-    for (const key of ['tasks', 'blocks', 'habits', 'projects']) {
+    // Subtasks/reports are optional keys: a stale client that predates
+    // them omits both, and absence must never delete or alter the rows
+    // (null = key absent, distinct from an explicit empty array).
+    for (const key of ['subtasks', 'reports']) {
+      const value = state[key];
+      if (value === undefined || value === null) { arrays[key] = null; continue; }
+      if (!Array.isArray(value) || value.length > 5000) throw bad(`invalid_${key}`);
+      arrays[key] = value;
+    }
+    for (const key of ['tasks', 'blocks', 'habits', 'projects', 'subtasks', 'reports']) {
       const value = deleted[key] ?? [];
       if (!Array.isArray(value) || value.length > 5000 || value.some(v => typeof v !== 'string')) {
         throw bad('invalid_deleted');
@@ -1870,7 +2026,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
           if (changedShared) {
             if (sourceWs.id !== ws.id) markChanged(op, sourceWs);
             if (applied.status && applied.status !== task.status) {
-              history(task.id, user.id, applied.status === 'done' ? 'completed' : 'reopened');
+              statusHistory(task.id, user.id, task.status, applied.status);
             }
             if (applied.assignment_status && applied.assignment_status !== task.assignment_status) {
               history(task.id, user.id, 'assignment_status', applied.assignment_status);
@@ -1889,6 +2045,169 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         taskIdByClientRef.set(task.id, task.id);
         if (has(entry, 'blockId') && entry.blockId !== undefined) explicitBlockTaskIds.add(task.id);
         writePrivatePlan(op, task.id, entry, user, {dueDate: fields.due_date, syncCtx});
+      }
+
+      // Subtasks + progress reports (task detail). Both inherit the
+      // parent task's visibility; absence of the keys (stale client)
+      // leaves every row untouched, and absence of an entry inside a
+      // present array never deletes — only deleted:{subtasks,reports}
+      // soft-deletes, mirroring the other collections.
+      const resolveDetailTask = ref => {
+        if (typeof ref !== 'string' || !ref) return null;
+        const mapped = taskIdByClientRef.get(ref);
+        const task = mapped
+          ? get('SELECT * FROM tasks WHERE id = ?', mapped)
+          : findExisting('tasks', ref, accessibleWorkspaces(user.id).map(w => `task:${w.id}`));
+        if (!task || task.deleted_at) return null;
+        const ws = workspaceById(task.workspace_id);
+        if (!canAccess(ws, user.id)) return null;
+        return {task, ws};
+      };
+      if (arrays.subtasks) {
+        for (const entry of arrays.subtasks) {
+          if (!entry || typeof entry !== 'object') throw bad('invalid_subtask');
+          const resolved = resolveDetailTask(entry.taskId ?? entry.task);
+          if (!resolved) {
+            warn(syncCtx, 'subtask_task_missing', entry.id ?? null,
+              'زیرکاری که کارش پیدا نشد نادیده گرفته شد.');
+            continue;
+          }
+          const {task, ws} = resolved;
+          const clientId = cleanId(entry.id);
+          let subtask = findExisting('subtasks', clientId, [`subtask:${task.id}`]);
+          if (subtask && subtask.task_id !== task.id) {
+            // Subtasks never move between tasks; a mismatched copy is
+            // stale or foreign and must not touch the real row.
+            warn(syncCtx, 'subtask_task_mismatch', entry.id ?? null,
+              'زیرکار به کار دیگری تعلق دارد و تغییر نکرد.');
+            continue;
+          }
+          const editable = canEditSubtasks(task, ws, user.id);
+          if (subtask?.deleted_at) {
+            // Tombstone wins unless an authorized editor restores it.
+            if (entry.restore !== true || !editable) continue;
+            run('UPDATE subtasks SET deleted_at = NULL WHERE id = ?', subtask.id);
+            subtask = {...subtask, deleted_at: null};
+            markChanged(op, ws);
+          }
+          if (!editable) {
+            // Read-only member copy: server values win. Warn only when
+            // the copy actually tries to change something, so a member
+            // syncing the state they were given stays silent.
+            const wantsCreate = !subtask;
+            const wantsChange = subtask && (
+              (has(entry, 'title') && entry.title !== subtask.title)
+              || (has(entry, 'done') && Boolean(entry.done) !== Boolean(subtask.done))
+              || (has(entry, 'sortOrder') && Number(entry.sortOrder) !== subtask.sort_order));
+            if (wantsCreate || wantsChange) {
+              warn(syncCtx, 'subtask_read_only', entry.id ?? null,
+                'فقط سازندهٔ کار، مالک فضا یا مسئول می‌تواند زیرکارها را تغییر دهد.');
+            }
+            continue;
+          }
+          const title = has(entry, 'title') || !subtask
+            ? cleanTitle(entry.title, 'invalid_subtask_title', syncCtx, entry.id ?? null)
+            : subtask.title;
+          let done = subtask ? subtask.done : 0;
+          if (has(entry, 'done') && entry.done !== undefined) {
+            if (typeof entry.done !== 'boolean') throw bad('invalid_subtask_done');
+            done = entry.done ? 1 : 0;
+          }
+          let sortOrder = subtask?.sort_order ?? null;
+          if (has(entry, 'sortOrder') && entry.sortOrder !== undefined && entry.sortOrder !== null) {
+            sortOrder = Math.trunc(cleanNumber(entry.sortOrder, {error: 'invalid_sort_order'}) ?? 0);
+          }
+          if (!subtask) {
+            const now = nowMs();
+            const id = serverIdFor(`subtask:${task.id}`, clientId);
+            const clash = get('SELECT * FROM subtasks WHERE id = ?', id);
+            if (clash) continue; // tombstoned/foreign deterministic id
+            if (sortOrder === null) {
+              sortOrder = (get(
+                'SELECT MAX(sort_order) AS m FROM subtasks WHERE task_id = ? AND deleted_at IS NULL',
+                task.id)?.m ?? -1) + 1;
+            }
+            run(
+              `INSERT INTO subtasks (id, task_id, title, done, sort_order, created_by,
+               created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              id, task.id, title, done, sortOrder, user.id, now, now,
+            );
+            history(task.id, user.id, 'subtask_added', title);
+            if (done) history(task.id, user.id, 'subtask_done', title);
+            markChanged(op, ws);
+          } else {
+            const changed = updateRow(op, 'subtasks', subtask, {
+              title, done, sort_order: sortOrder ?? subtask.sort_order,
+            }, {ws});
+            if (changed && done !== subtask.done) {
+              history(task.id, user.id, done ? 'subtask_done' : 'subtask_reopened', title);
+            }
+          }
+        }
+      }
+      if (arrays.reports) {
+        for (const entry of arrays.reports) {
+          if (!entry || typeof entry !== 'object') throw bad('invalid_report');
+          const clientId = cleanId(entry.id);
+          // Reports are append-only: a known id (alive or tombstoned)
+          // is a no-op, whoever syncs it back — members routinely sync
+          // the whole state they were given, including others' reports,
+          // and a deleted report must never resurrect from a stale copy.
+          const known = clientId
+            ? get('SELECT * FROM task_reports WHERE id = ?', clientId)
+              || get('SELECT * FROM task_reports WHERE id = ?',
+                mapClientId(`report:${user.id}`, clientId))
+            : null;
+          if (known) {
+            if (known.deleted_at && entry.restore === true && known.author_id === user.id) {
+              const resolved = resolveDetailTask(known.task_id);
+              if (resolved) {
+                run('UPDATE task_reports SET deleted_at = NULL WHERE id = ?', known.id);
+                markChanged(op, resolved.ws);
+              }
+            }
+            continue;
+          }
+          const resolved = resolveDetailTask(entry.taskId ?? entry.task);
+          if (!resolved) {
+            warn(syncCtx, 'report_task_missing', entry.id ?? null,
+              'گزارشی که کارش پیدا نشد نادیده گرفته شد.');
+            continue;
+          }
+          const {task, ws} = resolved;
+          // A new report is always authored by the caller; an unknown
+          // id claiming another author is impersonation or a stale copy
+          // of a report the caller cannot see — never create it.
+          if (entry.authorId && entry.authorId !== user.id) {
+            warn(syncCtx, 'report_author_mismatch', entry.id ?? null,
+              'گزارش با نویسندهٔ دیگری ثبت نشد.');
+            continue;
+          }
+          const body = cleanString(entry.body, {
+            max: 5000, error: 'invalid_report_body', syncCtx,
+            warnId: entry.id ?? null, label: 'متن گزارش',
+          });
+          if (!body) {
+            warn(syncCtx, 'report_empty', entry.id ?? null,
+              'گزارش خالی ثبت نشد.');
+            continue;
+          }
+          // Offline-created reports keep their client timestamp, clamped
+          // so a skewed clock cannot future-date the timeline.
+          const now = nowMs();
+          const createdAt = Number.isFinite(entry.createdAt) && entry.createdAt > 0
+            ? Math.min(Math.trunc(entry.createdAt), now)
+            : now;
+          const id = serverIdFor(`report:${user.id}`, clientId);
+          if (get('SELECT 1 AS x FROM task_reports WHERE id = ?', id)) continue;
+          run(
+            'INSERT INTO task_reports (id, task_id, author_id, body, created_at) VALUES (?, ?, ?, ?, ?)',
+            id, task.id, user.id, body, createdAt,
+          );
+          // No push notification for reports: markChanged only bumps
+          // sync versions so other devices live-update via SSE.
+          markChanged(op, ws);
+        }
       }
 
       // Block -> task links from block.tasks. task.blockId is the
@@ -1989,6 +2308,30 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
           nowMs(), nowMs(), task.id);
         history(task.id, user.id, 'deleted');
         markChanged(op, ws);
+      }
+      for (const ref of deleted.subtasks ?? []) {
+        const subtask = resolveDeleted('subtasks', ref,
+          visibleTaskRows(user.id).map(t => `subtask:${t.id}`));
+        if (!subtask || subtask.deleted_at) continue;
+        const task = get('SELECT * FROM tasks WHERE id = ?', subtask.task_id);
+        if (!task) continue;
+        const ws = workspaceById(task.workspace_id);
+        if (!canAccess(ws, user.id)) continue;
+        if (!canEditSubtasks(task, ws, user.id) && subtask.created_by !== user.id) continue;
+        run('UPDATE subtasks SET deleted_at = ?, version = version + 1, updated_at = ? WHERE id = ?',
+          nowMs(), nowMs(), subtask.id);
+        history(task.id, user.id, 'subtask_deleted', subtask.title);
+        markChanged(op, ws);
+      }
+      for (const ref of deleted.reports ?? []) {
+        const report = resolveDeleted('task_reports', ref, [`report:${user.id}`]);
+        // Only the author deletes a report — not the workspace owner,
+        // not the task creator.
+        if (!report || report.deleted_at || report.author_id !== user.id) continue;
+        const task = get('SELECT * FROM tasks WHERE id = ?', report.task_id);
+        const ws = task ? workspaceById(task.workspace_id) : null;
+        run('UPDATE task_reports SET deleted_at = ? WHERE id = ?', nowMs(), report.id);
+        markChanged(op, ws && canAccess(ws, user.id) ? ws : null);
       }
 
       let staleWarning = null;
@@ -2117,12 +2460,16 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
           'assignee', 'assigneeId', 'assigneeName', 'due', 'dueDate', 'recurrence', 'ws', 'workspaceId'];
         if (sharedKeys.some(k => has(body, k))) throw forbidden('assignee_read_only');
         fields = {};
-        if (has(body, 'done') && body.done !== undefined) {
-          if (typeof body.done !== 'boolean') throw bad('invalid_done');
-          fields.status = body.done ? 'done' : 'open';
-        } else if (has(body, 'status') && body.status !== undefined) {
-          if (!['open', 'done'].includes(body.status)) throw bad('invalid_status');
-          fields.status = body.status;
+        const hasDone = has(body, 'done') && body.done !== undefined;
+        if (hasDone && typeof body.done !== 'boolean') throw bad('invalid_done');
+        if (has(body, 'status') && body.status !== undefined) {
+          if (!TASK_STATUSES.includes(body.status)) throw bad('invalid_status');
+          fields.status = hasDone && body.done && body.status !== 'done' ? 'done'
+            : hasDone && !body.done && body.status === 'done' ? 'open'
+              : body.status;
+        } else if (hasDone) {
+          fields.status = body.done ? 'done'
+            : (task.status === 'in_progress' ? 'in_progress' : 'open');
         }
         if (has(body, 'assignmentStatus')) {
           if (!ASSIGNMENT_STATUSES.includes(body.assignmentStatus)) throw bad('invalid_assignment_status');
@@ -2139,7 +2486,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       if (changed) {
         if (targetWs.id !== ws.id) markChanged(op, ws);
         if (fields.status && fields.status !== task.status) {
-          history(task.id, user.id, fields.status === 'done' ? 'completed' : 'reopened');
+          statusHistory(task.id, user.id, task.status, fields.status);
         }
         if (fields.assignment_status && fields.assignment_status !== task.assignment_status) {
           history(task.id, user.id, 'assignment_status', fields.assignment_status);
@@ -2176,8 +2523,9 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     const rows = visibleTaskRows(user.id);
     const viewerTeamIds = myTeamIds(user.id);
     const uNames = userNamesMap(rows.flatMap(r => [r.creator_id, r.assignee_id]));
+    const detail = taskDetailCollections(rows.map(r => r.id));
     const tasks = rows
-      .map(row => taskProjection(row, user.id, plans.get(row.id), projectNames, viewerTeamIds, uNames))
+      .map(row => taskProjection(row, user.id, plans.get(row.id), projectNames, viewerTeamIds, uNames, detail.extras.get(row.id)))
       .filter(task => {
         if (scope === 'all') return true;
         if (scope === 'inbox') return task.inbox;
@@ -2493,7 +2841,14 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         if (method === 'GET') {
           ensurePersonalIfNeeded(user.id);
           const task = loadVisibleTask(rest[1], user);
-          reply(200, {task: singleTaskProjection(task.id, user.id), version: syncVersion(user.id)});
+          const detail = taskDetailCollections([task.id]);
+          reply(200, {
+            task: singleTaskProjection(task.id, user.id),
+            subtasks: detail.subtasks,
+            reports: detail.reports,
+            taskHistory: detail.taskHistory,
+            version: syncVersion(user.id),
+          });
           return true;
         }
         if (method === 'PATCH') {

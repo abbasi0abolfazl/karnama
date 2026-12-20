@@ -19,3 +19,33 @@ Authorization is enforced identically across granular `/api/v5/*` endpoints and 
 | Time block (`visibility='personal'`) | Owner only | Owner only | Owner only (invisible to all other members) | Invisible / `403 unauthorized_block` | Invisible / `403` |
 | Time block (`visibility='shared'`) | Owner only | Read all; edit/delete owner only | Read all; edit/delete owner only | Read all; edit/delete owner only | Invisible / `403` |
 | Habits & habit entries | Owner only | Owner only | Owner only (always private; `404` on other users' IDs) | Owner only | `404` / `403` |
+
+## Site owner («دعوت به کارنامه», migration 013)
+
+The site owner is the bootstrap user (`users.is_site_owner`, exactly one,
+enforced by a partial unique index; backfilled from the bootstrap
+workspace owner on existing installs). Site ownership grants **no**
+access to other users' workspaces or data — it only adds site
+administration, enforced server-side in `auth.js` (`403
+site_owner_required` for every regular account, which also never sees
+the settings section):
+
+| Action | Site owner | Regular user | Unauthenticated |
+|---|---|---|---|
+| Create/list/revoke site invitations (`/site/invitations`) | Allowed (max 20 active, 7-day single-use hashed tokens, `#join=TOKEN` fragment link) | `403` | `401` |
+| List site users (`/site/users`) | Allowed (name, joined date, workspace count, status) | `403` | `401` |
+| Disable/enable a site account | Allowed, except the site owner themselves (`400 cannot_disable_site_owner`) | `403` | `401` |
+| Site invitation info/redeem (`/site/invitations/info`, `/redeem`) | n/a | n/a | Rate-limited; generic errors; redeem creates an isolated account + own personal workspace, no default projects, **no shared membership** |
+
+Disabling an account (`users.disabled_at`) revokes all sessions/devices
+immediately, deletes pairing codes/push subscriptions, and blocks
+session auth, pairing, recovery-code redeem (generic error, no
+enumeration) and redemption of invitations that user created. Data and
+the recovery code are retained; re-enabling restores the account and
+the user logs in again via recovery code (old sessions stay revoked).
+
+Quotas: the 20-active-site-invitations cap above is the only quota.
+Per-user entity/sync quotas (tasks, workspaces, storage) are
+**deferred**: they need product limits that do not exist yet, and
+adding caps now risks breaking existing behavior for the owner's own
+account. Revisit when inviting people beyond a trusted circle.

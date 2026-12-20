@@ -182,7 +182,7 @@ function buildNextOccurrence(task,todayIso,newId){
   return {
     id:newId,title:task.title,notes:task.notes||'',ws:task.ws,
     teamId:task.teamId||null,project:task.project||'',assignee:task.assignee||'me',
-    delegated:!!task.delegated,from:task.from||null,inbox:false,done:false,
+    delegated:!!task.delegated,from:task.from||null,inbox:false,done:false,status:'open',
     due:task.due?isoAddDays(task.due,delta):null,
     planned:task.planned?isoAddDays(task.planned,delta):(task.due?null:next),
     reminder:shiftReminderDate(task.reminder||null,delta),
@@ -335,34 +335,77 @@ function habitWeeklyProgress(h,todayIso){
   const target=Math.max(1,Math.min(Number(h.weeklyTarget)||days.length,days.length));
   return {done,target};
 }
+/* Task detail: status is open|in_progress|done (باز/در حال انجام/بسته);
+   `done` is its boolean twin. Legacy rows without status derive it. */
+const TASK_STATUS_FA={open:'باز',in_progress:'در حال انجام',done:'بسته'};
+function taskStatusOf(t){
+  if(!t)return 'open';
+  if(t.status==='open'||t.status==='in_progress'||t.status==='done')return t.status;
+  return t.done?'done':'open';
+}
+function subtasksOf(subtasks,taskId){
+  return (subtasks||[]).filter(s=>s&&s.taskId===taskId)
+    .sort((a,b)=>((a.sortOrder??0)-(b.sortOrder??0))
+      ||((a.createdAt||0)-(b.createdAt||0))
+      ||String(a.id).localeCompare(String(b.id)));
+}
+function subtaskProgressOf(subtasks,taskId){
+  const list=subtasksOf(subtasks,taskId);
+  return {done:list.filter(s=>s.done).length,total:list.length,
+    open:list.filter(s=>!s.done).length};
+}
+function reportsOf(reports,taskId){
+  return (reports||[]).filter(r=>r&&r.taskId===taskId)
+    .sort((a,b)=>((b.createdAt||0)-(a.createdAt||0))
+      ||String(b.id).localeCompare(String(a.id)));
+}
+function lastReportOf(reports,taskId){
+  const list=reportsOf(reports,taskId);
+  return list.length?list[0]:null;
+}
+/* History tab timeline: system events + progress reports merged newest
+   first. Reports keep their body; events keep event/detail/actorName. */
+function mergeActivity(history,reports,taskId){
+  const items=[
+    ...(history||[]).filter(h=>h&&h.taskId===taskId)
+      .map(h=>({kind:'event',id:h.id,at:h.createdAt||0,event:h.event,
+        detail:h.detail||null,actorName:h.actorName||null})),
+    ...reportsOf(reports,taskId)
+      .map(r=>({kind:'report',id:r.id,at:r.createdAt||0,body:r.body,
+        actorName:r.authorName||null})),
+  ];
+  return items.sort((a,b)=>(b.at-a.at)||String(b.id).localeCompare(String(a.id)));
+}
 /* == end v5 pure logic == */
 
 /* ================= seed data ================= */
 function seed(){
   return {settings:{},workspaces:[{id:'personal',name:'شخصی',color:'#C6F16D',shared:false,members:[{name:'من',role:'مالک'}],teams:[]}],
     projects:[],
-    tasks:[],blocks:[],habits:[]};
+    tasks:[],blocks:[],habits:[],subtasks:[],reports:[],taskHistory:[]};
 }
 
 /* ================= state & identity-scoped persistence ================= */
 let DB=seed();
 let CURRENT_USER=null;
-let PENDING_DELETED={tasks:[],blocks:[],habits:[],projects:[]};
+let PENDING_DELETED={tasks:[],blocks:[],habits:[],projects:[],subtasks:[],reports:[]};
 let localChangeSeq=0;
 let authEpoch=0;
 let activeSyncAbort=null;
 
-function emptyDeleted(){return {tasks:[],blocks:[],habits:[],projects:[]};}
+function emptyDeleted(){return {tasks:[],blocks:[],habits:[],projects:[],subtasks:[],reports:[]};}
 function cloneDeleted(d){
   return {
     tasks:[...(d?.tasks||[])],
     blocks:[...(d?.blocks||[])],
     habits:[...(d?.habits||[])],
     projects:[...(d?.projects||[])],
+    subtasks:[...(d?.subtasks||[])],
+    reports:[...(d?.reports||[])],
   };
 }
 function hasPendingDeleted(d=PENDING_DELETED){
-  return ['tasks','blocks','habits','projects'].some(k=>(d?.[k]||[]).length>0);
+  return ['tasks','blocks','habits','projects','subtasks','reports'].some(k=>(d?.[k]||[]).length>0);
 }
 function storagePrefix(userId){
   const origin=typeof location!=='undefined'?location.origin:'local';
@@ -404,7 +447,7 @@ function untrackDelete(kind,id){
   persistDeleted();
 }
 function subtractDeleted(sent){
-  ['tasks','blocks','habits','projects'].forEach(k=>{
+  ['tasks','blocks','habits','projects','subtasks','reports'].forEach(k=>{
     const s=new Set(sent?.[k]||[]);
     PENDING_DELETED[k]=(PENDING_DELETED[k]||[]).filter(id=>!s.has(id));
   });
@@ -451,7 +494,11 @@ function ensureShape(db){
       delete t.memberNames;
     });
   });
-  ['projects','tasks','blocks','habits'].forEach(k=>{if(!Array.isArray(db[k]))db[k]=[];});
+  ['projects','tasks','blocks','habits','subtasks','reports','taskHistory']
+    .forEach(k=>{if(!Array.isArray(db[k]))db[k]=[];});
+  db.tasks.forEach(t=>{t.status=taskStatusOf(t);t.done=t.status==='done';});
+  db.subtasks.forEach(s=>{s.done=Boolean(s.done);
+    if(!Number.isFinite(s.sortOrder))s.sortOrder=0;});
   db.projects.forEach(p=>{p.color=safeColor(p.color,'#A8AFBB');p.archived=Boolean(p.archived);});
   db.habits.forEach((h,i)=>{h.archived=Boolean(h.archived);
     h.weekdays=habitWeekdays(h);
@@ -473,15 +520,22 @@ function save(){
    assignee, project, due, ws, start/end, members) and a long twin
    (status, assigneeId/Name, projectId, dueDate, workspaceId,
    startMin/endMin, memberNames). Local edits keep both in step so the
-   pre-sync render is right; the sync payload drops the twins entirely
+   pre-sync render is right; the sync payload drops the twins
    (normalizeSyncState) so the edited short field is authoritative and a
-   stale twin can never win on the server. */
+   stale twin can never win on the server. status is the exception: it
+   travels with done as a consistent pair because in_progress has no
+   boolean form. */
 function setTaskDone(t,done){
   t.done=!!done;
   t.status=done?'done':'open';
 }
+function setTaskStatus(t,status){
+  t.status=TASK_STATUS_FA[status]?status:'open';
+  t.done=t.status==='done';
+}
 function syncTaskTwins(t){
-  t.status=t.done?'done':'open';
+  t.status=taskStatusOf(t);
+  t.done=t.status==='done';
   t.workspaceId=t.ws;
   t.projectId=t.project||null;
   t.dueDate=t.due||null;
@@ -510,7 +564,10 @@ function syncBlockTwins(b){
 function normalizeSyncState(state){
   const strip=(obj,keys)=>{keys.forEach(k=>delete obj[k]);};
   (state.tasks||[]).forEach(t=>{
-    if(t.done===undefined&&t.status!==undefined)t.done=t.status==='done';
+    // status + done travel as a consistent pair (in_progress has no
+    // boolean form); derived detail twins never go back to the server.
+    t.status=taskStatusOf(t);
+    t.done=t.status==='done';
     if(t.assignee===undefined){
       if(t.assigneeId&&CURRENT_USER&&t.assigneeId===CURRENT_USER.id)t.assignee='me';
       else if(t.assigneeName)t.assignee=t.assigneeName;
@@ -518,7 +575,7 @@ function normalizeSyncState(state){
     if(t.project===undefined&&t.projectId!==undefined)t.project=t.projectId;
     if(t.due===undefined&&t.dueDate!==undefined)t.due=t.dueDate;
     if(t.ws===undefined&&t.workspaceId!==undefined)t.ws=t.workspaceId;
-    strip(t,['status','assigneeId','assigneeName','projectId','dueDate','workspaceId']);
+    strip(t,['assigneeId','assigneeName','projectId','dueDate','workspaceId','subtaskProgress','lastReport']);
   });
   (state.blocks||[]).forEach(b=>{
     if(b.start===undefined&&b.startMin!==undefined)b.start=b.startMin;
@@ -537,6 +594,9 @@ function normalizeSyncState(state){
   };
   (state.workspaces||[]).forEach(w=>(w.teams||[]).forEach(stripTeam));
   (state.teams||[]).forEach(stripTeam);
+  (state.subtasks||[]).forEach(s=>strip(s,['createdByName']));
+  (state.reports||[]).forEach(r=>strip(r,['authorName']));
+  delete state.taskHistory; // server-owned system events, read-only here
   return state;
 }
 const ui={
@@ -544,7 +604,10 @@ const ui={
   calDayOffset:0, calWeekOffset:0, room:null,
   query:'', filters:{ws:'',project:'',status:'',date:'',reminder:'',sort:'due'},
   calVisible:{},
-  detailId:null
+  detailId:null,
+  taskId:null, prevView:'today', detailTab:'reports',
+  closeWarnTaskId:null, editingSubtaskId:null,
+  reportDraft:'', subtaskDraft:''
 };
 /* Notification settings state (see production section for the logic):
    loading | unsupported | unconfigured | denied | permission | enabled | error */
@@ -552,6 +615,9 @@ const NOTIF={status:'loading',busy:false,refreshing:false,stale:true,serverConfi
 /* Google Calendar settings state: loading | unconfigured | disconnected |
    connected | error. Driven only by /calendar/status — no local switch. */
 const GCAL={status:'loading',busy:false,stale:true,email:null,lastSyncAt:null,lastError:null,configError:null};
+/* Site-owner admin («دعوت به کارنامه»): only ever populated for the site
+   owner; regular accounts never see the section or call the endpoints. */
+const SITE_ADMIN={invitations:null,users:null,loading:false,failed:false,stale:true};
 const personalWs=()=>DB.workspaces.find(w=>!w.shared)||DB.workspaces[0];
 const personalWsId=()=>personalWs()?.id||'personal';
 const wsById=id=>DB.workspaces.find(w=>w.id===id)||personalWs();
@@ -600,15 +666,16 @@ const NAV=[
 ];
 function renderNav(){
   const inbox=inboxTasks().length;
+  const activeView=ui.view==='task'?(ui.prevView||'today'):ui.view;
   $('#sideNav').innerHTML=NAV.map(n=>
     (n.sec?'<div class="nav-sec">'+n.sec+'</div>':'')+
-    '<button type="button" class="nav-item'+(ui.view===n.id?' active':'')+'" data-nav="'+n.id+'" '+(ui.view===n.id?'aria-current="page"':'')+'>'+ic(n.icon)+'<span>'+n.label+'</span>'+
+    '<button type="button" class="nav-item'+(activeView===n.id?' active':'')+'" data-nav="'+n.id+'" '+(activeView===n.id?'aria-current="page"':'')+'>'+ic(n.icon)+'<span>'+n.label+'</span>'+
     (n.badge&&n.badge()?'<span class="badge" aria-label="'+faNum(n.badge())+' کار دریافتی">'+faNum(n.badge())+'</span>':'')+'</button>'
   ).join('');
   const main=[NAV[0],NAV[1],NAV[2],NAV[3]];
-  const moreActive=['projects','workspace','review','settings'].includes(ui.view);
+  const moreActive=['projects','workspace','review','settings'].includes(activeView);
   $('#bottomNav').innerHTML=main.map(n=>
-    '<button type="button" class="'+(ui.view===n.id?'active':'')+'" data-nav="'+n.id+'" '+(ui.view===n.id?'aria-current="page"':'')+'>'+ic(n.icon)+'<span>'+n.label+'</span>'+
+    '<button type="button" class="'+(activeView===n.id?'active':'')+'" data-nav="'+n.id+'" '+(activeView===n.id?'aria-current="page"':'')+'>'+ic(n.icon)+'<span>'+n.label+'</span>'+
     (n.id==='tasks'&&inbox?'<span class="badge">'+faNum(inbox)+'</span>':'')+'</button>'
   ).join('')+'<button type="button" class="'+(moreActive?'active':'')+'" data-action="more">'+ic('dots')+'<span>بیشتر</span></button>';
 }
@@ -629,6 +696,10 @@ function taskMeta(t,opts){
   if(tm)bits.push('<span class="m">'+ic('users','sm')+'تیم '+esc(tm.name)+'</span>');
   if(t.from&&t.inbox)bits.push('<span class="m">'+ic('inbox','sm')+'از '+esc(t.from)+'</span>');
   if(t.assignmentStatus==='clarification')bits.push('<span class="tag" style="color:var(--amber);border-color:rgba(242,196,109,.45)">نیازمند شفاف‌سازی</span>');
+  if(taskStatusOf(t)==='in_progress')bits.push('<span class="tag" style="color:var(--amber);border-color:rgba(242,196,109,.45)">در حال انجام</span>');
+  const subProg=subtaskProgressOf(DB.subtasks,t.id);
+  const progTotal=subProg.total||t.subtaskProgress?.total||0;
+  if(progTotal)bits.push('<span class="m">'+ic('tasks','sm')+'زیرکارها: '+faNum(subProg.total?subProg.done:(t.subtaskProgress?.done||0))+' از '+faNum(progTotal)+'</span>');
   if(opts.showAssignee&&t.assignee&&t.assignee!=='me')bits.push('<span class="m">'+ic('users','sm')+'مسئول: '+esc(assigneeLabel(t.assignee))+'</span>');
   if(opts.showAssignee&&t.assignee==='me'&&wsById(t.ws).shared)bits.push('<span class="m">'+ic('users','sm')+'مسئول: من</span>');
   if(t.due){
@@ -642,9 +713,12 @@ function taskMeta(t,opts){
   return '<div class="task-meta">'+bits.join('')+'</div>';
 }
 function taskRow(t,opts){
+  const lastRep=lastReportOf(DB.reports,t.id)||t.lastReport||null;
+  const repSnippet=lastRep&&lastRep.body
+    ?'<span class="task-report">'+ic('review','sm')+'آخرین گزارش: '+esc(String(lastRep.body).length>90?String(lastRep.body).slice(0,90)+'…':lastRep.body)+'</span>':'';
   return '<div class="task-row'+(t.done?' is-done':'')+'">'+checkBtn(t)+
     '<button type="button" class="task-main" data-action="open-task" data-id="'+esc(t.id)+'" aria-label="جزئیات کار «'+esc(t.title)+'»">'+
-    '<span class="task-title">'+esc(t.title)+'</span>'+taskMeta(t,opts)+'</button>'+
+    '<span class="task-title">'+esc(t.title)+'</span>'+taskMeta(t,opts)+repSnippet+'</button>'+
     '<span class="row-actions"><button type="button" data-action="edit-task" data-id="'+esc(t.id)+'" aria-label="ویرایش «'+esc(t.title)+'»">'+ic('edit','sm')+'</button>'+
     '<button type="button" data-action="delete-task" data-id="'+esc(t.id)+'" aria-label="حذف «'+esc(t.title)+'»">'+ic('trash','sm')+'</button></span></div>';
 }
@@ -832,7 +906,7 @@ function viewToday(){
   const triage=inbox.length?'<section class="triage" aria-label="کارهای دریافتی نیازمند تصمیم"><div class="sec-head"><h2 class="sec">'+ic('inbox')+'دریافتی‌های جدید <span class="tag">'+faNum(inbox.length)+'</span></h2>'+
     '<button type="button" class="more" data-action="go-inbox">همهٔ دریافتی‌ها</button></div>'+
     inbox.slice(0,2).map(t=>'<div style="padding:8px 0;border-top:1px solid var(--border)"><div class="from">از '+esc(t.from||'')+' · '+esc(wsById(t.ws).name)+((t.teamId&&teamById(t.ws,t.teamId))?' · تیم '+esc(teamById(t.ws,t.teamId).name):'')+(t.due?' · مهلت '+dateLabel(t.due):'')+'</div>'+
-      '<div style="font-weight:800;font-size:16px">'+esc(t.title)+'</div>'+(t.notes?'<div class="small muted">'+esc(t.notes)+'</div>':'')+
+      '<button type="button" class="review-title" style="font-size:16px" data-action="open-task" data-id="'+esc(t.id)+'">'+esc(t.title)+'</button>'+(t.notes?'<div class="small muted">'+esc(t.notes)+'</div>':'')+
       '<div class="triage-actions"><button type="button" class="btn primary sm" data-action="accept-task" data-id="'+esc(t.id)+'">'+ic('check','sm')+'پذیرش و افزودن به کارهای من</button>'+
       '<button type="button" class="btn ghost sm" data-action="return-task" data-id="'+esc(t.id)+'">بازگرداندن برای شفاف‌سازی</button></div></div>').join('')+'</section>':'';
   return '<div class="page-head"><div><h1>'+fullLabel(BASE)+'</h1><div class="sub">نمای جامع خصوصی شما از همهٔ فضاها · '+faNum(open.length)+' کار باز برای امروز'+(overdue.length?' · '+faNum(overdue.length)+' عقب‌افتاده':'')+'</div></div>'+
@@ -859,7 +933,8 @@ function filteredTasks(){
     if(ui.query&&!(t.title+' '+(t.notes||'')).includes(ui.query))return false;
     if(f.ws&&t.ws!==f.ws)return false;
     if(f.project&&t.project!==f.project)return false;
-    if(f.status==='open'&&t.done)return false;
+    if(f.status==='open'&&taskStatusOf(t)!=='open')return false;
+    if(f.status==='in_progress'&&taskStatusOf(t)!=='in_progress')return false;
     if(f.status==='done'&&!t.done)return false;
     if(f.date==='today'&&!(t.due===dstr(0)||t.planned===dstr(0)))return false;
     if(f.date==='week'&&!(offOf(t.due||t.planned)>=0&&offOf(t.due||t.planned)<=6))return false;
@@ -880,7 +955,7 @@ function activeFilterChips(){
   const add=(k,label)=>chips.push('<span class="fchip">'+esc(label)+'<button type="button" data-action="clear-filter" data-k="'+k+'" aria-label="حذف فیلتر '+esc(label)+'">'+ic('x','sm')+'</button></span>');
   if(f.ws)add('ws','فضا: '+wsById(f.ws).name);
   if(f.project&&projById(f.project))add('project','پروژه: '+projById(f.project).name);
-  if(f.status)add('status',f.status==='open'?'فقط باز':'فقط انجام‌شده');
+  if(f.status)add('status',{open:'فقط باز',in_progress:'در حال انجام',done:'فقط بسته'}[f.status]||f.status);
   if(f.date)add('date',{today:'امروز',week:'این هفته',overdue:'گذشته از مهلت',none:'بدون تاریخ'}[f.date]);
   if(f.reminder)add('reminder',f.reminder==='yes'?'دارای یادآور':'بدون یادآور');
   if(f.sort!=='due')add('sort','مرتب‌سازی: '+(f.sort==='title'?'عنوان':'فضای کاری'));
@@ -1255,12 +1330,12 @@ function viewReview(){
   return '<div class="page-head"><div><h1>مرور هفتگی</h1><div class="sub">برای هر مورد همین‌جا تصمیم بگیرید؛ این نما برای اقدام است، نه فقط آمار.</div></div></div>'+
   '<div class="today-grid"><div class="col-stack">'+
     '<section aria-label="کارهای ناتمام"><div class="sec-head"><h2 class="sec">ناتمام‌های این هفته</h2></div><div class="card" style="padding:8px 16px">'+
-    (unfinished.length?unfinished.map(t=>'<div class="review-item"><span class="grow"><b>'+esc(t.title)+'</b><br><span class="small muted">'+esc(wsById(t.ws).name)+(t.due?' · مهلت '+dateLabel(t.due):'')+'</span></span>'+
+    (unfinished.length?unfinished.map(t=>'<div class="review-item"><span class="grow"><button type="button" class="review-title" data-action="open-task" data-id="'+esc(t.id)+'">'+esc(t.title)+'</button><br><span class="small muted">'+esc(wsById(t.ws).name)+(t.due?' · مهلت '+dateLabel(t.due):'')+'</span></span>'+
       '<button type="button" class="btn ghost sm" data-action="carry-over" data-id="'+esc(t.id)+'">انتقال به هفتهٔ بعد</button>'+
       '<button type="button" class="btn danger-ghost sm" data-action="close-task" data-id="'+esc(t.id)+'">بستن</button></div>').join('')
       :emptyState('چیزی ناتمام نمانده است','هفتهٔ تمیزی داشتید.','',''))+'</div></section>'+
     '<section aria-label="مهلت‌های پیش رو"><div class="sec-head"><h2 class="sec">مهلت‌های هفتهٔ پیش رو</h2></div><div class="card" style="padding:8px 16px">'+
-    (upcoming.length?upcoming.map(t=>'<div class="review-item"><span class="grow"><b>'+esc(t.title)+'</b><br><span class="small muted">'+esc(wsById(t.ws).name)+' · مهلت '+dateLabel(t.due)+'</span></span>'+
+    (upcoming.length?upcoming.map(t=>'<div class="review-item"><span class="grow"><button type="button" class="review-title" data-action="open-task" data-id="'+esc(t.id)+'">'+esc(t.title)+'</button><br><span class="small muted">'+esc(wsById(t.ws).name)+' · مهلت '+dateLabel(t.due)+'</span></span>'+
       '<button type="button" class="btn ghost sm" data-action="plan-tomorrow" data-id="'+esc(t.id)+'">برنامه‌ریزی برای فردا</button>'+
       '<button type="button" class="btn ghost sm" data-action="open-task" data-id="'+esc(t.id)+'">جزئیات</button></div>').join('')
       :emptyState('مهلتی در هفتهٔ پیش رو نیست','','',''))+'</div></section>'+
@@ -1276,6 +1351,45 @@ function viewReview(){
   '</div></div>';
 }
 
+function accountRoleLabel(){
+  if(!CURRENT_USER)return 'وارد نشده‌اید';
+  return CURRENT_USER.displayName+(CURRENT_USER.isSiteOwner?' · مالک سایت':CURRENT_USER.role==='owner'?' · مالک':' · عضو');
+}
+function siteAdminSectionHTML(){
+  if(!CURRENT_USER?.isSiteOwner)return '';
+  const inv=SITE_ADMIN.invitations,users=SITE_ADMIN.users;
+  let body;
+  if(SITE_ADMIN.failed){
+    body='<div class="set-row"><div class="grow"><span class="small muted">دریافت دعوت‌ها و کاربران ناموفق بود.</span></div>'+
+      '<button type="button" class="btn ghost" data-action="site-admin-refresh">تلاش دوباره</button></div>';
+  }else if(!inv||!users){
+    body='<p class="small muted" style="padding:12px 0">در حال دریافت دعوت‌ها و کاربران…</p>';
+  }else{
+    body='<div style="padding:14px 0 2px"><b>دعوت‌های فعال</b> <span class="small muted">('+faNum(inv.length)+')</span></div>'+
+      (inv.length?inv.map(i=>'<div class="set-row"><span class="grow"><b>دعوت فعال</b><br><span class="small muted">ساخته‌شده: '+
+        esc(new Date(i.createdAt).toLocaleDateString('fa-IR'))+' · انقضا: '+esc(new Date(i.expiresAt).toLocaleDateString('fa-IR'))+'</span></span>'+
+        '<button type="button" class="btn danger-ghost sm" data-action="site-invite-revoke" data-id="'+esc(i.id)+'">لغو دعوت</button></div>').join('')
+        :'<p class="small muted" style="padding:6px 0 12px">دعوت فعالی وجود ندارد.</p>')+
+      '<div style="padding:14px 0 2px"><b>کاربران کارنامه</b> <span class="small muted">('+faNum(users.length)+')</span></div>'+
+      users.map(u=>{
+        const joined=u.joinedAt?new Date(u.joinedAt).toLocaleDateString('fa-IR'):'—';
+        const badges=(u.isSiteOwner?' · مالک سایت':'')+(CURRENT_USER&&u.id===CURRENT_USER.id?' (شما)':'');
+        const statusFa=u.status==='disabled'?'غیرفعال':'فعال';
+        const btn=u.isSiteOwner?'':(u.status==='disabled'
+          ?'<button type="button" class="btn ghost sm" data-action="site-user-enable" data-id="'+esc(u.id)+'" data-name="'+esc(u.displayName)+'">فعال کردن حساب</button>'
+          :'<button type="button" class="btn danger-ghost sm" data-action="site-user-disable" data-id="'+esc(u.id)+'" data-name="'+esc(u.displayName)+'">غیرفعال کردن حساب</button>');
+        return '<div class="set-row"><span class="grow"><b>'+esc(u.displayName)+'</b><span class="small muted">'+esc(badges)+'</span><br>'+
+          '<span class="small muted">عضویت: '+esc(joined)+' · '+faNum(u.workspaceCount||0)+' فضای کاری · وضعیت: '+statusFa+'</span></span>'+btn+'</div>';
+      }).join('');
+  }
+  return '<section aria-label="دعوت به کارنامه" style="max-width:760px;margin-top:22px">'+
+    '<div class="sec-head"><h2 class="sec">دعوت به کارنامه</h2></div>'+
+    '<div class="card" style="padding:8px 20px">'+
+    '<div class="set-row"><div class="grow"><b>دعوت شخص تازه به کارنامه</b>'+
+    '<div class="small muted">لینک یک‌بارمصرف با اعتبار ۷ روز. هر کس با این لینک حساب مستقل و فضای شخصی خودش را می‌سازد و به فضاهای کاری شما دسترسی ندارد؛ برای عضویت در یک فضای مشترک، از دعوت همان فضا استفاده کنید.</div></div>'+
+    '<button type="button" class="btn primary" data-action="site-invite-create">ساخت لینک دعوت</button></div>'+
+    body+'</div></section>';
+}
 function viewSettings(){
   return '<div class="page-head"><div><h1>تنظیمات</h1><div class="sub">کارنامه محلی و خودمیزبان است؛ اتصال‌های بیرونی همیشه اختیاری‌اند.</div></div></div>'+
   '<div class="card" style="max-width:760px;padding:8px 20px">'+
@@ -1289,9 +1403,9 @@ function viewSettings(){
     '<button type="button" class="btn ghost" data-action="devices">دستگاه‌ها</button> <button type="button" class="btn ghost" data-action="invite">دعوت عضو</button></div>'+
     '<div class="set-row"><div class="grow"><b>کد بازیابی حساب</b><div class="small muted">اگر همهٔ دستگاه‌ها را از دست بدهید، با این کد دوباره وارد حساب‌تان می‌شوید. کد فقط یک بار، هنگام ساخت، نمایش داده می‌شود؛ ساخت کد تازه، کد قبلی را باطل می‌کند.</div></div>'+
     '<button type="button" class="btn ghost" data-action="recovery-generate">'+ic('lock','sm')+'ساخت کد بازیابی</button></div>'+
-    '<div class="set-row"><div class="grow"><b>حساب کاربری</b><div class="small muted" id="accountInfo">'+esc(CURRENT_USER?(CURRENT_USER.displayName+(CURRENT_USER.role==='owner'?' · مالک':' · عضو')):'وارد نشده‌اید')+'</div></div>'+
+    '<div class="set-row"><div class="grow"><b>حساب کاربری</b><div class="small muted" id="accountInfo">'+esc(accountRoleLabel())+'</div></div>'+
     '<button type="button" class="btn danger-ghost" data-action="logout">خروج</button></div>'+
-  '</div>';
+  '</div>'+siteAdminSectionHTML();
 }
 
 /* ================= dialogs ================= */
@@ -1616,9 +1730,9 @@ function openTaskForm(existing,prefillWs,opts){
         if(data.blockId===b.id)b.tasks.push(taskId);
       });
     };
-    if(existing){Object.assign(existing,data);existing.delegated=assignee!=='me';syncTaskTwins(existing);syncBlockTaskLists(existing.id);save();closeDialog();render();if(ui.detailId===existing.id)openDetail(existing.id);toast('تغییرات کار ذخیره شد.');}
+    if(existing){Object.assign(existing,data);existing.delegated=assignee!=='me';syncTaskTwins(existing);syncBlockTaskLists(existing.id);save();closeDialog();render();toast('تغییرات کار ذخیره شد.');}
     else{
-      const nt=Object.assign({id:uid(),from:null,inbox:false,delegated:assignee!=='me',done:false},data);
+      const nt=Object.assign({id:uid(),from:null,inbox:false,delegated:assignee!=='me',done:false,status:'open',createdAt:Date.now(),updatedAt:Date.now(),creatorId:CURRENT_USER?.id||null,creatorName:CURRENT_USER?.displayName||'من'},data);
       syncTaskTwins(nt);
       DB.tasks.unshift(nt);syncBlockTaskLists(nt.id);save();closeDialog();render();
       const team=teamId?teamById(ws,teamId):null;
@@ -2027,7 +2141,7 @@ function openFilters(){
   '<form id="filterForm" style="margin-top:14px"><div class="grid2">'+
     sel('f-ws','فضای کاری',[['','همهٔ فضاها']].concat(DB.workspaces.map(w=>[w.id,w.name])),f.ws)+
     sel('f-project','پروژه',[['','همهٔ پروژه‌ها']].concat(visibleProjects(DB.projects).map(p=>[p.id,p.name+' — '+wsById(p.ws).name])),f.project)+
-    sel('f-status','وضعیت',[['','باز و انجام‌شده'],['open','فقط باز'],['done','فقط انجام‌شده']],f.status)+
+    sel('f-status','وضعیت',[['','همهٔ وضعیت‌ها'],['open','فقط باز'],['in_progress','در حال انجام'],['done','فقط بسته']],f.status)+
     sel('f-date','تاریخ',[['','همهٔ تاریخ‌ها'],['today','امروز'],['week','این هفته'],['overdue','گذشته از مهلت'],['none','بدون تاریخ']],f.date)+
     sel('f-reminder','یادآور',[['','همه'],['yes','دارای یادآور'],['no','بدون یادآور']],f.reminder)+
     sel('f-sort','مرتب‌سازی',[['due','مهلت'],['title','عنوان'],['ws','فضای کاری']],f.sort)+
@@ -2047,52 +2161,365 @@ function openMore(){
     .map(([v,l,i])=>'<button type="button" class="sheet-item" data-action="go" data-view="'+v+'">'+ic(i)+l+'</button>').join('')+'</div>');
 }
 
-/* ================= detail panel ================= */
-function openDetail(id){
-  const t=taskById(id);if(!t)return;
-  ui.detailId=id;
-  const w=wsById(t.ws),p=projById(t.project),b=t.blockId?blockById(t.blockId):null;
-  const kv=(k,v)=>'<div class="kv"><span class="k">'+k+'</span><span class="v">'+v+'</span></div>';
-  $('#detail').innerHTML='<button type="button" class="icon-btn close-x" data-action="close-detail" aria-label="بستن جزئیات">'+ic('x','sm')+'</button>'+
-    '<div style="display:flex;gap:6px;align-items:flex-start">'+checkBtn(t)+'<h2 style="padding-inline-end:40px;'+(t.done?'color:var(--muted);text-decoration:line-through':'')+'">'+esc(t.title)+'</h2></div>'+
-    (t.notes?'<p class="muted" style="margin-top:8px">'+esc(t.notes)+'</p>':'')+
-    '<div class="panel-sec"><h3>'+ic('eye','sm')+(w.shared?'بخش مشترک — اعضای «'+esc(w.name)+'» می‌بینند':'کار شخصی — فقط شما می‌بینید')+'</h3>'+
-      kv('فضا',wsTag(t.ws))+(p?kv('پروژه',esc(p.name)):'')+
-      ((t.teamId&&teamById(t.ws,t.teamId))?kv('تیم',esc(teamById(t.ws,t.teamId).name)):'')+
-      kv('مسئول',esc(assigneeLabel(t.assignee)))+
-      (t.from?kv('واگذارشده از',esc(t.from)):'')+
-      kv(w.shared?'مهلت مشترک':'تاریخ انجام',t.due?fullLabel(new Date(t.due+'T12:00:00')):'—')+
-      kv('وضعیت',t.done?'انجام‌شده':(t.inbox?'در انتظار پذیرش شما':(t.assignmentStatus==='clarification'?'نیازمند شفاف‌سازی':'باز')))+'</div>'+
-    '<div class="panel-sec private"><h3>'+ic('lock','sm')+'برنامه‌ریزی خصوصی من</h3>'+
-      '<p class="small muted" style="margin-bottom:10px">هم‌تیمی‌ها این بخش را هرگز نمی‌بینند؛ حتی اگر کار مشترک باشد.</p>'+
-      kv('تاریخ برنامهٔ من',t.planned?fullLabel(new Date(t.planned+'T12:00:00')):'—')+
-      kv('یادآور خصوصی',t.reminder?esc(t.reminder):'—')+
-      kv('بلوک مرتبط',b?esc(b.title)+' · '+dateLabel(b.date)+' '+timeLabel(b.start):'—')+
-      (t.recurrence?kv('تکرار',esc(t.recurrence)):'')+
-      (t.privateNote?'<div style="margin-top:8px"><div class="small muted">یادداشت خصوصی</div><div>'+esc(t.privateNote)+'</div></div>':'')+
-    '</div>'+
-    '<div class="form-actions">'+
-      (t.inbox?'<button type="button" class="btn primary" data-action="accept-task" data-id="'+esc(t.id)+'">'+ic('check','sm')+'پذیرش کار</button>'+
-               '<button type="button" class="btn ghost" data-action="return-task" data-id="'+esc(t.id)+'">بازگرداندن برای شفاف‌سازی</button>'
-              :'<button type="button" class="btn '+(t.done?'ghost':'primary')+'" data-action="toggle-task" data-id="'+esc(t.id)+'">'+ic('check','sm')+(t.done?'بازگرداندن به باز':'علامت انجام‌شده')+'</button>')+
-      '<button type="button" class="btn ghost" data-action="edit-task" data-id="'+esc(t.id)+'">'+ic('edit','sm')+'ویرایش</button>'+
-      '<button type="button" class="btn danger-ghost" data-action="delete-task" data-id="'+esc(t.id)+'">'+ic('trash','sm')+'حذف</button>'+
-    '</div>';
-  $('#detail').classList.add('open');
-  $('#detail').setAttribute('aria-hidden','false');
-  $('#scrim').classList.add('open');
-  const c=$('#detail .close-x');if(c)c.focus();
+/* ================= task detail page =================
+   Full-page Jira-like detail (subtasks + progress reports), replacing
+   the old slide-over panel. Appearance follows the approved prototype:
+   breadcrumb + actions + status, main column (جزئیات/توضیحات/زیرکارها/
+   فعالیت), side column (افراد/تاریخ‌ها/پیشرفت), single column on mobile.
+   Private tasks show the same page with private reports and no
+   assignee; the private plan (planned/reminder/privateNote) is only
+   ever rendered from the viewer's own projection fields. */
+function fmtDateTime(ms){
+  if(!ms||!Number.isFinite(ms))return '—';
+  const d=new Date(ms);
+  const time=faNum(String(d.getHours()).padStart(2,'0'))+':'+faNum(String(d.getMinutes()).padStart(2,'0'));
+  const day=new Date(d);day.setHours(0,0,0,0);
+  const off=Math.round((day-BASE)/86400000);
+  if(off===0)return 'امروز '+time;
+  if(off===-1)return 'دیروز '+time;
+  return fmtDay.format(d)+' · '+time;
 }
-function closeDetail(){
-  ui.detailId=null;
-  $('#detail').classList.remove('open');
-  $('#detail').setAttribute('aria-hidden','true');
-  $('#scrim').classList.remove('open');
+function avatarHTML(name,cls){
+  const n=String(name||'؟').trim();
+  return '<span class="td-avatar '+(cls||'')+'" aria-hidden="true">'+esc(n[0]||'؟')+'</span>';
+}
+function isTaskCreatorOrOwner(t){
+  const w=wsById(t.ws);
+  if(!w.shared)return true;
+  const me=CURRENT_USER?.id;
+  return Boolean(me&&(t.creatorId===me||w.ownerId===me));
+}
+function isTaskAssignee(t){
+  if(t.assignee==='me')return true;
+  const team=t.teamId?teamById(t.ws,t.teamId):null;
+  if(t.assignee==='team'&&team){
+    const myName=CURRENT_USER?.displayName;
+    return Boolean(myName&&(team.members||[]).includes(myName));
+  }
+  return false;
+}
+/* Mirrors the server rule: creator, workspace owner, or assignee. */
+function canEditSubtasksUI(t){return isTaskCreatorOrOwner(t)||isTaskAssignee(t);}
+function historyLabel(item){
+  const actor=item.actorName||'عضو فضا';
+  if(item.kind==='report')return '<b>'+esc(actor)+'</b> گزارش پیشرفت ثبت کرد: '+esc(item.body);
+  const detail=item.detail||'';
+  switch(item.event){
+    case 'created':return '<b>'+esc(actor)+'</b> کار را ساخت.';
+    case 'completed':return '<b>'+esc(actor)+'</b> کار را بست.';
+    case 'reopened':return '<b>'+esc(actor)+'</b> کار را دوباره باز کرد.';
+    case 'status':return 'وضعیت به «'+esc(TASK_STATUS_FA[detail]||detail)+'» تغییر کرد.';
+    case 'assignment_status':return 'وضعیت واگذاری: '+esc(
+      {pending:'در انتظار پذیرش',accepted:'پذیرفته شد',clarification:'نیازمند شفاف‌سازی',none:'بدون واگذاری'}[detail]||detail)+'.';
+    case 'deleted':return '<b>'+esc(actor)+'</b> کار را حذف کرد.';
+    case 'restored':return '<b>'+esc(actor)+'</b> کار را بازگرداند.';
+    case 'subtask_added':return 'زیرکار «'+esc(detail)+'» افزوده شد.';
+    case 'subtask_done':return 'زیرکار «'+esc(detail)+'» انجام شد.';
+    case 'subtask_reopened':return 'زیرکار «'+esc(detail)+'» دوباره باز شد.';
+    case 'subtask_deleted':return 'زیرکار «'+esc(detail)+'» حذف شد.';
+    default:return esc(item.event);
+  }
+}
+function viewTaskDetail(){
+  const t=taskById(ui.taskId);
+  if(!t){
+    return '<div class="td-back-row"><button type="button" class="btn ghost sm" data-action="task-back">'+ic('chevR','sm')+'بازگشت</button></div>'+
+      '<div class="card">'+emptyState('این کار دیگر وجود ندارد','شاید حذف شده یا دسترسی‌تان به فضای آن برداشته شده است.','','')+'</div>';
+  }
+  const w=wsById(t.ws),p=projById(t.project);
+  const team=t.teamId?teamById(t.ws,t.teamId):null;
+  const status=taskStatusOf(t);
+  const subs=subtasksOf(DB.subtasks,t.id);
+  const prog=subtaskProgressOf(DB.subtasks,t.id);
+  const pct=prog.total?Math.round(prog.done/prog.total*100):0;
+  const reports=reportsOf(DB.reports,t.id);
+  const lastRep=reports[0]||null;
+  const editableSubs=canEditSubtasksUI(t);
+  const canManage=isTaskCreatorOrOwner(t);
+  const canStatus=canManage||isTaskAssignee(t);
+  const myName=CURRENT_USER?.displayName||'من';
+  const creatorName=t.creatorName||t.from||(t.creatorId===CURRENT_USER?.id?myName:null)||'—';
+  const assigneeName=t.assignee==='me'?myName:assigneeLabel(t.assignee);
+  const kv=(k,v)=>'<div class="kv"><span class="k">'+k+'</span><span class="v">'+v+'</span></div>';
+  const person=name=>'<span class="td-person">'+avatarHTML(name)+esc(name)+'</span>';
+
+  const crumbs='<nav class="td-crumbs" aria-label="مسیر">'+
+    '<button type="button" class="btn ghost sm" data-action="task-back">'+ic('chevR','sm')+'بازگشت</button>'+
+    '<span class="td-ws-ic" style="background:'+safeColor(w.color)+'22;color:'+safeColor(w.color)+'" aria-hidden="true">'+esc(String(w.name||'؟').trim()[0]||'؟')+'</span>'+
+    '<span>'+esc(w.name)+(w.shared?'':' · خصوصی')+'</span>'+
+    (p?'<span class="td-sep">/</span><span>'+esc(p.name)+'</span>':'')+
+    '<span class="td-sep">/</span><b>'+esc(t.title)+'</b></nav>';
+  const actions='<div class="td-actions">'+
+    (canStatus?'<button type="button" class="btn ghost" data-action="edit-task" data-id="'+esc(t.id)+'">'+ic('edit','sm')+'ویرایش</button>':'')+
+    '<button type="button" class="btn ghost" data-action="add-report-focus">'+ic('plus','sm')+'افزودن گزارش</button>'+
+    (w.shared&&canManage?'<button type="button" class="btn ghost" data-action="assign-task" data-id="'+esc(t.id)+'">'+ic('users','sm')+'واگذاری</button>':'')+
+    (canManage?'<button type="button" class="btn danger-ghost" data-action="delete-task" data-id="'+esc(t.id)+'">'+ic('trash','sm')+'حذف</button>':'')+
+    '<div class="td-status-wrap"><label for="tdStatus">وضعیت</label>'+
+    '<select id="tdStatus" class="td-status '+status+'" data-task-status="'+esc(t.id)+'" '+(canStatus?'':'disabled title="فقط سازنده، مالک فضا یا مسئول می‌تواند وضعیت را تغییر دهد"')+' aria-label="وضعیت کار">'+
+      ['open','in_progress','done'].map(s=>'<option value="'+s+'"'+(s===status?' selected':'')+'>'+TASK_STATUS_FA[s]+'</option>').join('')+
+    '</select></div></div>';
+  const inboxActions=t.inbox?'<div class="triage-actions" style="margin:4px 0 14px">'+
+    '<button type="button" class="btn primary" data-action="accept-task" data-id="'+esc(t.id)+'">'+ic('check','sm')+'پذیرش و افزودن به کارهای من</button>'+
+    '<button type="button" class="btn ghost" data-action="return-task" data-id="'+esc(t.id)+'">بازگرداندن برای شفاف‌سازی</button></div>':'';
+  const closeWarn=ui.closeWarnTaskId===t.id&&prog.open>0
+    ?'<div class="td-warn" role="alert"><span>'+faNum(prog.open)+' زیرکار هنوز باز است. کار را با همین وضعیت ببندیم؟</span>'+
+      '<button type="button" class="btn ghost sm" data-action="close-anyway" data-id="'+esc(t.id)+'">بستن با همین زیرکارهای باز</button>'+
+      '<button type="button" class="btn ghost sm" data-action="close-cancel">انصراف</button></div>':'';
+
+  const detailItem=(k,v)=>'<div><dt>'+k+'</dt><dd>'+v+'</dd></div>';
+  const detailsCard='<section class="card td-card" aria-label="جزئیات"><h2><span class="td-chev">▾</span> جزئیات</h2>'+
+    '<dl class="td-details">'+
+    detailItem('نوع','<span class="tag"><span class="dot" style="background:var(--sky)"></span>کار</span>')+
+    detailItem('فضای کاری',wsTag(t.ws))+
+    (p?detailItem('پروژه',esc(p.name)):'')+
+    (team?detailItem('تیم',esc(team.name)):'')+
+    detailItem(w.shared?'مهلت':'تاریخ انجام',t.due?fullLabel(new Date(t.due+'T12:00:00')):'—')+
+    (t.recurrence?detailItem('تکرار',esc(t.recurrence)):'')+
+    (w.shared&&t.assignmentStatus&&t.assignmentStatus!=='none'
+      ?detailItem('وضعیت واگذاری',esc({pending:'در انتظار پذیرش',accepted:'پذیرفته شده',clarification:'نیازمند شفاف‌سازی'}[t.assignmentStatus]||t.assignmentStatus)):'')+
+    '</dl></section>';
+  const descCard='<section class="card td-card" aria-label="توضیحات"><h2><span class="td-chev">▾</span> توضیحات</h2>'+
+    (t.notes?'<p class="td-desc">'+esc(t.notes)+'</p>'
+      :'<p class="td-desc muted">توضیحی ثبت نشده است.'+(canManage?' با «ویرایش» می‌توانید توضیح اضافه کنید.':'')+'</p>')+
+    '</section>';
+
+  const subRow=(s,i)=>{
+    if(ui.editingSubtaskId===s.id){
+      return '<form class="td-sub-edit" id="subtaskEditForm" data-id="'+esc(s.id)+'">'+
+        '<input type="text" id="subtaskEditInput" maxlength="500" value="'+esc(s.title)+'" aria-label="عنوان زیرکار" autocomplete="off">'+
+        '<button type="submit" class="btn primary sm">ذخیره</button>'+
+        '<button type="button" class="btn ghost sm" data-action="subtask-edit-cancel">انصراف</button></form>';
+    }
+    return '<div class="td-sub'+(s.done?' done':'')+'">'+
+      '<button type="button" class="td-check" role="checkbox" aria-checked="'+Boolean(s.done)+'" '+
+        (editableSubs?'data-action="subtask-toggle" data-id="'+esc(s.id)+'"':'disabled')+
+        ' aria-label="انجام زیرکار «'+esc(s.title)+'»">'+ic('check','sm')+'</button>'+
+      '<span class="td-sub-title">'+esc(s.title)+'</span>'+
+      (editableSubs?'<span class="td-sub-actions">'+
+        '<button type="button" data-action="subtask-move" data-id="'+esc(s.id)+'" data-d="-1" '+(i===0?'disabled':'')+' aria-label="بالا بردن زیرکار «'+esc(s.title)+'»">↑</button>'+
+        '<button type="button" data-action="subtask-move" data-id="'+esc(s.id)+'" data-d="1" '+(i===subs.length-1?'disabled':'')+' aria-label="پایین بردن زیرکار «'+esc(s.title)+'»">↓</button>'+
+        '<button type="button" data-action="subtask-edit" data-id="'+esc(s.id)+'" aria-label="ویرایش زیرکار «'+esc(s.title)+'»">'+ic('edit','sm')+'</button>'+
+        '<button type="button" class="td-sub-del" data-action="subtask-delete" data-id="'+esc(s.id)+'" aria-label="حذف زیرکار «'+esc(s.title)+'»">'+ic('x','sm')+'</button>'+
+      '</span>':'')+
+    '</div>';
+  };
+  const subsCard='<section class="card td-card" aria-label="زیرکارها"><h2><span class="td-chev">▾</span> زیرکارها'+
+    (prog.total?'<span class="td-hint">'+faNum(prog.done)+'/'+faNum(prog.total)+'</span>':'')+'</h2>'+
+    (prog.total?'<div class="td-progress-row"><div class="td-bar" role="progressbar" aria-label="پیشرفت زیرکارها" aria-valuenow="'+pct+'" aria-valuemin="0" aria-valuemax="100"><i style="width:'+pct+'%"></i></div>'+
+      '<span class="td-progress-txt">'+faNum(prog.done)+' از '+faNum(prog.total)+' انجام شده</span></div>':'')+
+    (subs.length?subs.map(subRow).join('')
+      :'<p class="td-empty">زیرکاری نیست؛ کار را به اجزای کوچک‌تر بشکنید.</p>')+
+    (editableSubs
+      ?'<form class="td-quick-add" id="subtaskForm">'+
+        '<input type="text" id="subtaskInput" maxlength="500" placeholder="زیرکار تازه… (بنویس یا ضبط صدا بزن)" aria-label="زیرکار تازه" autocomplete="off" value="'+esc(ui.subtaskDraft)+'">'+
+        '<button type="button" class="td-mic" data-action="dictate" data-target="subtaskInput" aria-label="ضبط صدا برای زیرکار">'+ic('mic','sm')+'</button>'+
+        '<button type="submit" class="btn primary">افزودن</button></form>'
+      :'<p class="td-empty">فقط سازندهٔ کار، مالک فضا یا مسئول می‌تواند زیرکارها را تغییر دهد.</p>')+
+    '</section>';
+
+  const visLabel=w.shared
+    ?ic('users','sm')+'گزارش‌ها برای اعضای فضای «'+esc(w.name)+'» قابل مشاهده‌اند؛ یادداشت خصوصی شما جدا و محرمانه می‌ماند.'
+    :ic('lock','sm')+'گزارش‌ها فقط برای خودتان دیده می‌شوند و به هیچ عضوی نمایش داده نمی‌شوند.';
+  const reportsPanel='<div id="tdPanelReports" '+(ui.detailTab==='reports'?'':'hidden')+'>'+
+    '<p class="td-vis-label">'+visLabel+'</p>'+
+    (reports.length?reports.map(r=>'<article class="td-report">'+avatarHTML(r.authorName||myName)+
+      '<div class="td-report-main"><div class="td-report-meta"><b>'+esc(r.authorName||myName)+'</b> · '+esc(fmtDateTime(r.createdAt))+
+      (r.authorId===CURRENT_USER?.id
+        ?'<button type="button" class="td-report-del" data-action="report-delete" data-id="'+esc(r.id)+'" aria-label="حذف گزارش من">'+ic('trash','sm')+'</button>':'')+
+      '</div><div class="td-report-body">'+esc(r.body)+'</div></div></article>').join('')
+      :'<p class="td-empty">هنوز گزارشی ثبت نشده است.</p>')+
+    '<form class="td-comment-box" id="reportForm">'+avatarHTML(myName)+
+      '<div class="td-comment-grow">'+
+      '<textarea id="reportInput" maxlength="5000" placeholder="گزارش پیشرفت بنویسید… مثلاً: بخش اول تمام شد، منتظر پاسخ استادم" aria-label="گزارش تازه">'+esc(ui.reportDraft)+'</textarea>'+
+      '<div class="td-comment-actions"><button type="submit" class="btn primary">ثبت گزارش</button>'+
+      '<button type="button" class="td-mic" data-action="dictate" data-target="reportInput" aria-label="ضبط صدا برای گزارش">'+ic('mic','sm')+'</button>'+
+      '<span class="td-tip">کار انجام شده ولی تمام نشده؟ همین‌جا گزارشش کنید.</span></div>'+
+      '</div></form></div>';
+  const activity=mergeActivity(DB.taskHistory,DB.reports,t.id);
+  const historyPanel='<div id="tdPanelHistory" '+(ui.detailTab==='history'?'':'hidden')+'>'+
+    (activity.length?activity.map(item=>'<div class="td-hist"><span class="td-hist-when">'+esc(fmtDateTime(item.at))+'</span><span>'+historyLabel(item)+'</span></div>').join('')
+      :'<p class="td-empty">هنوز رویدادی ثبت نشده است.</p>')+'</div>';
+  const activityCard='<section class="card td-card" id="tdActivity" aria-label="فعالیت"><h2><span class="td-chev">▾</span> فعالیت</h2>'+
+    '<div class="td-tabs" role="tablist" aria-label="فعالیت کار">'+
+      '<button type="button" role="tab" aria-selected="'+(ui.detailTab==='reports')+'" data-action="detail-tab" data-tab="reports">گزارش‌ها</button>'+
+      '<button type="button" role="tab" aria-selected="'+(ui.detailTab==='history')+'" data-action="detail-tab" data-tab="history">تاریخچه</button>'+
+    '</div>'+reportsPanel+historyPanel+'</section>';
+
+  const peopleCard='<section class="card td-card td-side-card" aria-label="افراد"><h2>افراد</h2>'+
+    (w.shared
+      ?kv('مسئول',t.assignee?person(assigneeName):'—')+kv('سازنده',person(creatorName))+
+       (team?kv('تیم',esc(team.name)):'')
+      :'<div class="kv"><span class="k">'+ic('lock','sm')+'خصوصی</span><span class="v">فقط شما</span></div>')+
+    '</section>';
+  const block=t.blockId?blockById(t.blockId):null;
+  const datesCard='<section class="card td-card td-side-card" aria-label="تاریخ‌ها"><h2>تاریخ‌ها</h2>'+
+    kv('ساخته‌شده',esc(fmtDateTime(t.createdAt)))+
+    kv('به‌روزرسانی',esc(fmtDateTime(t.updatedAt)))+
+    kv('مهلت',t.due?fullLabel(new Date(t.due+'T12:00:00')):'—')+
+    (t.planned?kv('برنامهٔ شخصی من',esc(dateLabel(t.planned))+' '+ic('lock','sm')):'')+
+    (t.reminder?kv('یادآور خصوصی',esc(t.reminder)+' '+ic('lock','sm')):'')+
+    (block?kv('بلوک مرتبط',esc(block.title)+' · '+esc(dateLabel(block.date))+' '+timeLabel(block.start)+' '+ic('lock','sm')):'')+
+    (t.privateNote?'<div class="td-private-note"><div class="small muted">'+ic('lock','sm')+' یادداشت خصوصی من</div><div>'+esc(t.privateNote)+'</div></div>':'')+
+    '</section>';
+  const progressCard='<section class="card td-card td-side-card" aria-label="پیشرفت"><h2>پیشرفت</h2>'+
+    kv('زیرکارها',prog.total?faNum(prog.done)+' از '+faNum(prog.total)+' انجام شده':'—')+
+    (prog.total?'<div class="td-bar"><i style="width:'+pct+'%"></i></div>':'')+
+    kv('آخرین گزارش',lastRep?esc(fmtDateTime(lastRep.createdAt)):'—')+
+    (lastRep?'<p class="td-last-report">'+esc(String(lastRep.body).length>120?String(lastRep.body).slice(0,120)+'…':lastRep.body)+'</p>':'')+
+    kv('وضعیت',esc(TASK_STATUS_FA[status]))+
+    '</section>';
+
+  return crumbs+actions+
+    '<h1 class="td-title'+(status==='done'?' done':'')+'">'+esc(t.title)+'</h1>'+
+    inboxActions+closeWarn+
+    '<div class="td-layout"><div class="td-main">'+
+      detailsCard+descCard+subsCard+activityCard+
+    '</div><aside class="td-side">'+peopleCard+datesCard+progressCard+'</aside></div>';
+}
+function openTaskDetail(id){
+  const t=taskById(id);if(!t)return;
+  if(ui.view!=='task')ui.prevView=ui.view;
+  ui.view='task';ui.taskId=id;ui.detailId=id;
+  ui.detailTab='reports';ui.closeWarnTaskId=null;ui.editingSubtaskId=null;
+  ui.reportDraft='';ui.subtaskDraft='';
+  closeDialog();render();window.scrollTo({top:0});
+}
+function backFromTask(){
+  ui.taskId=null;ui.detailId=null;ui.closeWarnTaskId=null;ui.editingSubtaskId=null;
+  go(ui.prevView&&ui.prevView!=='task'?ui.prevView:'today');
+}
+/* Legacy name kept for call sites that refreshed the old panel. */
+function openDetail(id){openTaskDetail(id);}
+function closeDetail(){if(ui.view==='task')backFromTask();else{ui.detailId=null;}}
+function openAssignForm(t){
+  if(!t)return;
+  openDialog(closeX+'<h2>واگذاری کار</h2><p class="small muted">مسئول انجام «'+esc(t.title)+'» را از اعضای فضای «'+esc(wsById(t.ws).name)+'» انتخاب کنید؛ تیم اختیاری است و واگذاری مستقیم به یک عضو هم ممکن است.</p>'+
+  '<form id="assignForm" style="margin-top:14px">'+
+    '<div class="field"><label class="f" for="as-team">تیم (اختیاری)</label><select id="as-team">'+teamOptions(t.ws,t.teamId)+'</select></div>'+
+    '<div class="field"><label class="f" for="as-assignee">مسئول انجام</label><select id="as-assignee">'+assigneeOptions(t.ws,t.teamId,t.assignee||'me')+'</select></div>'+
+    '<div class="form-actions"><button type="submit" class="btn primary">ثبت واگذاری</button>'+
+    '<button type="button" class="btn ghost" data-action="close-dialog">انصراف</button></div></form>');
+  const teamSel=$('#as-team'),asgSel=$('#as-assignee');
+  teamSel.addEventListener('change',()=>{
+    const prev=asgSel.value;
+    asgSel.innerHTML=assigneeOptions(t.ws,teamSel.value,prev);
+    const valid=[...asgSel.options].some(o=>o.value===prev&&prev!=='team');
+    asgSel.value=valid?prev:(teamSel.value?'team':'me');
+  });
+  $('#assignForm').addEventListener('submit',e=>{
+    e.preventDefault();
+    t.teamId=teamSel.value||null;
+    t.assignee=asgSel.value||'me';
+    t.delegated=t.assignee!=='me';
+    t.inbox=false;
+    t.assignmentStatus=t.assignee==='me'?'none':'pending';
+    syncTaskTwins(t);save();closeDialog();render();
+    toast(t.assignee==='me'?'کار به خودتان برگشت.':'کار به '+assigneeLabel(t.assignee)+' واگذار شد.');
+  });
+}
+/* Generic fa-IR dictation into a detail-page field (same pattern as the
+   task form's voice input, without its date parsing). */
+const dictation={rec:null,btn:null};
+function stopDictation(){
+  if(dictation.rec){try{dictation.rec.stop();}catch(e){}dictation.rec=null;}
+  if(dictation.btn){dictation.btn.classList.remove('rec');dictation.btn=null;}
+}
+function startDictation(input,btn){
+  if(!input)return;
+  if(dictation.rec){stopDictation();return;}
+  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!SR){toast('مرورگر شما تبدیل گفتار را پشتیبانی نمی‌کند؛ از تایپ صوتی صفحه‌کلید استفاده کنید.');input.focus();return;}
+  let rec;
+  try{rec=new SR();}catch(e){toast('شروع ضبط ممکن نشد؛ دوباره تلاش کنید.');return;}
+  const base=input.value.trim();
+  dictation.rec=rec;dictation.btn=btn;
+  rec.lang='fa-IR';rec.interimResults=true;rec.continuous=false;
+  if(btn)btn.classList.add('rec');
+  rec.onresult=e=>{
+    let txt='';
+    for(let i=0;i<e.results.length;i++)txt+=e.results[i][0].transcript;
+    input.value=(base?base+' ':'')+txt.trim();
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+  };
+  rec.onerror=e=>{
+    stopDictation();
+    if(e&&e.error==='not-allowed')toast('دسترسی به میکروفون داده نشد. در تنظیمات مرورگر اجازهٔ میکروفون را فعال کنید.');
+    else if(e&&e.error!=='aborted')toast('تبدیل گفتار انجام نشد؛ دوباره تلاش کنید یا تایپ کنید.');
+  };
+  rec.onend=()=>{stopDictation();input.focus();};
+  try{rec.start();}catch(e){stopDictation();toast('شروع ضبط ممکن نشد؛ دوباره تلاش کنید.');}
+}
+/* ---- subtask / report mutations (whole-state sync carries them) ---- */
+function addSubtask(taskId,title){
+  const clean=String(title||'').trim().slice(0,500);
+  if(!clean)return false;
+  const subs=subtasksOf(DB.subtasks,taskId);
+  DB.subtasks.push({
+    id:uid(),taskId:taskId,title:clean,done:false,
+    sortOrder:subs.length?Math.max(...subs.map(s=>s.sortOrder||0))+1:0,
+    createdBy:CURRENT_USER?.id||null,
+    createdByName:CURRENT_USER?.displayName||'من',
+    createdAt:Date.now(),updatedAt:Date.now(),
+  });
+  save();render();
+  const inp=$('#subtaskInput');if(inp)inp.focus();
+  return true;
+}
+function toggleSubtask(id){
+  const s=DB.subtasks.find(x=>x.id===id);if(!s)return;
+  s.done=!s.done;s.updatedAt=Date.now();save();render();
+}
+function deleteSubtask(id){
+  const idx=DB.subtasks.findIndex(x=>x.id===id);if(idx<0)return;
+  const removed=DB.subtasks.splice(idx,1)[0];
+  trackDelete('subtasks',removed.id);
+  save();render();
+  toast('زیرکار «'+removed.title+'» حذف شد.',()=>{
+    untrackDelete('subtasks',removed.id);
+    removed.restore=true;
+    if(!DB.subtasks.some(x=>x.id===removed.id))DB.subtasks.splice(Math.min(idx,DB.subtasks.length),0,removed);
+    save();render();
+  });
+}
+function moveSubtask(id,dir){
+  const s=DB.subtasks.find(x=>x.id===id);if(!s)return;
+  const subs=subtasksOf(DB.subtasks,s.taskId);
+  const i=subs.findIndex(x=>x.id===id),j=i+dir;
+  if(i<0||j<0||j>=subs.length)return;
+  [subs[i],subs[j]]=[subs[j],subs[i]];
+  subs.forEach((x,k)=>{x.sortOrder=k;x.updatedAt=Date.now();});
+  save();render();
+}
+function addReport(taskId,body){
+  const clean=String(body||'').trim().slice(0,5000);
+  if(!clean){toast('اول متن گزارش را بنویسید یا ضبط کنید.');return false;}
+  DB.reports.push({
+    id:uid(),taskId:taskId,authorId:CURRENT_USER?.id||null,
+    authorName:CURRENT_USER?.displayName||'من',
+    body:clean,createdAt:Date.now(),
+  });
+  ui.reportDraft='';
+  save();render();
+  toast('گزارش پیشرفت ثبت شد.');
+  return true;
+}
+function deleteReport(id){
+  const idx=DB.reports.findIndex(x=>x.id===id);if(idx<0)return;
+  const removed=DB.reports.splice(idx,1)[0];
+  trackDelete('reports',removed.id);
+  save();render();
+  toast('گزارش حذف شد.',()=>{
+    untrackDelete('reports',removed.id);
+    removed.restore=true;
+    if(!DB.reports.some(x=>x.id===removed.id))DB.reports.splice(Math.min(idx,DB.reports.length),0,removed);
+    save();render();
+  });
 }
 
 /* ================= render & actions ================= */
 const VIEWS={today:viewToday,tasks:viewTasks,calendar:viewCalendar,habits:viewHabits,
-  projects:viewProjects,workspace:viewWorkspace,review:viewReview,settings:viewSettings};
+  projects:viewProjects,workspace:viewWorkspace,review:viewReview,settings:viewSettings,
+  task:viewTaskDetail};
 function render(){
   syncClock();
   if(ui.filters.project){
@@ -2103,12 +2530,41 @@ function render(){
   $('#main').innerHTML=VIEWS[ui.view]();
   if(ui.view==='settings'&&NOTIF.stale)queueMicrotask(()=>refreshNotificationStatus());
   if(ui.view==='settings'&&GCAL.stale)queueMicrotask(()=>refreshGcalStatus());
+  if(ui.view==='settings'&&CURRENT_USER?.isSiteOwner&&SITE_ADMIN.stale)queueMicrotask(()=>refreshSiteAdmin());
   renderFab();
   const s=$('#taskSearch');
   if(s)s.addEventListener('input',()=>{
     ui.query=s.value;const pos=s.selectionStart;render();
     const ns=$('#taskSearch');if(ns){ns.focus();ns.setSelectionRange(pos,pos);}
   });
+  if(ui.view==='task'){
+    const subForm=$('#subtaskForm');
+    if(subForm)subForm.addEventListener('submit',e=>{
+      e.preventDefault();stopDictation();
+      const inp=$('#subtaskInput');
+      if(inp&&addSubtask(ui.taskId,inp.value))ui.subtaskDraft='';
+    });
+    const subInp=$('#subtaskInput');
+    if(subInp)subInp.addEventListener('input',()=>{ui.subtaskDraft=subInp.value;});
+    const repForm=$('#reportForm');
+    if(repForm)repForm.addEventListener('submit',e=>{
+      e.preventDefault();stopDictation();
+      const inp=$('#reportInput');
+      if(inp)addReport(ui.taskId,inp.value);
+    });
+    const repInp=$('#reportInput');
+    if(repInp)repInp.addEventListener('input',()=>{ui.reportDraft=repInp.value;});
+    const editForm=$('#subtaskEditForm');
+    if(editForm)editForm.addEventListener('submit',e=>{
+      e.preventDefault();
+      const s=DB.subtasks.find(x=>x.id===editForm.dataset.id);
+      const title=$('#subtaskEditInput').value.trim().slice(0,500);
+      if(s&&title){s.title=title;s.updatedAt=Date.now();save();}
+      ui.editingSubtaskId=null;render();
+    });
+    const editInp=$('#subtaskEditInput');
+    if(editInp){editInp.focus();editInp.setSelectionRange(editInp.value.length,editInp.value.length);}
+  }
   document.querySelectorAll('[data-habit-input]').forEach(inp=>{
     inp.addEventListener('change',()=>{
       const h=DB.habits.find(x=>x.id===inp.dataset.habitInput);if(!h)return;
@@ -2118,7 +2574,11 @@ function render(){
     });
   });
 }
-function go(view){ui.view=view;closeDialog();render();window.scrollTo({top:0});}
+function go(view){
+  ui.view=view;
+  if(view!=='task'){ui.taskId=null;ui.detailId=null;ui.closeWarnTaskId=null;ui.editingSubtaskId=null;}
+  closeDialog();render();window.scrollTo({top:0});
+}
 /* Completing a recurring task creates its next occurrence exactly once:
    only on the open->done transition, and never when an identical open
    occurrence already exists (reopen + complete again, re-sync). Returns
@@ -2139,26 +2599,45 @@ function uncompleteTask(t,spawned){
     trackDelete('tasks',spawned.id);
   }
 }
+function confirmCloseWithOpenSubtasks(t){
+  const open=subtaskProgressOf(DB.subtasks,t.id).open;
+  if(!open)return true;
+  return confirm(faNum(open)+' زیرکار هنوز باز است. کار «'+t.title+'» با همین وضعیت بسته شود؟');
+}
 function toggleTask(id){
   const t=taskById(id);if(!t)return;
   if(t.done){
     setTaskDone(t,false);save();render();
-    if(ui.detailId===id)openDetail(id);
     return;
   }
+  if(!confirmCloseWithOpenSubtasks(t))return;
   const spawned=completeTask(t);
   save();render();
-  if(ui.detailId===id)openDetail(id);
   toast('«'+t.title+'» انجام شد.'+(spawned?' تکرار بعدی برای '+dateLabel(spawned.due||spawned.planned)+' ساخته شد.':''),
-    ()=>{uncompleteTask(t,spawned);save();render();if(ui.detailId===id)openDetail(id);});
+    ()=>{uncompleteTask(t,spawned);save();render();});
+}
+/* Status dropdown on the detail page. Closing with open subtasks shows
+   the inline gentle warning first (ui.closeWarnTaskId) instead of a
+   native confirm; close-anyway re-enters with force. */
+function applyTaskStatus(t,status,force){
+  if(!t||taskStatusOf(t)===status)return;
+  if(status==='done'&&!force&&subtaskProgressOf(DB.subtasks,t.id).open>0){
+    ui.closeWarnTaskId=t.id;render();return;
+  }
+  ui.closeWarnTaskId=null;
+  let spawned=null;
+  if(status==='done')spawned=completeTask(t);
+  else setTaskStatus(t,status);
+  save();render();
+  toast('وضعیت کار: '+TASK_STATUS_FA[status]+
+    (spawned?' تکرار بعدی برای '+dateLabel(spawned.due||spawned.planned)+' ساخته شد.':''));
 }
 function deleteTask(id){
   const idx=DB.tasks.findIndex(t=>t.id===id);if(idx<0)return;
   const removed=DB.tasks.splice(idx,1)[0];
   trackDelete('tasks',removed.id);
   save();
-  if(ui.detailId===id)closeDetail();
-  render();
+  if(ui.view==='task'&&ui.taskId===id)backFromTask();else render();
   toast('«'+removed.title+'» حذف شد.',()=>{
     untrackDelete('tasks',removed.id);
     removed.restore=true;
@@ -2240,8 +2719,25 @@ document.addEventListener('click',e=>{
     case 'new-task':openTaskForm(null);break;
     case 'new-task-room':openTaskForm(null,ui.room);break;
     case 'edit-task':openTaskForm(taskById(id));break;
-    case 'open-task':openDetail(id);break;
+    case 'open-task':openTaskDetail(id);break;
     case 'close-detail':closeDetail();break;
+    case 'task-back':backFromTask();break;
+    case 'detail-tab':ui.detailTab=el.dataset.tab;render();break;
+    case 'add-report-focus':{
+      ui.detailTab='reports';render();
+      const box=$('#tdActivity');if(box)box.scrollIntoView({behavior:'smooth',block:'start'});
+      setTimeout(()=>{const inp=$('#reportInput');if(inp)inp.focus();},250);
+      break;}
+    case 'assign-task':openAssignForm(taskById(id));break;
+    case 'close-anyway':applyTaskStatus(taskById(id),'done',true);break;
+    case 'close-cancel':ui.closeWarnTaskId=null;render();break;
+    case 'subtask-toggle':toggleSubtask(id);break;
+    case 'subtask-delete':deleteSubtask(id);break;
+    case 'subtask-move':moveSubtask(id,+el.dataset.d||0);break;
+    case 'subtask-edit':ui.editingSubtaskId=id;render();break;
+    case 'subtask-edit-cancel':ui.editingSubtaskId=null;render();break;
+    case 'report-delete':deleteReport(id);break;
+    case 'dictate':startDictation(document.getElementById(el.dataset.target),el);break;
     case 'close-dialog':closeDialog();break;
     case 'toggle-task':toggleTask(id);break;
     case 'delete-task':deleteTask(id);break;
@@ -2250,18 +2746,16 @@ document.addEventListener('click',e=>{
       const prevStatus=t.assignmentStatus||'pending';
       const prevPlanned=t.planned;
       t.assignmentStatus='accepted';t.inbox=false;t.planned=t.planned||dstr(0);save();render();
-      if(ui.detailId===id)openDetail(id);
       toast('«'+t.title+'» پذیرفته شد و به کارهای شما اضافه شد. برنامه‌ریزی خصوصی‌تان را هر وقت خواستید تنظیم کنید.',
-        ()=>{t.assignmentStatus=prevStatus;t.inbox=prevStatus==='pending';t.planned=prevPlanned;save();render();if(ui.detailId===id)openDetail(id);});
+        ()=>{t.assignmentStatus=prevStatus;t.inbox=prevStatus==='pending';t.planned=prevPlanned;save();render();});
       break;}
     case 'return-task':{
       const t=taskById(id);if(!t)break;
       const prevStatus=t.assignmentStatus||'pending';
       t.assignmentStatus='clarification';t.inbox=false;save();
-      if(ui.detailId===id)openDetail(id);
       render();
       toast('«'+t.title+'» برای شفاف‌سازی به '+(t.from||'واگذارکننده')+' بازگردانده شد.',
-        ()=>{t.assignmentStatus=prevStatus;t.inbox=prevStatus==='pending';save();render();if(ui.detailId===id)openDetail(id);});
+        ()=>{t.assignmentStatus=prevStatus;t.inbox=prevStatus==='pending';save();render();});
       break;}
     case 'cal-month-nav':{
       ui.calMonthOffset=(ui.calMonthOffset||0)+(+el.dataset.dir||0);render();break;}
@@ -2366,6 +2860,7 @@ document.addEventListener('click',e=>{
       break;}
     case 'close-task':{
       const t=taskById(id);if(!t)break;
+      if(!confirmCloseWithOpenSubtasks(t))break;
       const spawned=completeTask(t);
       save();render();
       toast('«'+t.title+'» بسته شد.'+(spawned?' تکرار بعدی برای '+dateLabel(spawned.due||spawned.planned)+' ساخته شد.':''),
@@ -2394,15 +2889,23 @@ document.addEventListener('click',e=>{
     case 'import':{const f=document.getElementById('importFile');if(f)f.click();break;}
     case 'devices':{showDevices();break;}
     case 'invite':{createInvite();break;}
+    case 'site-invite-create':createSiteInvite();break;
+    case 'site-invite-revoke':revokeSiteInvite(id);break;
+    case 'site-user-disable':toggleSiteUser(id,true,el.dataset.name||'');break;
+    case 'site-user-enable':toggleSiteUser(id,false,el.dataset.name||'');break;
+    case 'site-admin-refresh':SITE_ADMIN.stale=true;refreshSiteAdmin();break;
     case 'logout':{doLogout();break;}
   }
 });
-$('#scrim').addEventListener('click',closeDetail);
+document.addEventListener('change',e=>{
+  const sel=e.target.closest('[data-task-status]');
+  if(sel)applyTaskStatus(taskById(sel.dataset.taskStatus),sel.value,false);
+});
 $('#dialogWrap').addEventListener('click',e=>{if(e.target.id==='dialogWrap')closeDialog();});
 document.addEventListener('keydown',e=>{
   if(e.key==='Escape'){
     if($('#dialogWrap').classList.contains('open'))closeDialog();
-    else if(ui.detailId)closeDetail();
+    else if(ui.view==='task')backFromTask();
   }
   if(e.key==='/'&&!/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)){
     const inp=$('#taskSearch');e.preventDefault();if(inp)inp.focus();else openTaskForm(null);
@@ -2919,6 +3422,7 @@ document.addEventListener('visibilitychange',()=>{
 });
 window.addEventListener('focus',()=>{rolloverCheck();pullState();});
 function inviteLink(token){return location.origin+'/#invite='+encodeURIComponent(token);}
+function joinLink(token){return location.origin+'/#join='+encodeURIComponent(token);}
 function pairLink(code){return location.origin+'/#pair='+encodeURIComponent(code);}
 function qrSvg(text){
   try{
@@ -2983,6 +3487,55 @@ async function showInvitations(wsId){
     :'<p class="small muted">دعوت فعالی وجود ندارد.</p>')+
   '<div class="dialog-actions"><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>');
 }
+/* ---- Site owner admin («دعوت به کارنامه») ---- */
+async function refreshSiteAdmin(){
+  if(!CURRENT_USER?.isSiteOwner||SITE_ADMIN.loading)return;
+  const myId=CURRENT_USER.id,myEpoch=authEpoch;
+  SITE_ADMIN.loading=true;
+  try{
+    const [inv,usr]=await Promise.all([api('/site/invitations'),api('/site/users')]);
+    // Account switched mid-fetch: resetInMemorySession already cleared
+    // SITE_ADMIN (stale=true); do not touch its flags from here.
+    if(myEpoch!==authEpoch||CURRENT_USER?.id!==myId)return;
+    if(inv.status===200&&usr.status===200){
+      SITE_ADMIN.invitations=inv.data.invitations||[];
+      SITE_ADMIN.users=usr.data.users||[];
+      SITE_ADMIN.failed=false;
+    }else SITE_ADMIN.failed=true;
+  }catch(e){
+    if(myEpoch!==authEpoch)return;
+    SITE_ADMIN.failed=true;
+  }
+  SITE_ADMIN.loading=false;
+  SITE_ADMIN.stale=false;
+  if(ui.view==='settings')render();
+}
+async function createSiteInvite(){
+  const {status,data}=await api('/site/invitations',{method:'POST',body:'{}'});
+  if(status===429){toast('دعوت فعال زیادی دارید؛ اول چند دعوت را لغو کنید.');return;}
+  if(status>=300||!data.token){toast('ساخت لینک دعوت ناموفق بود؛ دوباره تلاش کنید.');return;}
+  const link=joinLink(data.token);
+  SITE_ADMIN.stale=true;
+  refreshSiteAdmin();
+  openDialog(closeX+'<h2>دعوت به کارنامه</h2>'+
+  '<p class="small muted">لینک دعوت را برای شخص بفرستید؛ با باز کردن آن فقط نامش را وارد می‌کند و حساب مستقل خودش با فضای شخصی خودش ساخته می‌شود و به فضاهای کاری شما دسترسی نخواهد داشت. لینک یک‌بارمصرف است و ۷ روز اعتبار دارد؛ آن را فقط به شخص مورد اعتماد بدهید.</p>'+
+  '<div class="field"><label class="f">لینک دعوت به کارنامه</label><input type="text" readonly dir="ltr" value="'+esc(link)+'" onclick="this.select()"></div>'+
+  '<div class="dialog-actions"><button type="button" class="btn primary" data-copy="'+esc(link)+'">کپی لینک دعوت</button>'+
+  '<button type="button" class="btn ghost" data-action="close-dialog">بستن</button></div>');
+}
+async function revokeSiteInvite(id){
+  const {status}=await api('/site/invitations/'+encodeURIComponent(id),{method:'DELETE'});
+  if(status===200){toast('دعوت لغو شد.');SITE_ADMIN.stale=true;refreshSiteAdmin();}
+  else toast('لغو دعوت ناموفق بود.');
+}
+async function toggleSiteUser(id,disabled,name){
+  if(disabled&&!confirm('حساب «'+name+'» غیرفعال شود؟ نشست‌های فعلی‌اش همان لحظه قطع می‌شود و تا وقتی دوباره فعالش نکنید نمی‌تواند وارد شود؛ داده‌هایش حذف نمی‌شود.'))return;
+  const {status}=await api('/site/users/'+encodeURIComponent(id)+'/'+(disabled?'disable':'enable'),{method:'POST',body:'{}'});
+  if(status===200){
+    toast(disabled?'حساب «'+name+'» غیرفعال شد.':'حساب «'+name+'» فعال شد.');
+    SITE_ADMIN.stale=true;refreshSiteAdmin();
+  }else toast(disabled?'غیرفعال کردن حساب ناموفق بود.':'فعال کردن حساب ناموفق بود.');
+}
 function resetInMemorySession(){
   stopLiveUpdates();
   authEpoch+=1;
@@ -2998,10 +3551,12 @@ function resetInMemorySession(){
   localChangeSeq=0;
   DB=seed();
   PENDING_DELETED=emptyDeleted();
-  ui.detailId=null;ui.room=null;ui.calVisible={};
+  ui.detailId=null;ui.taskId=null;ui.view='today';ui.prevView='today';
+  ui.closeWarnTaskId=null;ui.editingSubtaskId=null;ui.reportDraft='';ui.subtaskDraft='';
+  ui.room=null;ui.calVisible={};
   NOTIF.status='loading';NOTIF.stale=true;NOTIF.busy=false;
   GCAL.status='loading';GCAL.stale=true;GCAL.busy=false;GCAL.email=null;
-  closeDetail();
+  SITE_ADMIN.invitations=null;SITE_ADMIN.users=null;SITE_ADMIN.loading=false;SITE_ADMIN.failed=false;SITE_ADMIN.stale=true;
   authDialogLocked=false;
   closeDialog(true);
 }
@@ -3026,16 +3581,16 @@ function landingParams(){
     // backward compatibility with previously shared links.
     const h=new URLSearchParams(location.hash.replace(/^#\/?/,''));
     const q=new URLSearchParams(location.search);
-    LANDING={invite:h.get('invite')||q.get('invite')||'',pair:h.get('pair')||q.get('pair')||'',
+    LANDING={invite:h.get('invite')||q.get('invite')||'',join:h.get('join')||q.get('join')||'',pair:h.get('pair')||q.get('pair')||'',
       view:h.get('view')||q.get('view')||'',tab:h.get('tab')||q.get('tab')||'',
       gcal:q.get('gcal')||'',gcalReason:q.get('reason')||''};
-  }catch(e){LANDING={invite:'',pair:'',view:'',tab:'',gcal:'',gcalReason:''};}
+  }catch(e){LANDING={invite:'',join:'',pair:'',view:'',tab:'',gcal:'',gcalReason:''};}
   // Clear token/code from the URL immediately, whatever the auth state.
   try{history.replaceState(null,'',location.pathname);}catch(e){}
   return LANDING;
 }
 function clearLandingParams(){
-  LANDING={invite:'',pair:'',view:'',tab:'',gcal:'',gcalReason:''};
+  LANDING={invite:'',join:'',pair:'',view:'',tab:'',gcal:'',gcalReason:''};
   try{history.replaceState(null,'',location.pathname);}catch(e){}
 }
 /* Account recovery: reachable only from the generic auth screen, so the
@@ -3085,7 +3640,17 @@ function showAuth(bootstrapped,force){
   authDialogLocked=true;
   const landing=landingParams();
   let form;
-  if(bootstrapped&&landing.invite){
+  if(bootstrapped&&landing.join){
+    // Dedicated site-invite screen («دعوت به کارنامه»): name only, like
+    // the workspace invite landing; redeeming creates an isolated
+    // account with its own personal workspace.
+    form='<h2>دعوت به کارنامه</h2>'+
+      '<p class="small muted" id="joinInfo">در حال بررسی دعوت…</p>'+
+      '<form id="authForm"><input type="hidden" name="joinToken" value="'+esc(landing.join)+'">'+
+      '<label class="f">نام نمایشی شما<input name="displayName" required maxlength="60" autocomplete="name" placeholder="مثلاً: سارا محمدی"></label>'+
+      '<p class="small" id="authErr" role="alert"></p>'+
+      '<div class="dialog-actions"><button class="btn primary" type="submit" id="joinSubmit">ساخت حساب و ورود</button></div></form>';
+  }else if(bootstrapped&&landing.invite){
     // Dedicated invite screen: only the display name is asked; the token
     // stays hidden and workspace details are fetched for recognition.
     form='<h2>دعوت به فضای کاری</h2>'+
@@ -3108,7 +3673,29 @@ function showAuth(bootstrapped,force){
     form='<h2>راه‌اندازی کارنامه</h2><p class="small muted">حساب مالک را بسازید. فقط فضای شخصی خصوصی شما ساخته می‌شود؛ فضای مشترک را هر وقت خواستید خودتان می‌سازید. رمز راه‌اندازی در فایل محیط سرور شما تعریف شده است.</p><form id="authForm"><label class="f">نام شما<input name="displayName" required maxlength="60" autocomplete="name"></label><label class="f">رمز راه‌اندازی<input name="bootstrapSecret" type="password" required dir="ltr"></label><p class="small" id="authErr" role="alert"></p><div class="dialog-actions"><button class="btn primary" type="submit">ساخت حساب مالک</button></div></form>';
   }
   openDialog(form);
-  if(bootstrapped&&landing.invite){
+  if(bootstrapped&&landing.join){
+    api('/site/invitations/info',{method:'POST',body:JSON.stringify({token:landing.join})})
+      .then(({status,data})=>{
+        const info=document.getElementById('joinInfo');
+        const btn=document.getElementById('joinSubmit');
+        if(!info)return;
+        if(status===200){
+          info.textContent='شما'+(data.inviterName?' از طرف '+data.inviterName:'')+
+            ' به کارنامه دعوت شده‌اید. فقط نام نمایشی‌تان را وارد کنید تا حساب مستقل و فضای شخصی خودتان ساخته شود.';
+        }else if(status===429){
+          info.textContent='تلاش‌های زیادی انجام شده است؛ چند دقیقه بعد دوباره لینک را باز کنید.';
+          if(btn)btn.disabled=true;
+        }else{
+          info.textContent='این لینک دعوت معتبر نیست یا منقضی و لغو شده است. از دعوت‌کننده لینک تازه بخواهید.';
+          if(btn)btn.disabled=true;
+        }
+      })
+      .catch(()=>{
+        const info=document.getElementById('joinInfo');
+        if(info)info.textContent='شما به کارنامه دعوت شده‌اید؛ فقط نام نمایشی‌تان را وارد کنید.';
+      });
+  }
+  if(bootstrapped&&landing.invite&&!landing.join){
     api('/workspace/invitations/info',{method:'POST',body:JSON.stringify({token:landing.invite})})
       .then(({status,data})=>{
         const info=document.getElementById('inviteInfo');
@@ -3135,9 +3722,10 @@ function showAuth(bootstrapped,force){
     e.preventDefault();const fd=new FormData(e.target);const err=document.getElementById('authErr');
     let res;
     if(!bootstrapped)res=await api('/workspace/bootstrap',{method:'POST',body:JSON.stringify({displayName:fd.get('displayName'),bootstrapSecret:fd.get('bootstrapSecret'),deviceName:navigator.userAgent.slice(0,60)})});
+    else if(fd.get('joinToken'))res=await api('/site/invitations/redeem',{method:'POST',body:JSON.stringify({token:String(fd.get('joinToken')||'').trim(),displayName:fd.get('displayName'),deviceName:navigator.userAgent.slice(0,60)})});
     else if(fd.get('pairCode'))res=await api('/workspace/devices/pair/redeem',{method:'POST',body:JSON.stringify({code:String(fd.get('pairCode')).replace(/[^0-9A-Za-z]/g,'').toUpperCase(),deviceName:navigator.userAgent.slice(0,60)})});
     else res=await api('/workspace/invitations/redeem',{method:'POST',body:JSON.stringify({token:String(fd.get('token')||'').trim(),displayName:fd.get('displayName'),deviceName:navigator.userAgent.slice(0,60)})});
-    if(res.status>=300){err.textContent=res.data&&res.data.error==='pairing_locked'?'تلاش‌های ناموفق زیاد بوده است؛ چند دقیقه صبر کنید و دوباره تلاش کنید.':res.data&&res.data.error==='already_bootstrapped'?'حساب مالک قبلاً ساخته شده است؛ با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.':res.data&&res.data.error==='legacy_migration_required'?'حساب قبلی در سرور وجود دارد و راه‌اندازی دوباره ممکن نیست؛ با مدیر سرور تماس بگیرید.':landing.invite?'پیوستن ناموفق بود؛ این دعوت معتبر نیست یا منقضی شده است.':landing.pair?'افزودن دستگاه ناموفق بود؛ کد جفت‌سازی منقضی شده است، از دستگاه اصلی کد تازه بگیرید.':'ورود ناموفق بود؛ کد یا رمز را بررسی کنید.';return;}
+    if(res.status>=300){err.textContent=res.data&&res.data.error==='pairing_locked'?'تلاش‌های ناموفق زیاد بوده است؛ چند دقیقه صبر کنید و دوباره تلاش کنید.':res.data&&res.data.error==='already_bootstrapped'?'حساب مالک قبلاً ساخته شده است؛ با کد دعوت یا کد جفت‌سازی دستگاه وارد شوید.':res.data&&res.data.error==='legacy_migration_required'?'حساب قبلی در سرور وجود دارد و راه‌اندازی دوباره ممکن نیست؛ با مدیر سرور تماس بگیرید.':landing.join?'ساخت حساب ناموفق بود؛ این دعوت معتبر نیست یا منقضی شده است.':landing.invite?'پیوستن ناموفق بود؛ این دعوت معتبر نیست یا منقضی شده است.':landing.pair?'افزودن دستگاه ناموفق بود؛ کد جفت‌سازی منقضی شده است، از دستگاه اصلی کد تازه بگیرید.':'ورود ناموفق بود؛ کد یا رمز را بررسی کنید.';return;}
     resetInMemorySession();
     CSRF=res.data.csrfToken||null;
     clearLandingParams();
@@ -3201,7 +3789,7 @@ async function loadState(){
   syncPushSubscription();
   loadUserCache(CURRENT_USER.id);
   const ai=document.getElementById('accountInfo');
-  if(ai)ai.textContent=CURRENT_USER.displayName+(CURRENT_USER.role==='owner'?' · مالک':' · عضو');
+  if(ai)ai.textContent=accountRoleLabel();
   if(lsGet(CURRENT_USER.id,'dirty')||hasPendingDeleted()){
     if(!ui.room)ui.room=(personalWs()||DB.workspaces[0]||{}).id;
     DB.workspaces.forEach(w=>{if(ui.calVisible[w.id]===undefined)ui.calVisible[w.id]=true;});

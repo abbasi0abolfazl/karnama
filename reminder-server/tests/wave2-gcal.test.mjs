@@ -191,7 +191,13 @@ test('wave2 gcal: own v5 blocks sync one-way; edit patches, delete propagates, r
   const ownerRow = db.prepare('SELECT * FROM users WHERE id = ?').get(owner.id);
   const cols = Object.keys(ownerRow);
   db.prepare(`INSERT INTO users (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`)
-    .run(...cols.map(c => c === 'id' ? 'other-user' : c === 'display_name' ? 'دیگری' : ownerRow[c]));
+    .run(...cols.map(c => c === 'id' ? 'other-user'
+      : c === 'display_name' ? 'دیگری'
+      // Cloning the owner must not clone site ownership / recovery code
+      // (both unique since migrations 007/013).
+      : c === 'is_site_owner' ? 0
+      : c === 'recovery_code_hash' ? null
+      : ownerRow[c]));
   db.prepare(`INSERT INTO time_blocks (id, workspace_id, owner_id, title, date, start_min, end_min,
       recurrence, visibility, created_at, updated_at)
     VALUES ('other-block', ?, 'other-user', 'بلوک دیگری', '2027-01-10', 540, 600, NULL, 'personal', 0, 0)`)

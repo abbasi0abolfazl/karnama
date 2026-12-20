@@ -30,6 +30,13 @@ import {
   redeemRecoveryCode,
   listWorkspaceMembers,
   removeWorkspaceMember,
+  createSiteInvitation,
+  listSiteInvitations,
+  revokeSiteInvitation,
+  siteInvitationInfo,
+  redeemSiteInvitation,
+  listSiteUsers,
+  setSiteUserDisabled,
 } from './auth.js';
 
 function sha256Hex(input) {
@@ -158,6 +165,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
         id: session.userId,
         display_name: session.displayName,
         role: session.role,
+        isSiteOwner: session.isSiteOwner,
         workspaceId: session.workspaceId,
         deviceId: session.deviceId,
         session,
@@ -167,7 +175,8 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
     const m = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.authorization || '');
     if (!m) return null;
     const tokenHash = sha256Hex(m[1]);
-    return db.prepare('SELECT u.id, u.display_name, u.created_at FROM user_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?').get(tokenHash) || null;
+    const legacy = db.prepare('SELECT u.id, u.display_name, u.created_at, u.disabled_at FROM user_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?').get(tokenHash);
+    return legacy && !legacy.disabled_at ? legacy : null;
   };
 
   const handler = async (request, response) => {
@@ -215,7 +224,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
         bootstrapped,
         authenticated: Boolean(user),
         csrfToken: user?.session?.csrfToken || null,
-        user: user ? { id: user.id, displayName: user.display_name, role: user.role || 'member', deviceId: user.deviceId || null } : null,
+        user: user ? { id: user.id, displayName: user.display_name, role: user.role || 'member', isSiteOwner: Boolean(user.isSiteOwner), deviceId: user.deviceId || null } : null,
       });
     }
     if (path === '/workspace/bootstrap' && request.method === 'POST') {
@@ -256,6 +265,33 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       notifyAuthChange(res);
       response.setHeader('Set-Cookie', sessionCookieHeader(res.sessionToken, { secure: isHttps }));
       return reply(201, { user: res.user, device: res.device, csrfToken: res.csrfToken });
+    }
+    // Site invitation («دعوت به کارنامه»): public info/redeem mirror the
+    // workspace invitation endpoints above (rate-limited, generic
+    // errors). Redeem creates an isolated account + personal workspace.
+    if (path === '/site/invitations/info' && request.method === 'POST') {
+      const rl = allowAuthAttempt('site-invite-info', request, config.inviteRateLimit || 30);
+      if (!rl.ok) { response.setHeader('Retry-After', String(rl.retryAfter)); return reply(429, { error: 'rate_limited' }); }
+      const parsed = await readJsonBody(request, 4096);
+      if (!parsed.ok) return reply(parsed.status, { error: parsed.error });
+      const res = siteInvitationInfo(db, { token: parsed.data?.token || '' });
+      return reply(res.status, res.error ? { error: res.error }
+        : { siteName: res.siteName, inviterName: res.inviterName, expiresAt: res.expiresAt });
+    }
+    if (path === '/site/invitations/redeem' && request.method === 'POST') {
+      const rl = allowAuthAttempt('site-invite', request, config.inviteRateLimit || 30);
+      if (!rl.ok) { response.setHeader('Retry-After', String(rl.retryAfter)); return reply(429, { error: 'rate_limited' }); }
+      const parsed = await readJsonBody(request, 8192);
+      if (!parsed.ok) return reply(parsed.status, { error: parsed.error });
+      const res = redeemSiteInvitation(db, {
+        token: parsed.data?.token,
+        displayName: parsed.data?.displayName,
+        deviceName: parsed.data?.deviceName,
+      });
+      if (res.error) return reply(res.status, { error: res.error });
+      notifyAuthChange(res);
+      response.setHeader('Set-Cookie', sessionCookieHeader(res.sessionToken, { secure: isHttps }));
+      return reply(201, { user: res.user, workspace: res.workspace, device: res.device, csrfToken: res.csrfToken });
     }
     if (path === '/workspace/devices/pair/redeem' && request.method === 'POST') {
       const rl = allowAuthAttempt('pair', request, config.pairRateLimit || 100);
@@ -427,7 +463,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
         const parsed = await readJsonBody(request, 4096);
         if (!parsed.ok) return reply(parsed.status, { error: parsed.error });
         const res = createPairingRequest(db, { userId: user.id, authorizingDeviceId: user.deviceId, deviceName: parsed.data?.deviceName });
-        return reply(res.status, { pairing: res.pairing });
+        return reply(res.status, res.error ? { error: res.error } : { pairing: res.pairing });
       }
       const devDel = /^\/workspace\/devices\/([^/]+)$/.exec(path);
       if (devDel && request.method === 'DELETE') {
@@ -473,6 +509,53 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
           v5Handler.closeStreams({userId: res.revokedUserId});
         }
         return reply(res.status, res.error ? { error: res.error } : { ok: true });
+      }
+      return reply(404, { error: 'not_found' });
+    }
+    if (path.startsWith('/site/')) {
+      // Site-owner administration («دعوت به کارنامه»): authenticated +
+      // CSRF like /workspace/*; auth.js enforces site-owner-only (403
+      // site_owner_required for every regular account).
+      const user = authUser(request);
+      if (!user || !user.session) return reply(401, { error: 'unauthorized' });
+      if (!verifyCsrf(request, user.session)) return reply(403, { error: 'csrf_invalid' });
+      if (path === '/site/invitations' && request.method === 'POST') {
+        const parsed = await readJsonBody(request, 4096);
+        if (!parsed.ok) return reply(parsed.status, { error: parsed.error });
+        const res = createSiteInvitation(db, { actorUserId: user.id });
+        if (!res.error) notifyAuthChange(res);
+        return reply(res.status, res.error ? { error: res.error } : { invitation: res.invitation, token: res.token });
+      }
+      if (path === '/site/invitations' && request.method === 'GET') {
+        const res = listSiteInvitations(db, { actorUserId: user.id });
+        return reply(res.status, res.error ? { error: res.error } : { invitations: res.invitations });
+      }
+      const siteInvDel = /^\/site\/invitations\/([^/]+)$/.exec(path);
+      if (siteInvDel && request.method === 'DELETE') {
+        const res = revokeSiteInvitation(db, { actorUserId: user.id, invitationId: decodeURIComponent(siteInvDel[1]) });
+        if (!res.error) notifyAuthChange(res);
+        return reply(res.status, res.error ? { error: res.error } : { ok: true });
+      }
+      if (path === '/site/users' && request.method === 'GET') {
+        const res = listSiteUsers(db, { actorUserId: user.id });
+        return reply(res.status, res.error ? { error: res.error } : { users: res.users });
+      }
+      const siteUserToggle = /^\/site\/users\/([^/]+)\/(disable|enable)$/.exec(path);
+      if (siteUserToggle && request.method === 'POST') {
+        const parsed = await readJsonBody(request, 4096);
+        if (!parsed.ok) return reply(parsed.status, { error: parsed.error });
+        const res = setSiteUserDisabled(db, {
+          actorUserId: user.id,
+          targetUserId: decodeURIComponent(siteUserToggle[1]),
+          disabled: siteUserToggle[2] === 'disable',
+        });
+        if (!res.error) {
+          notifyAuthChange(res);
+          // Disabled account's live streams end now; its sessions are
+          // already revoked, so reconnects cannot re-authenticate.
+          if (res.disabled) v5Handler.closeStreams({ userId: res.targetUserId });
+        }
+        return reply(res.status, res.error ? { error: res.error } : { ok: true, user: res.user });
       }
       return reply(404, { error: 'not_found' });
     }
@@ -596,9 +679,9 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       const body = parsed.data || {};
       const now = new Date().toISOString();
       if (typeof body.recoveryCode === 'string' && body.recoveryCode.trim()) {
-        const user = db.prepare('SELECT id, display_name, created_at FROM users WHERE recovery_hash = ?')
+        const user = db.prepare('SELECT id, display_name, created_at, disabled_at FROM users WHERE recovery_hash = ?')
           .get(sha256Hex(body.recoveryCode.trim().toUpperCase()));
-        if (!user) return reply(401, {error: 'invalid_recovery_code'});
+        if (!user || user.disabled_at) return reply(401, {error: 'invalid_recovery_code'});
         const token = randomBytes(32).toString('hex');
         db.prepare('INSERT INTO user_tokens (token_hash, user_id, label, created_at) VALUES (?, ?, ?, ?)')
           .run(sha256Hex(token), user.id, null, now);

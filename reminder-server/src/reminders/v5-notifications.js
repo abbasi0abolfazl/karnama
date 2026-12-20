@@ -71,7 +71,7 @@ function hasTable(db, name) {
 export function queueAssignmentNotifications(db, taskId, actorId, now = Date.now()) {
   if (!hasTable(db, 'notification_outbox')) return [];
   const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
-  if (!task || task.deleted_at || task.status !== 'open'
+  if (!task || task.deleted_at || task.status === 'done'
     || task.assignment_status !== 'pending') return [];
   let recipients = [];
   if (task.assignee_id) {
@@ -199,7 +199,7 @@ async function dispatchReminders(db, sender, now, logger) {
     `SELECT p.user_id AS user_id, p.reminder_at AS reminder_at, p.updated_at AS plan_updated_at,
             t.id AS task_id, t.title AS title
      FROM private_plans p JOIN tasks t ON t.id = p.task_id
-     WHERE p.reminder_at IS NOT NULL AND t.deleted_at IS NULL AND t.status = 'open'`,
+     WHERE p.reminder_at IS NOT NULL AND t.deleted_at IS NULL AND t.status != 'done'`,
   ).all();
   for (const row of tasks) {
     for (const at of reminderOccurrences(row.reminder_at, from, now)) {

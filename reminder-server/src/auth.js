@@ -104,7 +104,11 @@ export function bootstrapOwner(db, { displayName, deviceName = 'مرورگر ا�
     }
     const userId = randomUUID();
     const workspaceId = randomUUID();
-    db.prepare('INSERT INTO users (id, display_name, recovery_hash, created_at) VALUES (?, ?, ?, ?)').run(
+    // The bootstrap user is the site owner (migration 013): the only
+    // account that can invite people to Karnama itself («دعوت به
+    // کارنامه») and disable/enable site accounts. The partial unique
+    // index on users.is_site_owner keeps it to exactly one.
+    db.prepare('INSERT INTO users (id, display_name, recovery_hash, created_at, is_site_owner) VALUES (?, ?, ?, ?, 1)').run(
       userId,
       name,
       hashToken(randomBytes(32).toString('hex')),
@@ -131,7 +135,7 @@ export function bootstrapOwner(db, { displayName, deviceName = 'مرورگر ا�
     return {
       status: 201,
       workspace: { id: workspaceId, name: 'شخصی', kind: 'personal' },
-      user: { id: userId, displayName: name, role: 'owner' },
+      user: { id: userId, displayName: name, role: 'owner', isSiteOwner: true },
       device: { id: cred.deviceId, displayName: String(deviceName || 'مرورگر اصلی').trim() },
       sessionToken: cred.sessionToken,
       csrfToken: cred.csrfToken,
@@ -220,13 +224,16 @@ export function invitationInfo(db, { token }) {
   const now = Date.now();
   const inv = db.prepare(
     `SELECT i.expires_at, i.redeemed_at, i.revoked_at,
-            w.name AS workspace_name, u.display_name AS inviter_name
+            w.name AS workspace_name, u.display_name AS inviter_name,
+            u.disabled_at AS inviter_disabled_at
      FROM workspace_invitations i
      JOIN workspaces w ON w.id = i.workspace_id
      LEFT JOIN users u ON u.id = i.created_by
      WHERE i.token_hash = ?`
   ).get(hashToken(token));
-  if (!inv || inv.revoked_at || inv.redeemed_at || inv.expires_at <= now) {
+  // A disabled inviter's outstanding invitations are dead too (generic
+  // error, same as revoked/expired); re-enabling revives unexpired ones.
+  if (!inv || inv.revoked_at || inv.redeemed_at || inv.expires_at <= now || inv.inviter_disabled_at) {
     return { status: 404, error: 'invalid_or_expired_invitation' };
   }
   return {
@@ -245,9 +252,13 @@ export function redeemInvitation(db, { token, displayName, deviceName = 'مرو�
   db.exec('BEGIN IMMEDIATE');
   try {
     const inv = db.prepare(
-      'SELECT id, workspace_id, expires_at, redeemed_at, revoked_at FROM workspace_invitations WHERE token_hash = ?'
+      `SELECT i.id, i.workspace_id, i.expires_at, i.redeemed_at, i.revoked_at,
+              u.disabled_at AS inviter_disabled_at
+       FROM workspace_invitations i
+       LEFT JOIN users u ON u.id = i.created_by
+       WHERE i.token_hash = ?`
     ).get(tokenHash);
-    if (!inv || inv.revoked_at || inv.redeemed_at || inv.expires_at <= now) {
+    if (!inv || inv.revoked_at || inv.redeemed_at || inv.expires_at <= now || inv.inviter_disabled_at) {
       db.exec('ROLLBACK');
       return { status: 400, error: 'invalid_or_expired_invitation' };
     }
@@ -277,7 +288,7 @@ export function redeemInvitation(db, { token, displayName, deviceName = 'مرو�
     return {
       status: 201,
       notifyUserIds,
-      user: { id: userId, displayName: name, role: 'member', workspaceId: inv.workspace_id },
+      user: { id: userId, displayName: name, role: 'member', workspaceId: inv.workspace_id, isSiteOwner: false },
       device: { id: cred.deviceId, displayName: String(deviceName || 'مرورگر جدید').trim() },
       sessionToken: cred.sessionToken,
       csrfToken: cred.csrfToken,
@@ -307,6 +318,7 @@ export function authenticateSession(db, request) {
            s.expires_at AS expiresAt, s.revoked_at AS sessionRevokedAt,
            d.status AS deviceStatus, d.display_name AS deviceName,
            u.display_name AS displayName,
+           u.is_site_owner AS isSiteOwner, u.disabled_at AS disabledAt,
            wm.workspace_id AS workspaceId, wm.role AS role, wm.status AS memberStatus
     FROM auth_sessions s
     JOIN devices d ON d.id = s.device_id
@@ -322,7 +334,9 @@ export function authenticateSession(db, request) {
     LIMIT 1
   `).get(hashToken(token));
   if (!row) return null;
-  if (row.sessionRevokedAt || row.expiresAt <= now || row.deviceStatus !== 'active' || row.memberStatus !== 'active') {
+  // Disabled accounts never authenticate, even if a session row somehow
+  // escaped the revocation sweep in setSiteUserDisabled().
+  if (row.sessionRevokedAt || row.expiresAt <= now || row.deviceStatus !== 'active' || row.memberStatus !== 'active' || row.disabledAt) {
     return null;
   }
   // Sliding renewal: once past half of SESSION_TTL, extend the expiry by a
@@ -344,6 +358,7 @@ export function authenticateSession(db, request) {
   const csrfToken = sessionCsrfToken(token);
   return {
     ...row,
+    isSiteOwner: Boolean(row.isSiteOwner),
     expiresAt,
     viaCookie,
     csrfToken,
@@ -380,6 +395,11 @@ export function normalizePairingCode(code) {
 }
 
 export function createPairingRequest(db, { userId, authorizingDeviceId, deviceName = 'دستگاه جدید' }) {
+  // Defense in depth: a disabled account has no live session to reach
+  // this with, but never issue a code for one.
+  const account = db.prepare('SELECT disabled_at FROM users WHERE id = ?').get(userId);
+  if (!account) return { status: 404, error: 'user_not_found' };
+  if (account.disabled_at) return { status: 403, error: 'account_disabled' };
   const now = Date.now();
   const id = randomUUID();
   const bytes = randomBytes(PAIRING_CODE_LENGTH);
@@ -488,9 +508,9 @@ export function authorizeAndRedeemPairing(db, { code, deviceName = 'دستگاه
   db.exec('BEGIN IMMEDIATE');
   try {
     const req = db.prepare(
-      `SELECT p.id, p.user_id, p.expires_at, p.redeemed_at FROM device_pairing_requests p JOIN devices d ON d.id=p.authorized_device_id AND d.user_id=p.user_id AND d.status='active' JOIN workspace_memberships m ON m.user_id=p.user_id AND m.status='active' WHERE p.code_hash = ? AND p.authorized_at IS NOT NULL`
+      `SELECT p.id, p.user_id, p.expires_at, p.redeemed_at, u.disabled_at AS account_disabled_at FROM device_pairing_requests p JOIN devices d ON d.id=p.authorized_device_id AND d.user_id=p.user_id AND d.status='active' JOIN workspace_memberships m ON m.user_id=p.user_id AND m.status='active' JOIN users u ON u.id=p.user_id WHERE p.code_hash = ? AND p.authorized_at IS NOT NULL`
     ).get(codeHash);
-    if (!req || req.redeemed_at || req.expires_at <= now) {
+    if (!req || req.redeemed_at || req.expires_at <= now || req.account_disabled_at) {
       db.exec('ROLLBACK');
       return { status: 400, error: 'invalid_or_expired_pairing', accountUserId: req?.user_id || null };
     }
@@ -666,6 +686,9 @@ export function normalizeRecoveryCode(code) {
 }
 
 export function generateRecoveryCode(db, { userId }) {
+  const account = db.prepare('SELECT disabled_at FROM users WHERE id = ?').get(userId);
+  if (!account) return { status: 404, error: 'user_not_found' };
+  if (account.disabled_at) return { status: 403, error: 'account_disabled' };
   const bytes = randomBytes(RECOVERY_CODE_LENGTH);
   let raw = '';
   // 256 is a multiple of 32, so masking is unbiased.
@@ -687,10 +710,14 @@ export function redeemRecoveryCode(db, { code, deviceName = 'دستگاه باز
   db.exec('BEGIN IMMEDIATE');
   try {
     const user = normalized.length === RECOVERY_CODE_LENGTH
-      ? db.prepare('SELECT id, display_name FROM users WHERE recovery_code_hash = ?')
+      ? db.prepare('SELECT id, display_name, disabled_at, is_site_owner FROM users WHERE recovery_code_hash = ?')
           .get(hashToken(normalized))
       : null;
-    if (!user) {
+    // Disabled accounts get the same generic error as a wrong code:
+    // unauthenticated callers must not learn an account exists or that
+    // it was disabled. The code itself is NOT invalidated by disabling,
+    // so it works again after re-enable.
+    if (!user || user.disabled_at) {
       db.exec('ROLLBACK');
       // Generic error: never reveal whether a code/user exists.
       return { status: 400, error: 'invalid_recovery_code' };
@@ -735,7 +762,7 @@ export function redeemRecoveryCode(db, { code, deviceName = 'دستگاه باز
     return {
       status: 201,
       notifyUserIds: [user.id],
-      user: { id: user.id, displayName: user.display_name, role: primary.role, workspaceId: primary.workspace_id },
+      user: { id: user.id, displayName: user.display_name, role: primary.role, workspaceId: primary.workspace_id, isSiteOwner: Boolean(user.is_site_owner) },
       device: { id: cred.deviceId, displayName: name },
       sessionToken: cred.sessionToken,
       csrfToken: cred.csrfToken,
@@ -929,6 +956,281 @@ export function removeWorkspaceMember(db, { workspaceId, actorUserId, targetUser
     bumpSyncVersions(db, notifyUserIds, now);
     db.exec('COMMIT');
     return { status: 200, ok: true, notifyUserIds, removedUserId: targetUserId };
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Site invitation («دعوت به کارنامه») + site account management
+//
+// The site owner is the bootstrap user (users.is_site_owner, migration
+// 013; exactly one, enforced by a partial unique index). Only the site
+// owner can create/list/revoke site invitations and list/disable/enable
+// site accounts; everyone else gets 403 site_owner_required.
+//
+// A site invitation mirrors a workspace invitation (hashed token,
+// single-use, expiry, revoke, fragment link #join=TOKEN) but redeeming
+// it creates an isolated account: its own personal workspace (no
+// default projects) and NO membership in any of the owner's or anyone
+// else's workspaces. Isolation is the existing workspace authz — the
+// new account simply has no access rows for other people's workspaces.
+//
+// Quotas: active site invitations are capped at 20, like workspace
+// invitations. Per-user entity/sync quotas (tasks, workspaces, storage)
+// are deliberately deferred — see docs/architecture/
+// authorization-matrix.md — because capping them safely needs product
+// limits that do not exist yet and must not break current behavior.
+// ---------------------------------------------------------------------------
+
+const SITE_INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_ACTIVE_SITE_INVITATIONS = 20;
+
+export function isSiteOwner(db, userId) {
+  if (!userId) return false;
+  const row = db.prepare('SELECT is_site_owner, disabled_at FROM users WHERE id = ?').get(userId);
+  return Boolean(row && row.is_site_owner && !row.disabled_at);
+}
+
+export function createSiteInvitation(db, { actorUserId }) {
+  if (!isSiteOwner(db, actorUserId)) return { status: 403, error: 'site_owner_required' };
+  const now = Date.now();
+  const active = db.prepare(
+    'SELECT COUNT(*) AS n FROM site_invitations WHERE revoked_at IS NULL AND redeemed_at IS NULL AND expires_at > ?'
+  ).get(now).n;
+  if (active >= MAX_ACTIVE_SITE_INVITATIONS) {
+    return { status: 429, error: 'too_many_active_invitations' };
+  }
+  const id = randomUUID();
+  const token = randomBytes(24).toString('hex');
+  const expiresAt = now + SITE_INVITE_TTL_MS;
+  db.prepare(
+    'INSERT INTO site_invitations (id, token_hash, created_by, expires_at, created_at) VALUES (?, ?, ?, ?, ?)'
+  ).run(id, hashToken(token), actorUserId, expiresAt, now);
+  audit(db, { actorUserId, eventType: 'site_invitation_created', targetId: id, now });
+  bumpSyncVersions(db, [actorUserId], now);
+  return {
+    status: 201,
+    invitation: { id, expiresAt, createdAt: now },
+    token,
+    notifyUserIds: [actorUserId],
+  };
+}
+
+export function listSiteInvitations(db, { actorUserId }) {
+  if (!isSiteOwner(db, actorUserId)) return { status: 403, error: 'site_owner_required' };
+  const now = Date.now();
+  const invitations = db.prepare(
+    `SELECT id, created_at AS createdAt, expires_at AS expiresAt,
+            redeemed_at AS redeemedAt, revoked_at AS revokedAt
+     FROM site_invitations
+     WHERE revoked_at IS NULL AND redeemed_at IS NULL AND expires_at > ?
+     ORDER BY created_at DESC`
+  ).all(now).map(r => ({ ...r, status: 'active' }));
+  return { status: 200, invitations };
+}
+
+export function revokeSiteInvitation(db, { actorUserId, invitationId }) {
+  if (!isSiteOwner(db, actorUserId)) return { status: 403, error: 'site_owner_required' };
+  const now = Date.now();
+  const info = db.prepare(
+    'UPDATE site_invitations SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL AND redeemed_at IS NULL'
+  ).run(now, invitationId);
+  if (info.changes === 0) return { status: 404, error: 'invitation_not_found' };
+  audit(db, { actorUserId, eventType: 'site_invitation_revoked', targetId: invitationId, now });
+  bumpSyncVersions(db, [actorUserId], now);
+  return { status: 200, ok: true, notifyUserIds: [actorUserId] };
+}
+
+export function siteInvitationInfo(db, { token }) {
+  // Possession of the token is the credential; reveals only the site
+  // name and who invited them. Never consumes the invitation, and an
+  // unknown/revoked/redeemed/expired token is indistinguishable.
+  const now = Date.now();
+  const inv = db.prepare(
+    `SELECT i.expires_at, i.redeemed_at, i.revoked_at,
+            u.display_name AS inviter_name, u.is_site_owner, u.disabled_at
+     FROM site_invitations i
+     LEFT JOIN users u ON u.id = i.created_by
+     WHERE i.token_hash = ?`
+  ).get(hashToken(token));
+  if (!inv || inv.revoked_at || inv.redeemed_at || inv.expires_at <= now
+    || !inv.is_site_owner || inv.disabled_at) {
+    return { status: 404, error: 'invalid_or_expired_invitation' };
+  }
+  return {
+    status: 200,
+    siteName: 'کارنامه',
+    inviterName: inv.inviter_name || null,
+    expiresAt: inv.expires_at,
+  };
+}
+
+export function redeemSiteInvitation(db, { token, displayName, deviceName = 'مرورگر جدید' }) {
+  const name = String(displayName || '').trim();
+  if (!name) return { status: 400, error: 'display_name_required' };
+  if (name.length > 60) return { status: 400, error: 'invalid_display_name' };
+  const tokenHash = hashToken(token);
+  const now = Date.now();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const inv = db.prepare(
+      `SELECT i.id, i.created_by, i.expires_at, i.redeemed_at, i.revoked_at,
+              u.is_site_owner, u.disabled_at
+       FROM site_invitations i
+       LEFT JOIN users u ON u.id = i.created_by
+       WHERE i.token_hash = ?`
+    ).get(tokenHash);
+    if (!inv || inv.revoked_at || inv.redeemed_at || inv.expires_at <= now
+      || !inv.is_site_owner || inv.disabled_at) {
+      db.exec('ROLLBACK');
+      return { status: 400, error: 'invalid_or_expired_invitation' };
+    }
+    const userId = randomUUID();
+    const workspaceId = randomUUID();
+    db.prepare('INSERT INTO users (id, display_name, recovery_hash, created_at) VALUES (?, ?, ?, ?)').run(
+      userId,
+      name,
+      hashToken(randomBytes(32).toString('hex')),
+      now
+    );
+    const upd = db.prepare(
+      'UPDATE site_invitations SET redeemed_at = ?, redeemed_by = ? WHERE id = ? AND redeemed_at IS NULL AND revoked_at IS NULL AND expires_at > ?'
+    ).run(now, userId, inv.id, now);
+    if (upd.changes === 0) {
+      db.exec('ROLLBACK');
+      return { status: 409, error: 'invitation_already_redeemed' };
+    }
+    // Own personal workspace only — no default projects and NO shared
+    // membership, exactly like bootstrap but without site ownership.
+    // The owner membership row is what authenticateSession() joins on.
+    db.prepare('INSERT INTO workspaces (id, name, owner_user_id, bootstrap_completed, created_at, kind, color) VALUES (?, ?, ?, 0, ?, ?, ?)').run(
+      workspaceId,
+      'شخصی',
+      userId,
+      now,
+      'personal',
+      '#C6F16D'
+    );
+    db.prepare(
+      'INSERT INTO workspace_memberships (workspace_id, user_id, role, status, joined_at) VALUES (?, ?, ?, ?, ?)'
+    ).run(workspaceId, userId, 'owner', 'active', now);
+    const cred = createDeviceAndSession(db, { userId, deviceName: String(deviceName || 'مرورگر جدید').trim(), now });
+    audit(db, { workspaceId, actorUserId: userId, eventType: 'site_invitation_redeemed', targetId: inv.id, now });
+    // The site owner's settings list learns about the new account live.
+    const notifyUserIds = [...new Set([userId, inv.created_by])];
+    bumpSyncVersions(db, notifyUserIds, now);
+    db.exec('COMMIT');
+    return {
+      status: 201,
+      notifyUserIds,
+      workspace: { id: workspaceId, name: 'شخصی', kind: 'personal' },
+      user: { id: userId, displayName: name, role: 'owner', workspaceId, isSiteOwner: false },
+      device: { id: cred.deviceId, displayName: String(deviceName || 'مرورگر جدید').trim() },
+      sessionToken: cred.sessionToken,
+      csrfToken: cred.csrfToken,
+      expiresAt: cred.expiresAt,
+    };
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+}
+
+// users.created_at is TEXT-affinity: bootstrap/invite rows hold epoch-ms
+// digit strings (node:sqlite binds JS numbers as REAL, so they land as
+// e.g. '1797765565168.0'), legacy rows hold ISO strings. Normalize both
+// to epoch ms.
+function joinedAtMs(value) {
+  if (typeof value === 'number') return Math.round(value);
+  const s = String(value ?? '');
+  if (/^\d+(\.\d+)?$/.test(s)) return Math.round(Number(s));
+  const t = Date.parse(s);
+  return Number.isNaN(t) ? null : t;
+}
+
+export function listSiteUsers(db, { actorUserId }) {
+  if (!isSiteOwner(db, actorUserId)) return { status: 403, error: 'site_owner_required' };
+  const rows = db.prepare(
+    `SELECT u.id, u.display_name AS displayName, u.created_at AS createdAt,
+            u.is_site_owner AS isSiteOwner, u.disabled_at AS disabledAt,
+            (SELECT COUNT(*) FROM (
+               SELECT id FROM workspaces WHERE owner_user_id = u.id
+               UNION
+               SELECT workspace_id FROM workspace_memberships
+               WHERE user_id = u.id AND status = 'active'
+             )) AS workspaceCount
+     FROM users u
+     ORDER BY u.is_site_owner DESC, u.rowid ASC`
+  ).all();
+  return {
+    status: 200,
+    users: rows.map(r => ({
+      id: r.id,
+      displayName: r.displayName,
+      joinedAt: joinedAtMs(r.createdAt),
+      workspaceCount: r.workspaceCount,
+      isSiteOwner: Boolean(r.isSiteOwner),
+      disabledAt: r.disabledAt ?? null,
+      status: r.disabledAt ? 'disabled' : 'active',
+    })),
+  };
+}
+
+export function setSiteUserDisabled(db, { actorUserId, targetUserId, disabled }) {
+  if (!isSiteOwner(db, actorUserId)) return { status: 403, error: 'site_owner_required' };
+  const target = db.prepare(
+    'SELECT id, display_name, is_site_owner, disabled_at FROM users WHERE id = ?'
+  ).get(targetUserId);
+  if (!target) return { status: 404, error: 'user_not_found' };
+  // The site owner can never be disabled (including by themselves):
+  // that would lock the only account that can undo it.
+  if (disabled && target.is_site_owner) {
+    return { status: 400, error: 'cannot_disable_site_owner' };
+  }
+  const now = Date.now();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (disabled) {
+      // Sessions/devices die immediately and every way back in is
+      // blocked (authenticateSession, pairing, recovery, invitations
+      // this user created). Memberships, tasks and the recovery code
+      // are retained untouched, so re-enabling restores the account
+      // as-is; the user then logs in again via their recovery code
+      // (old sessions/devices stay revoked, pairing codes are gone).
+      db.prepare('UPDATE users SET disabled_at = ? WHERE id = ? AND disabled_at IS NULL')
+        .run(now, targetUserId);
+      db.prepare('UPDATE devices SET status = ?, revoked_at = ? WHERE user_id = ?')
+        .run('revoked', now, targetUserId);
+      db.prepare('UPDATE auth_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL')
+        .run(now, targetUserId);
+      db.prepare('DELETE FROM device_pairing_requests WHERE user_id = ? AND redeemed_at IS NULL')
+        .run(targetUserId);
+      db.prepare('DELETE FROM push_devices WHERE user_id = ?').run(targetUserId);
+      db.prepare('DELETE FROM calendar_oauth_states WHERE user_id = ?').run(targetUserId);
+      db.prepare('DELETE FROM user_tokens WHERE user_id = ?').run(targetUserId);
+      audit(db, { actorUserId, eventType: 'site_user_disabled', targetId: targetUserId, now });
+    } else {
+      db.prepare('UPDATE users SET disabled_at = NULL WHERE id = ?').run(targetUserId);
+      audit(db, { actorUserId, eventType: 'site_user_enabled', targetId: targetUserId, now });
+    }
+    const notifyUserIds = [...new Set([actorUserId, targetUserId])];
+    bumpSyncVersions(db, notifyUserIds, now);
+    db.exec('COMMIT');
+    return {
+      status: 200,
+      ok: true,
+      notifyUserIds,
+      targetUserId,
+      disabled: Boolean(disabled),
+      user: {
+        id: target.id,
+        displayName: target.display_name,
+        isSiteOwner: Boolean(target.is_site_owner),
+        status: disabled ? 'disabled' : 'active',
+      },
+    };
   } catch (err) {
     try { db.exec('ROLLBACK'); } catch {}
     throw err;
