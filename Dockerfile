@@ -3,7 +3,8 @@
 # LTS patch tag, get its digest from Docker Hub
 # (https://hub.docker.com/v2/repositories/library/node/tags/<tag> -> "digest"),
 # update both parts below, rebuild, and verify /ready + tests before deploy.
-FROM node:24.24.0-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
+ARG BASE_REGISTRY=docker.arvancloud.ir/library
+FROM ${BASE_REGISTRY}/node:24.24.0-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 WORKDIR /app/reminder-server
 COPY reminder-server/package.json reminder-server/package-lock.json ./
 RUN npm ci --omit=dev
