@@ -21,6 +21,11 @@ function sectionRenderer(currentUser, siteAdmin) {
     esc: s => String(s ?? '').replace(/[&<>"']/g,
       c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c])),
     faNum: n => String(n).replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[d]),
+    ic: () => '<svg></svg>',
+    DB: {workspaces: []},
+    NOTIF: {status: 'permission'}, GCAL: {status: 'disconnected', busy: false},
+    DEVICES: {list: null},
+    ui: {settingsSection: null, settingsQuery: ''},
   });
   vm.runInContext(source.slice(start, end)
     + '\nglobalThis.__render = {accountRoleLabel, siteAdminSectionHTML};', ctx);
@@ -93,8 +98,9 @@ test('site admin wiring: endpoints, refresh-on-settings, session reset', () => {
   assert.match(source, /case 'site-invite-create':createSiteInvite\(\);break;/);
   assert.match(source, /case 'site-user-disable':toggleSiteUser\(id,true/);
   assert.match(source, /case 'site-user-enable':toggleSiteUser\(id,false/);
-  // Settings view appends the section after the main card.
-  assert.match(source, /<\/div>'\+siteAdminSectionHTML\(\);\n\}/);
+  // Owner section is one of the settings sections (site owner only).
+  assert.match(source, /owner:siteAdminSectionHTML/);
+  assert.match(source, /s\.id!=='owner'\|\|CURRENT_USER\?\.isSiteOwner/);
 });
 
 test('join landing: #join= fragment, name-only form, info + redeem endpoints', () => {
@@ -119,6 +125,6 @@ test('join landing: #join= fragment, name-only form, info + redeem endpoints', (
 });
 
 test('service worker: cache bumped and /site/ treated as API', () => {
-  assert.match(sw, /karnama-v132-private/);
+  assert.match(sw, /karnama-v133-private/);
   assert.match(sw, /p\.startsWith\('\/site\/'\)/);
 });

@@ -41,6 +41,7 @@ const P={
  key:'<circle cx="8" cy="15.5" r="4.5"/><path d="M11.3 12.2L20 3.5M16.5 7l3 3M13.8 9.7l2.4 2.4"/>',
  eyeOff:'<path d="M2.5 12S6 5.5 12 5.5c1.9 0 3.6.5 5.1 1.3M21.5 12S18 18.5 12 18.5c-1.7 0-3.3-.4-4.7-1.1"/><path d="M9.6 9.8a3 3 0 0 0 4.4 4M4 4l16 16"/>',
  flag:'<path d="M5 21V4"/><path d="M5 4h12l-2.5 4L17 12H5"/>',
+ data:'<ellipse cx="12" cy="5.5" rx="7.5" ry="2.8"/><path d="M4.5 5.5v13c0 1.6 3.4 2.8 7.5 2.8s7.5-1.2 7.5-2.8v-13"/><path d="M4.5 12c0 1.6 3.4 2.8 7.5 2.8s7.5-1.2 7.5-2.8"/>',
  archive:'<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/>'
 };
 const ic=(n,cls)=>'<svg class="ic '+(cls||'')+'" viewBox="0 0 24 24" aria-hidden="true">'+P[n]+'</svg>';
@@ -740,7 +741,8 @@ const ui={
   detailId:null,
   taskId:null, prevView:'today', detailTab:'reports',
   closeWarnTaskId:null, editingSubtaskId:null,
-  reportDraft:'', subtaskDraft:''
+  reportDraft:'', subtaskDraft:'',
+  settingsSection:null, settingsQuery:''
 };
 /* Notification settings state (see production section for the logic):
    loading | unsupported | unconfigured | denied | permission | enabled | error */
@@ -751,6 +753,8 @@ const GCAL={status:'loading',busy:false,stale:true,email:null,lastSyncAt:null,la
 /* Site-owner admin («دعوت به کارنامه»): only ever populated for the site
    owner; regular accounts never see the section or call the endpoints. */
 const SITE_ADMIN={invitations:null,users:null,loading:false,failed:false,stale:true};
+/* Connected devices for the settings section (inline list + nav chip). */
+const DEVICES={list:null,loading:false,failed:false,stale:true};
 const personalWs=()=>DB.workspaces.find(w=>!w.shared)||DB.workspaces[0];
 const personalWsId=()=>personalWs()?.id||'personal';
 const wsById=id=>DB.workspaces.find(w=>w.id===id)||personalWs();
@@ -1621,61 +1625,308 @@ function accountRoleLabel(){
   if(!CURRENT_USER)return 'وارد نشده‌اید';
   return CURRENT_USER.displayName+(CURRENT_USER.isSiteOwner?' · مالک سایت':CURRENT_USER.role==='owner'?' · مالک':' · عضو');
 }
+/* ================= settings (sectioned redesign) =================
+   Seven sections with status chips; mobile shows the section list
+   (account card on top) and opens each section as its own page with a
+   back button, desktop shows a settings side-nav + content pane.
+   Search indexes every settings row and names its section above each
+   hit. Sensitive actions live in a «ناحیهٔ حساس» at the bottom of
+   their own section. All flows keep their real endpoints. */
+function settingsChipFor(id){
+  switch(id){
+    case 'account':
+      if(!CURRENT_USER)return null;
+      return {t:CURRENT_USER.isSiteOwner?'مالک سایت':CURRENT_USER.role==='owner'?'مالک':'عضو',
+        c:CURRENT_USER.isSiteOwner?'on':''};
+    case 'notif':
+      if(NOTIF.status==='enabled')return {t:'اعلان فعال',c:'on'};
+      if(NOTIF.status==='permission')return {t:'اعلان خاموش',c:''};
+      if(NOTIF.status==='loading')return {t:'در حال بررسی…',c:''};
+      return {t:'نیازمند توجه',c:'warn'};
+    case 'devices':
+      return DEVICES.list?{t:faNum(DEVICES.list.length)+' دستگاه',c:''}:null;
+    case 'data':
+      return {t:'JSON',c:''};
+    case 'google':
+      if(GCAL.status==='connected')return {t:'متصل',c:'on'};
+      if(GCAL.status==='unconfigured')return {t:'تنظیم نشده',c:'warn'};
+      if(GCAL.status==='loading')return {t:'در حال بررسی…',c:''};
+      if(GCAL.status==='error')return {t:'نیازمند توجه',c:'warn'};
+      return {t:'متصل نیست',c:''};
+    case 'owner':
+      return SITE_ADMIN.users?{t:faNum(SITE_ADMIN.users.length)+' کاربر',c:''}:{t:'مالک سایت',c:'on'};
+    case 'help':
+      return {t:'۵ میانبر',c:''};
+  }
+  return null;
+}
+function settingsSections(){
+  const all=[
+    {id:'account',icon:'shield',title:'حساب و امنیت',sub:'مشخصات حساب، کد بازیابی، خروج',group:'شما'},
+    {id:'notif',icon:'bell',title:'اعلان‌ها',sub:'اعلان روی این دستگاه و آزمایش آن',group:'شما'},
+    {id:'devices',icon:'phone',title:'دستگاه‌ها و دعوت',sub:'دستگاه‌های جفت‌شده، جفت‌سازی تازه، دعوت عضو',group:'شما'},
+    {id:'data',icon:'data',title:'داده‌ها',sub:'برون‌بری، وارد کردن، سطل بازیابی',group:'برنامه'},
+    {id:'google',icon:'cal',title:'تقویم گوگل',sub:'اختیاری — بلوک‌های زمانی در تقویم گوگل',group:'برنامه'},
+    {id:'help',icon:'key',title:'راهنما',sub:'میانبرهای کیبورد دسکتاپ',group:'برنامه'},
+    {id:'owner',icon:'users',title:'دعوت و کاربران',sub:'فقط مالک سایت — دعوت به کارنامه و حساب‌ها',group:'مالک سایت'}
+  ];
+  return all.filter(s=>s.id!=='owner'||CURRENT_USER?.isSiteOwner);
+}
+const settingsSectionById=id=>settingsSections().find(s=>s.id===id)||null;
+/* Search index: every settings row, with its section. */
+const SETTINGS_INDEX=[
+  ['account','حساب کاربری','نام و نقش حساب شما','نام نقش پروفایل'],
+  ['account','کد بازیابی حساب','برای وقتی همهٔ دستگاه‌ها را از دست بدهید؛ فقط یک بار نشان داده می‌شود','ریکاوری recovery گم دستگاه'],
+  ['account','خروج از حساب','در ناحیهٔ حساس حساب و امنیت','لاگ اوت sign out'],
+  ['notif','اعلان روی این دستگاه','فعال‌سازی یا غیرفعال کردن اعلان مرورگر همین دستگاه','نوتیفیکیشن push یادآوری'],
+  ['notif','ارسال اعلان آزمایشی','برای مطمئن شدن از رسیدن اعلان','تست آزمایش'],
+  ['devices','دستگاه‌های متصل','دستگاه‌های جفت‌شدهٔ حساب شما','موبایل لپ تاپ سشن نشست'],
+  ['devices','جفت‌سازی دستگاه جدید','با کد جفت‌سازی یا QR، بدون رمز','qr کد ورود دستگاه تازه'],
+  ['devices','دعوت عضو به فضای مشترک','لینک دعوت برای فضای کاری مشترک','عضو تیم اشتراک لینک'],
+  ['devices','لغو دسترسی دستگاه','در ناحیهٔ حساس دستگاه‌ها و دعوت','حذف دستگاه قطع دسترسی'],
+  ['data','برون‌بری داده‌ها','دانلود JSON کامل، با تاریخچهٔ کامل عادت‌ها','اکسپورت export پشتیبان بکاپ دانلود json'],
+  ['data','وارد کردن داده‌ها (ادغام)','ادغام JSON؛ چیزی حذف یا بازنویسی نمی‌شود','ایمپورت import بازیابی فایل json'],
+  ['data','سطل بازیابی','حذف‌شده‌ها تا ۳۰ روز قابل برگشت‌اند','حذف شده trash برگرداندن'],
+  ['google','اتصال به گوگل','اختیاری؛ ورود با گوگل هیچ‌وقت اجباری نیست','google تقویم اتصال'],
+  ['google','همگام‌سازی اکنون','فرستادن بلوک‌های زمانی به تقویم اختصاصی گوگل','سینک sync همگام'],
+  ['google','قطع اتصال گوگل','در ناحیهٔ حساس تقویم گوگل','google قطع حذف اتصال'],
+  ['owner','دعوت به کارنامه','لینک یک‌بارمصرف هفت‌روزه برای حساب مستقل','دعوت سایت لینک کاربر تازه مالک'],
+  ['owner','دعوت‌های فعال','تاریخ ساخت و انقضا، و لغو دعوت','لینک فعال انقضا لغو'],
+  ['owner','کاربران کارنامه','فهرست حساب‌ها، وضعیت و فعال کردن حساب','کاربر حساب ها مدیریت'],
+  ['owner','غیرفعال کردن حساب','در ناحیهٔ حساس دعوت و کاربران','مسدود بستن حساب'],
+  ['help','میانبرهای کیبورد','کار جدید، جست‌وجو، نماها، راهنما و بستن','کیبورد شورتکات کلید n']
+];
+const settingsNorm=s=>String(s).toLowerCase()
+  .replace(/[يى]/g,'ی').replace(/ك/g,'ک').replace(/ة/g,'ه')
+  .replace(/[‌‏‎]/g,' ').replace(/[ً-ٰٟ]/g,'')
+  .replace(/\s+/g,' ').trim();
+function settingsSearchHits(query){
+  const q=settingsNorm(query);
+  if(!q)return [];
+  const visible=new Set(settingsSections().map(s=>s.id));
+  return SETTINGS_INDEX.filter(r=>visible.has(r[0])&&
+    settingsNorm((settingsSectionById(r[0])?.title||'')+' '+r[1]+' '+r[2]+' '+r[3]).includes(q));
+}
+const setChipHTML=id=>{
+  const chip=settingsChipFor(id);
+  return chip?'<span class="set-chip'+(chip.c?' '+chip.c:'')+'" data-set-chip="'+id+'">'+esc(chip.t)+'</span>':'';
+};
+/* Keep nav chips (and the Google danger zone) in sync when async status
+   refreshes land without a full render. */
+function syncSettingsChips(){
+  document.querySelectorAll('[data-set-chip]').forEach(el=>{
+    const chip=settingsChipFor(el.dataset.setChip);
+    if(!chip)return;
+    el.textContent=chip.t;
+    el.className='set-chip'+(chip.c?' '+chip.c:'');
+  });
+  const danger=document.getElementById('gcalDanger');
+  if(danger)danger.hidden=GCAL.status!=='connected';
+}
+const setRow=(title,desc,control,stack)=>
+  '<div class="set-row'+(stack?' stack':'')+'"><div class="grow"><b>'+title+'</b>'+
+  (desc?'<div class="small muted">'+desc+'</div>':'')+'</div>'+(control||'')+'</div>';
+const setCard=(title,inner)=>'<div class="card set-card">'+(title?'<h3 class="set-card-title">'+title+'</h3>':'')+inner+'</div>';
+const dangerZoneHTML=inner=>'<div class="danger-zone"><h3>'+ic('alert','sm')+'ناحیهٔ حساس</h3>'+inner+'</div>';
+function accountSummary(){
+  const shared=DB.workspaces.filter(w=>w.shared).length;
+  const role=CURRENT_USER?.isSiteOwner?'مالک سایت':CURRENT_USER?.role==='owner'?'مالک':'عضو';
+  return role+' · حساب شخصی'+(shared?' و '+faNum(shared)+' فضای مشترک':'');
+}
+function settingsAccountCardHTML(){
+  const name=CURRENT_USER?.displayName||'حساب کاربری';
+  const initial=[...name.trim()][0]||'ک';
+  return '<button type="button" class="set-account-card'+((!ui.settingsSection||ui.settingsSection==='account')&&!ui.settingsQuery?' active':'')+'" data-action="settings-go" data-id="account">'+
+    '<span class="avatar" aria-hidden="true">'+esc(initial)+'</span>'+
+    '<span class="grow"><b>'+esc(name)+'</b><span class="small muted">'+esc(accountSummary())+' · حساب و امنیت</span></span>'+
+    '<span class="set-chev" aria-hidden="true">'+ic('chevL','sm')+'</span></button>';
+}
+function settingsNavHTML(){
+  let lastGroup=null,html='';
+  settingsSections().forEach(s=>{
+    if(s.group!==lastGroup){html+='<div class="set-group-label">'+esc(s.group)+'</div>';lastGroup=s.group;}
+    const active=(ui.settingsSection===s.id||(!ui.settingsSection&&s.id==='account'))&&!ui.settingsQuery;
+    html+='<button type="button" class="set-nav-item'+(active?' active':'')+'" data-action="settings-go" data-id="'+s.id+'"'+
+      (active?' aria-current="page"':'')+'>'+
+      '<span class="set-sec-ic" aria-hidden="true">'+ic(s.icon)+'</span>'+
+      '<span class="grow"><span class="set-nav-title"><b>'+esc(s.title)+'</b>'+setChipHTML(s.id)+'</span>'+
+      '<span class="small muted">'+esc(s.sub)+'</span></span>'+
+      '<span class="set-chev" aria-hidden="true">'+ic('chevL','sm')+'</span></button>';
+  });
+  return '<nav class="set-nav" aria-label="بخش‌های تنظیمات">'+settingsAccountCardHTML()+html+'</nav>';
+}
+function settingsSectionHeadHTML(s){
+  return '<div class="set-pane-head">'+
+    '<button type="button" class="btn ghost sm set-back" data-action="settings-back">'+ic('chevR','sm')+'تنظیمات</button>'+
+    '<span class="set-sec-ic" aria-hidden="true">'+ic(s.icon)+'</span>'+
+    '<span class="grow"><h2>'+esc(s.title)+'</h2><span class="small muted">'+esc(s.sub)+'</span></span>'+
+    setChipHTML(s.id)+'</div>';
+}
+function settingsSearchHTML(){
+  const hits=settingsSearchHits(ui.settingsQuery);
+  if(!hits.length){
+    return '<div class="card set-card set-no-hits"><b>چیزی پیدا نشد</b>'+
+      '<span class="small muted">برای «'+esc(ui.settingsQuery.trim())+'» در تنظیمات موردی نیست. یک کلمهٔ کوتاه‌تر امتحان کنید.</span></div>';
+  }
+  return '<p class="small muted set-hits-count">'+faNum(hits.length)+' مورد در تنظیمات</p>'+
+    '<div class="card set-card set-hits">'+hits.map(r=>{
+      const sec=settingsSectionById(r[0]);
+      return '<button type="button" class="set-hit" data-action="settings-go" data-id="'+r[0]+'">'+
+        '<span class="grow"><span class="set-hit-where">'+esc(sec?sec.title:'')+'</span>'+
+        '<b>'+esc(r[1])+'</b><span class="small muted">'+esc(r[2])+'</span></span>'+
+        '<span class="set-chev" aria-hidden="true">'+ic('chevL','sm')+'</span></button>';
+    }).join('')+'</div>';
+}
+function settingsAccountHTML(){
+  const name=CURRENT_USER?.displayName||'حساب کاربری';
+  const initial=[...name.trim()][0]||'ک';
+  return setCard('', '<div class="set-row"><span class="avatar" aria-hidden="true">'+esc(initial)+'</span>'+
+      '<div class="grow"><b>'+esc(name)+'</b><div class="small muted" id="accountInfo">'+esc(accountSummary())+'</div></div>'+
+      setChipHTML('account')+'</div>')+
+    setCard('بازیابی', setRow('کد بازیابی حساب',
+      'اگر همهٔ دستگاه‌های جفت‌شده را از دست بدهید، این کد تنها راه برگشت به حساب است. کد تازه، کد قبلی را باطل می‌کند و فقط یک بار نمایش داده می‌شود.',
+      '<div class="set-actions"><button type="button" class="btn primary" data-action="recovery-generate">'+ic('lock','sm')+'ساخت کد بازیابی</button></div>',true))+
+    dangerZoneHTML(setRow('خروج از حساب',
+      'فقط از این دستگاه خارج می‌شوید؛ دستگاه‌های دیگر جفت‌شده می‌مانند.',
+      '<button type="button" class="btn danger-ghost" data-action="logout">خروج</button>'));
+}
+function settingsNotifHTML(){
+  return setCard('', '<div class="set-row" id="notifRow">'+notifRowInnerHTML()+'</div>');
+}
+function settingsDevicesHTML(){
+  let list;
+  if(DEVICES.failed){
+    list=setRow('دریافت دستگاه‌ها ناموفق بود','اتصال را بررسی کنید و دوباره تلاش کنید.',
+      '<button type="button" class="btn ghost" data-action="devices-refresh">تلاش دوباره</button>');
+  }else if(!DEVICES.list){
+    list='<p class="small muted set-loading">در حال دریافت دستگاه‌ها…</p>';
+  }else if(!DEVICES.list.length){
+    list='<p class="small muted set-loading">دستگاهی ثبت نشده است.</p>';
+  }else{
+    list=DEVICES.list.map(d=>'<div class="set-row"><div class="grow"><b>'+esc(d.displayName)+'</b>'+
+      '<div class="small muted">'+esc(d.status)+'</div></div>'+
+      (d.isCurrent?'<span class="set-chip on">این دستگاه</span>':'<span class="set-chip">متصل</span>')+'</div>').join('');
+  }
+  const shared=DB.workspaces.filter(w=>w.shared);
+  const inviteRow=shared.length
+    ? setRow('دعوت عضو به فضای مشترک',
+        'لینک دعوت برای فضای کاری «'+esc(shared[0].name)+'»؛ دعوت‌شده فقط نامش را می‌دهد و وارد همان فضا می‌شود.',
+        '<div class="set-actions"><button type="button" class="btn ghost" data-action="invite">ساخت لینک دعوت عضو</button></div>',true)
+    : setRow('دعوت عضو به فضای مشترک',
+        'هنوز فضای مشترکی ندارید؛ اول یک فضای کاری مشترک بسازید تا بتوانید عضو دعوت کنید.',
+        '<div class="set-actions"><button type="button" class="btn ghost" data-action="settings-go-workspace">ساخت فضای مشترک</button></div>',true);
+  const others=(DEVICES.list||[]).filter(d=>!d.isCurrent);
+  const danger=others.length
+    ? others.map(d=>setRow('لغو دسترسی «'+esc(d.displayName)+'»',
+        'آن دستگاه بلافاصله بیرون می‌افتد و برای برگشت باید دوباره جفت شود.',
+        '<button type="button" class="btn danger-ghost" data-revoke-device="'+esc(d.id)+'">لغو دسترسی</button>')).join('')
+    : '<p class="small muted set-loading">دستگاه دیگری برای لغو دسترسی نیست.</p>';
+  return setCard('دستگاه‌های متصل',list)+
+    setCard('افزودن',
+      setRow('جفت‌سازی دستگاه جدید',
+        'بدون رمز و بدون ورود دوباره: کد جفت‌سازی یا QR را در دستگاه تازه وارد کنید.',
+        '<div class="set-actions"><button type="button" class="btn primary" data-action="pair-device">نمایش کد و QR</button></div>',true)+
+      inviteRow)+
+    dangerZoneHTML(danger);
+}
+function settingsDataHTML(){
+  return setCard('پشتیبان و جابه‌جایی',
+      setRow('برون‌بری داده‌ها',
+        'همهٔ داده‌ها، از جمله تاریخچهٔ کامل عادت‌ها، در یک فایل JSON.',
+        '<div class="set-actions"><button type="button" class="btn primary" data-action="export">'+ic('download','sm')+'دانلود JSON</button></div>',true)+
+      setRow('وارد کردن داده‌ها (ادغام)',
+        'ادغام با داده‌های فعلی؛ چیزی حذف یا بازنویسی نمی‌شود و نتیجهٔ ادغام گزارش داده می‌شود.',
+        '<div class="set-actions"><button type="button" class="btn ghost" data-action="import">وارد کردن JSON</button></div>'+
+        '<input type="file" id="importFile" accept="application/json" hidden>',true))+
+    setCard('حذف‌شده‌ها',
+      setRow('سطل بازیابی','حذف‌شده‌ها تا ۳۰ روز قابل بازگردانی‌اند.',
+        '<button type="button" class="btn ghost" data-action="trash-open">'+ic('trash','sm')+'مشاهدهٔ حذف‌شده‌ها</button>'));
+}
+function settingsGoogleHTML(){
+  const btn=(action,label,cls)=>'<button type="button" class="btn '+(cls||'ghost')+'" data-action="'+action+'"'+(GCAL.busy?' disabled':'')+'>'+label+'</button>';
+  return setCard('', '<div class="set-row" id="gcalRow">'+gcalRowInnerHTML()+'</div>')+
+    '<div id="gcalDanger"'+(GCAL.status==='connected'?'':' hidden')+'>'+
+    dangerZoneHTML(setRow('قطع اتصال گوگل',
+      'همگام‌سازی می‌ایستد؛ تقویم اختصاصی کارنامه در گوگل و رویدادهایش دست‌نخورده می‌مانند.',
+      btn('gcal-disconnect','قطع اتصال','danger-ghost')))+'</div>';
+}
+function settingsHelpHTML(){
+  const keys=[
+    ['n','کار جدید','شیت افزودن کار را از هر نما باز می‌کند'],
+    ['/','جست‌وجو','مستقیم داخل کادر جست‌وجوی کارها می‌رود'],
+    ['۱ تا ۸','نماها','امروز، کارها، تقویم، عادت‌ها، پروژه‌ها، فضای کاری، مرور و تنظیمات'],
+    ['?','راهنما','همین فهرست میانبرها، روی هر صفحه'],
+    ['Esc','بستن','دیالوگ باز یا جزئیات کار را می‌بندد']
+  ];
+  return setCard('میانبرهای کیبورد — دسکتاپ',
+      keys.map(k=>'<div class="set-row"><div class="grow"><b>'+k[1]+'</b>'+
+        '<div class="small muted">'+k[2]+'</div></div><kbd>'+k[0]+'</kbd></div>').join(''))+
+    '<p class="small muted set-note">میانبرها وقتی داخل یک کادر متن تایپ می‌کنید کار نمی‌کنند، تا نوشتن کار خراب نشود.</p>'+
+    '<div class="set-actions" style="margin-top:12px"><button type="button" class="btn ghost" data-action="shortcuts">مشاهدهٔ راهنما</button></div>';
+}
 function siteAdminSectionHTML(){
   if(!CURRENT_USER?.isSiteOwner)return '';
   const inv=SITE_ADMIN.invitations,users=SITE_ADMIN.users;
-  let body;
   if(SITE_ADMIN.failed){
-    body='<div class="set-row"><div class="grow"><span class="small muted">دریافت دعوت‌ها و کاربران ناموفق بود.</span></div>'+
-      '<button type="button" class="btn ghost" data-action="site-admin-refresh">تلاش دوباره</button></div>';
-  }else if(!inv||!users){
-    body='<p class="small muted" style="padding:12px 0">در حال دریافت دعوت‌ها و کاربران…</p>';
-  }else{
-    body='<div style="padding:14px 0 2px"><b>دعوت‌های فعال</b> <span class="small muted">('+faNum(inv.length)+')</span></div>'+
-      (inv.length?inv.map(i=>'<div class="set-row"><span class="grow"><b>دعوت فعال</b><br><span class="small muted">ساخته‌شده: '+
-        esc(new Date(i.createdAt).toLocaleDateString('fa-IR'))+' · انقضا: '+esc(new Date(i.expiresAt).toLocaleDateString('fa-IR'))+'</span></span>'+
-        '<button type="button" class="btn danger-ghost sm" data-action="site-invite-revoke" data-id="'+esc(i.id)+'">لغو دعوت</button></div>').join('')
-        :'<p class="small muted" style="padding:6px 0 12px">دعوت فعالی وجود ندارد.</p>')+
-      '<div style="padding:14px 0 2px"><b>کاربران کارنامه</b> <span class="small muted">('+faNum(users.length)+')</span></div>'+
-      users.map(u=>{
-        const joined=u.joinedAt?new Date(u.joinedAt).toLocaleDateString('fa-IR'):'—';
-        const badges=(u.isSiteOwner?' · مالک سایت':'')+(CURRENT_USER&&u.id===CURRENT_USER.id?' (شما)':'');
-        const statusFa=u.status==='disabled'?'غیرفعال':'فعال';
-        const btn=u.isSiteOwner?'':(u.status==='disabled'
-          ?'<button type="button" class="btn ghost sm" data-action="site-user-enable" data-id="'+esc(u.id)+'" data-name="'+esc(u.displayName)+'">فعال کردن حساب</button>'
-          :'<button type="button" class="btn danger-ghost sm" data-action="site-user-disable" data-id="'+esc(u.id)+'" data-name="'+esc(u.displayName)+'">غیرفعال کردن حساب</button>');
-        return '<div class="set-row"><span class="grow"><b>'+esc(u.displayName)+'</b><span class="small muted">'+esc(badges)+'</span><br>'+
-          '<span class="small muted">عضویت: '+esc(joined)+' · '+faNum(u.workspaceCount||0)+' فضای کاری · وضعیت: '+statusFa+'</span></span>'+btn+'</div>';
-      }).join('');
+    return setCard('', setRow('دریافت دعوت‌ها و کاربران ناموفق بود','بقیهٔ تنظیمات سر جایشان‌اند؛ دوباره تلاش کنید.',
+      '<button type="button" class="btn ghost" data-action="site-admin-refresh">تلاش دوباره</button>'));
   }
-  return '<section aria-label="دعوت به کارنامه" style="max-width:960px;margin-top:22px">'+
-    '<div class="sec-head"><h2 class="sec">دعوت به کارنامه</h2></div>'+
-    '<div class="card" style="padding:8px 20px">'+
-    '<div class="set-row"><div class="grow"><b>دعوت شخص تازه به کارنامه</b>'+
-    '<div class="small muted">لینک یک‌بارمصرف ۷روزه برای ساخت حساب مستقل، بدون دسترسی به فضاهای شما.</div></div>'+
-    '<button type="button" class="btn primary" data-action="site-invite-create">ساخت لینک دعوت</button></div>'+
-    body+'</div></section>';
+  if(!inv||!users){
+    return setCard('','<p class="small muted set-loading">در حال دریافت دعوت‌ها و کاربران…</p>');
+  }
+  const invites=inv.length?inv.map(i=>'<div class="set-row"><span class="grow"><b>لینک دعوت یک‌بارمصرف</b><br>'+
+      '<span class="small muted">ساخته‌شده: '+esc(new Date(i.createdAt).toLocaleDateString('fa-IR'))+
+      ' · انقضا: '+esc(new Date(i.expiresAt).toLocaleDateString('fa-IR'))+' · هنوز استفاده نشده</span></span>'+
+      '<button type="button" class="btn danger-ghost sm" data-action="site-invite-revoke" data-id="'+esc(i.id)+'">لغو دعوت</button></div>').join('')
+    :'<p class="small muted set-loading">دعوت فعالی وجود ندارد.</p>';
+  const people=users.map(u=>{
+    const joined=u.joinedAt?new Date(u.joinedAt).toLocaleDateString('fa-IR'):'—';
+    const initial=[...String(u.displayName||'؟').trim()][0]||'؟';
+    const tags=(u.isSiteOwner?'<span class="set-chip on">مالک سایت</span>':'')+
+      (CURRENT_USER&&u.id===CURRENT_USER.id?'<span class="set-chip">شما</span>':'')+
+      (u.status==='disabled'?'<span class="set-chip warn">غیرفعال</span>':'');
+    const control=u.status==='disabled'
+      ? '<button type="button" class="btn ghost sm" data-action="site-user-enable" data-id="'+esc(u.id)+'" data-name="'+esc(u.displayName)+'">فعال کردن حساب</button>'
+      : '<span class="set-chip on">فعال</span>';
+    return '<div class="set-row"><span class="avatar" aria-hidden="true">'+esc(initial)+'</span>'+
+      '<span class="grow"><b>'+esc(u.displayName)+'</b><br>'+
+      '<span class="small muted">عضویت: '+esc(joined)+' · '+faNum(u.workspaceCount||0)+' فضای کاری · وضعیت: '+(u.status==='disabled'?'غیرفعال':'فعال')+'</span>'+
+      (tags?'<span class="set-tags">'+tags+'</span>':'')+'</span>'+control+'</div>';
+  }).join('');
+  const disablable=users.filter(u=>!u.isSiteOwner&&u.status!=='disabled');
+  const danger=disablable.length
+    ? disablable.map(u=>setRow('غیرفعال کردن حساب '+esc(u.displayName),
+        'وارد حسابش نمی‌شود، ولی داده‌ها و فضاهایش سر جایشان می‌مانند و هر وقت بخواهید برمی‌گردد.',
+        '<button type="button" class="btn danger-ghost" data-action="site-user-disable" data-id="'+esc(u.id)+'" data-name="'+esc(u.displayName)+'">غیرفعال کردن</button>')).join('')
+    : '<p class="small muted set-loading">حساب فعالی برای غیرفعال کردن نیست.</p>';
+  return setCard('دعوت به کارنامه',
+      setRow('ساخت لینک دعوت',
+        'لینک یک‌بارمصرف ۷روزه برای ساخت حساب مستقل، بدون دسترسی به فضاهای شما. دعوت‌شده فقط نامش را می‌دهد و حساب و فضای شخصی خودش را می‌گیرد.',
+        '<div class="set-actions"><button type="button" class="btn primary" data-action="site-invite-create">ساخت لینک دعوت</button></div>',true))+
+    setCard('دعوت‌های فعال <span class="small muted">('+faNum(inv.length)+')</span>',invites)+
+    setCard('کاربران کارنامه <span class="small muted">('+faNum(users.length)+')</span>',people)+
+    dangerZoneHTML(danger);
 }
+const SETTINGS_VIEWS={
+  account:settingsAccountHTML,notif:settingsNotifHTML,devices:settingsDevicesHTML,
+  data:settingsDataHTML,google:settingsGoogleHTML,help:settingsHelpHTML,
+  owner:siteAdminSectionHTML
+};
 function viewSettings(){
-  return '<div class="page-head"><div><h1>تنظیمات</h1></div></div>'+
-  '<div class="card" style="max-width:960px;padding:8px 20px">'+
-    '<div class="set-row" id="notifRow">'+notifRowInnerHTML()+'</div>'+
-    '<div class="set-row" id="gcalRow">'+gcalRowInnerHTML()+'</div>'+
-    '<div class="set-row"><div class="grow"><b>برون‌بری داده‌ها</b><div class="small muted">همهٔ داده‌ها، از جمله تاریخچهٔ کامل عادت‌ها، در یک فایل JSON.</div></div>'+
-    '<button type="button" class="btn ghost" data-action="export">'+ic('download','sm')+'دانلود JSON</button></div>'+
-    '<div class="set-row"><div class="grow"><b>وارد کردن داده‌ها (ادغام)</b><div class="small muted">ادغام با داده‌های فعلی؛ چیزی حذف یا بازنویسی نمی‌شود.</div></div>'+
-    '<button type="button" class="btn ghost" data-action="import">وارد کردن JSON</button><input type="file" id="importFile" accept="application/json" hidden></div>'+
-    '<div class="set-row"><div class="grow"><b>سطل بازیابی</b><div class="small muted">حذف‌شده‌ها تا ۳۰ روز قابل بازگردانی‌اند.</div></div>'+
-    '<button type="button" class="btn ghost" data-action="trash-open">'+ic('trash','sm')+'مشاهدهٔ حذف‌شده‌ها</button></div>'+
-    '<div class="set-row"><div class="grow"><b>دستگاه‌ها و دعوت‌ها</b><div class="small muted">دستگاه‌های متصل و دعوت عضو.</div></div>'+
-    '<button type="button" class="btn ghost" data-action="devices">دستگاه‌ها</button> <button type="button" class="btn ghost" data-action="invite">دعوت عضو</button></div>'+
-    '<div class="set-row"><div class="grow"><b>کد بازیابی حساب</b><div class="small muted">برای ورود دوباره اگر همهٔ دستگاه‌ها را از دست بدهید؛ فقط یک بار نمایش داده می‌شود.</div></div>'+
-    '<button type="button" class="btn ghost" data-action="recovery-generate">'+ic('lock','sm')+'ساخت کد بازیابی</button></div>'+
-    '<div class="set-row"><div class="grow"><b>میانبرهای کیبورد</b><div class="small muted">n کار جدید · / جست‌وجو · ۱ تا ۸ نماها · ? راهنما</div></div>'+
-    '<button type="button" class="btn ghost" data-action="shortcuts">مشاهده</button></div>'+
-    '<div class="set-row"><div class="grow"><b>حساب کاربری</b><div class="small muted" id="accountInfo">'+esc(accountRoleLabel())+'</div></div>'+
-    '<button type="button" class="btn danger-ghost" data-action="logout">خروج</button></div>'+
-  '</div>'+siteAdminSectionHTML();
+  const searching=Boolean(ui.settingsQuery.trim());
+  const active=settingsSectionById(ui.settingsSection)||settingsSections()[0];
+  const pane=searching
+    ? '<div class="set-pane-head"><button type="button" class="btn ghost sm set-back" data-action="settings-back">'+ic('chevR','sm')+'تنظیمات</button>'+
+      '<span class="grow"><h2>نتایج جست‌وجو</h2></span></div>'+settingsSearchHTML()
+    : settingsSectionHeadHTML(active)+SETTINGS_VIEWS[active.id]();
+  return '<div class="page-head set-head"><div><h1>تنظیمات</h1></div>'+
+    '<div class="set-search">'+ic('search','sm')+
+    '<input type="search" id="settingsSearch" placeholder="جست‌وجو در تنظیمات…" aria-label="جست‌وجو در تنظیمات" autocomplete="off" value="'+esc(ui.settingsQuery)+'">'+
+    (ui.settingsQuery?'<button type="button" class="set-search-clear" data-action="settings-search-clear" aria-label="پاک کردن جست‌وجو">'+ic('x','sm')+'</button>':'')+
+    '</div></div>'+
+    '<div class="set-layout'+(ui.settingsSection||searching?' has-section':'')+(searching?' searching':'')+'">'+
+    settingsNavHTML()+
+    '<div class="set-pane">'+pane+'</div></div>';
 }
 
 /* ================= dialogs ================= */
@@ -2809,11 +3060,17 @@ function render(){
   if(ui.view==='settings'&&NOTIF.stale)queueMicrotask(()=>refreshNotificationStatus());
   if(ui.view==='settings'&&GCAL.stale)queueMicrotask(()=>refreshGcalStatus());
   if(ui.view==='settings'&&CURRENT_USER?.isSiteOwner&&SITE_ADMIN.stale)queueMicrotask(()=>refreshSiteAdmin());
+  if(ui.view==='settings'&&DEVICES.stale)queueMicrotask(()=>refreshDevices());
   renderFab();
   const s=$('#taskSearch');
   if(s)s.addEventListener('input',()=>{
     ui.query=s.value;const pos=s.selectionStart;render();
     const ns=$('#taskSearch');if(ns){ns.focus();ns.setSelectionRange(pos,pos);}
+  });
+  const setSearch=$('#settingsSearch');
+  if(setSearch)setSearch.addEventListener('input',()=>{
+    ui.settingsQuery=setSearch.value;const pos=setSearch.selectionStart;render();
+    const ns=$('#settingsSearch');if(ns){ns.focus();ns.setSelectionRange(pos,pos);}
   });
   if(ui.view==='task'){
     const subForm=$('#subtaskForm');
@@ -2854,6 +3111,7 @@ function render(){
 }
 function go(view){
   ui.view=view;
+  if(view==='settings'){ui.settingsSection=null;ui.settingsQuery='';}
   if(view!=='task'){ui.taskId=null;ui.detailId=null;ui.closeWarnTaskId=null;ui.editingSubtaskId=null;}
   closeDialog();render();window.scrollTo({top:0});
 }
@@ -3204,6 +3462,11 @@ document.addEventListener('click',e=>{
     case 'site-user-enable':toggleSiteUser(id,false,el.dataset.name||'');break;
     case 'site-admin-refresh':SITE_ADMIN.stale=true;refreshSiteAdmin();break;
     case 'shortcuts':showShortcuts();break;
+    case 'settings-go':ui.settingsSection=id;ui.settingsQuery='';render();window.scrollTo({top:0});break;
+    case 'settings-back':ui.settingsSection=null;ui.settingsQuery='';render();window.scrollTo({top:0});break;
+    case 'settings-search-clear':ui.settingsQuery='';render();{const ns=$('#settingsSearch');if(ns)ns.focus();}break;
+    case 'settings-go-workspace':go('workspace');break;
+    case 'devices-refresh':DEVICES.stale=true;refreshDevices();break;
     case 'logout':{doLogout();break;}
   }
 });
@@ -3260,7 +3523,7 @@ function notificationsSupported(){
 }
 function notifRowInnerHTML(){
   const rule='';
-  const head='<div class="grow"><b>'+ic('bell','sm')+' اعلان‌ها</b><div class="small muted">';
+  const head='<div class="grow"><b>اعلان روی این دستگاه</b><div class="small muted">';
   const btn=(action,label,cls,disabled)=>'<button type="button" class="btn '+(cls||'ghost')+'" data-action="'+action+'"'+(disabled||NOTIF.busy?' disabled':'')+'>'+label+'</button>';
   switch(NOTIF.status){
     case 'unsupported':
@@ -3285,6 +3548,7 @@ function notifRowInnerHTML(){
 function updateNotifRow(){
   const el=document.getElementById('notifRow');
   if(el)el.innerHTML=notifRowInnerHTML();
+  syncSettingsChips();
 }
 /* ---- Google Calendar (one-way: own V5 blocks -> dedicated calendar) ---- */
 function gcalRowInnerHTML(){
@@ -3305,7 +3569,7 @@ function gcalRowInnerHTML(){
       :'هنوز همگام‌سازی نشده است.';
     const err=GCAL.lastError?'<div class="small" style="color:var(--danger)">آخرین تلاش ناموفق بود ('+esc(GCAL.lastError)+')؛ با «همگام‌سازی اکنون» دوباره تلاش کنید.</div>':'';
     return head+'<div class="small muted">متصل با '+(GCAL.email?esc(GCAL.email):'حساب گوگل')+'. بلوک‌هایتان یک‌طرفه به تقویم اختصاصی گوگل می‌روند. '+last+'</div>'+err+'</div>'+
-      btn('gcal-sync','همگام‌سازی اکنون')+' '+btn('gcal-disconnect','قطع اتصال','danger-ghost');
+      btn('gcal-sync','همگام‌سازی اکنون');
   }
   if(GCAL.status==='error'){
     return head+'<div class="small muted">بررسی وضعیت تقویم گوگل ناموفق بود؛ اتصال شبکه را بررسی کنید.</div></div>'+
@@ -3317,6 +3581,7 @@ function gcalRowInnerHTML(){
 function updateGcalRow(){
   const el=document.getElementById('gcalRow');
   if(el)el.innerHTML=gcalRowInnerHTML();
+  syncSettingsChips();
 }
 async function refreshGcalStatus(){
   if(!CURRENT_USER?.id)return;
@@ -3790,6 +4055,24 @@ async function generateRecoveryCode(){
     toast('ساخت کد بازیابی ناموفق بود؛ اتصال را بررسی کنید.');
   }
 }
+async function refreshDevices(){
+  if(!CURRENT_USER?.id||DEVICES.loading)return;
+  const myId=CURRENT_USER.id,myEpoch=authEpoch;
+  DEVICES.loading=true;
+  try{
+    const {status,data}=await api('/workspace/devices');
+    if(myEpoch!==authEpoch||CURRENT_USER?.id!==myId)return;
+    if(status===200){DEVICES.list=data.devices||[];DEVICES.failed=false;}
+    else DEVICES.failed=true;
+  }catch(e){
+    if(myEpoch!==authEpoch)return;
+    DEVICES.failed=true;
+  }
+  DEVICES.loading=false;
+  DEVICES.stale=false;
+  if(ui.view==='settings'&&document.activeElement?.id!=='settingsSearch')render();
+  else syncSettingsChips();
+}
 async function showDevices(){
   const {status,data}=await api('/workspace/devices');
   if(status!==200){toast('دریافت دستگاه‌ها ناموفق بود.');return;}
@@ -3892,6 +4175,8 @@ function resetInMemorySession(){
   NOTIF.status='loading';NOTIF.stale=true;NOTIF.busy=false;
   GCAL.status='loading';GCAL.stale=true;GCAL.busy=false;GCAL.email=null;
   SITE_ADMIN.invitations=null;SITE_ADMIN.users=null;SITE_ADMIN.loading=false;SITE_ADMIN.failed=false;SITE_ADMIN.stale=true;
+  DEVICES.list=null;DEVICES.loading=false;DEVICES.failed=false;DEVICES.stale=true;
+  ui.settingsSection=null;ui.settingsQuery='';
   authDialogLocked=false;
   closeDialog(true);
 }
@@ -4429,6 +4714,7 @@ function applyLandingView(){
     // Return from the Google OAuth callback: land in Settings with the
     // real outcome, and force a fresh status read.
     ui.view='settings';
+    ui.settingsSection='google';ui.settingsQuery='';
     GCAL.stale=true;
     const msg=landing.gcal==='connected'
       ?'تقویم گوگل متصل شد و بلوک‌هایتان در حال همگام‌سازی است.'
@@ -4614,7 +4900,12 @@ document.addEventListener('change',e=>{
 });
 document.addEventListener('click',async e=>{
   const rev=e.target.closest('[data-revoke-device]');
-  if(rev){await api('/workspace/devices/'+encodeURIComponent(rev.dataset.revokeDevice),{method:'DELETE'});showDevices();return;}
+  if(rev){
+    await api('/workspace/devices/'+encodeURIComponent(rev.dataset.revokeDevice),{method:'DELETE'});
+    DEVICES.stale=true;
+    if(ui.view==='settings')refreshDevices();else showDevices();
+    return;
+  }
   const revInv=e.target.closest('[data-revoke-invite]');
   if(revInv){
     const {status}=await api('/workspace/invitations/'+encodeURIComponent(revInv.dataset.revokeInvite),{method:'DELETE'});
