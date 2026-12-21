@@ -186,7 +186,7 @@ function buildNextOccurrence(task,todayIso,newId){
   const delta=isoDiffDays(base,next);
   return {
     id:newId,title:task.title,notes:task.notes||'',ws:task.ws,
-    teamId:task.teamId||null,project:task.project||'',assignee:task.assignee||'me',
+    teamId:task.teamId||null,project:task.project||'',assignee:task.assignee||'me',assigneeId:task.assigneeId??null,assigneeName:task.assigneeName??null,
     delegated:!!task.delegated,from:task.from||null,inbox:false,done:false,status:'open',
     due:task.due?isoAddDays(task.due,delta):null,
     planned:task.planned?isoAddDays(task.planned,delta):(task.due?null:next),
@@ -428,6 +428,41 @@ function lsDel(userId,key){
   if(!userId)return;
   try{localStorage.removeItem(storagePrefix(userId)+':'+key);}catch(e){}
 }
+/* Offline cold start: remember which account last authenticated on this
+   device (id + display fields only — never a token) so a network-down
+   boot can open that account's cached state instead of the auth screen.
+   The hint is cleared on logout and whenever the server confirms the
+   session is gone; on reconnect the session is always revalidated. */
+let OFFLINE_BOOT=false;
+function rememberSessionHint(user){
+  if(!user?.id)return;
+  try{
+    localStorage.setItem('karnama-v5:last-user',String(user.id));
+    lsSet(user.id,'session',JSON.stringify({
+      id:user.id,displayName:user.displayName||'',role:user.role||null,
+      isSiteOwner:Boolean(user.isSiteOwner),
+    }));
+  }catch(e){}
+}
+function cachedSessionHint(){
+  try{
+    const id=localStorage.getItem('karnama-v5:last-user');
+    if(!id)return null;
+    const raw=lsGet(id,'session');
+    const user=raw?JSON.parse(raw):null;
+    if(!user||String(user.id)!==String(id))return null;
+    if(!lsGet(id,'state'))return null;
+    return user;
+  }catch(e){return null;}
+}
+function clearSessionHint(){
+  try{
+    const id=localStorage.getItem('karnama-v5:last-user');
+    if(id)lsDel(id,'session');
+    localStorage.removeItem('karnama-v5:last-user');
+  }catch(e){}
+  OFFLINE_BOOT=false;
+}
 /* Clear the real per-user dirty flag (and the legacy unscoped key).
    Used after server-side workspace create/delete: the following
    loadState() must pull fresh state, never sync the stale local copy
@@ -487,15 +522,18 @@ function ensureShape(db){
     if(!Array.isArray(w.members))w.members=[];
     if(!Array.isArray(w.teams))w.teams=[];
     w.teams.forEach(t=>{
-      // Server projections carry member user-ids in `members` plus names in
-      // the `memberNames` twin; local state keeps names in `members`. Only
-      // derive from the twin when `members` still holds ids, so a locally
-      // edited (or emptied) member list is never overwritten by the twin.
-      const ids=new Set(w.members.map(m=>m.id).filter(Boolean));
-      const names=new Set(w.members.map(m=>m.name));
-      if(Array.isArray(t.memberNames)&&t.memberNames.length&&Array.isArray(t.members)&&t.members.length
-        &&t.members.every(x=>ids.has(x)&&!names.has(x)))t.members=t.memberNames;
+      // Team membership is by user ID end-to-end. Server projections carry
+      // IDs in `members` plus a `memberNames` display twin (dropped here;
+      // names are derived from w.members by ID at render). Legacy cached
+      // name entries convert to IDs only when the name is unique in this
+      // workspace; ambiguous names stay raw so the server can warn instead
+      // of guessing.
       if(!Array.isArray(t.members))t.members=Array.isArray(t.memberNames)?t.memberNames:[];
+      t.members=t.members.map(ref=>{
+        if(w.members.some(m=>m.id===ref))return ref;
+        const matches=w.members.filter(m=>m.name===ref);
+        return matches.length===1?matches[0].id:ref;
+      });
       delete t.memberNames;
     });
   });
@@ -551,9 +589,21 @@ function syncTaskTwins(t){
     t.assigneeId=null;
     t.assigneeName=t.assignee||null;
   }else{
-    const m=(wsById(t.ws).members||[]).find(m=>m.name===t.assignee);
-    t.assigneeId=m?m.id:null;
-    t.assigneeName=t.assignee;
+    const members=wsById(t.ws).members||[];
+    const byId=t.assigneeId?members.find(m=>m.id===t.assigneeId):null;
+    if(byId){
+      // ID is authoritative; the display name follows it (duplicate
+      // display names can never redirect the assignment).
+      t.assignee=byId.id===CURRENT_USER?.id?'me':byId.name;
+      t.assigneeName=byId.name;
+    }else if(t.assigneeId===undefined){
+      // Legacy/imported task carrying only a name: resolve if unique.
+      const matches=members.filter(m=>m.name===t.assignee);
+      t.assigneeId=matches.length===1?matches[0].id:null;
+      t.assigneeName=t.assignee;
+    }else{
+      t.assigneeName=t.assignee;
+    }
   }
 }
 function syncBlockTwins(b){
@@ -573,14 +623,25 @@ function normalizeSyncState(state){
     // boolean form); derived detail twins never go back to the server.
     t.status=taskStatusOf(t);
     t.done=t.status==='done';
-    if(t.assignee===undefined){
-      if(t.assigneeId&&CURRENT_USER&&t.assigneeId===CURRENT_USER.id)t.assignee='me';
-      else if(t.assigneeName)t.assignee=t.assigneeName;
+    // Assignment travels by user ID: assigneeId + assigneeName
+    // ('team' | external name | null); the display-cache `assignee`
+    // short field is dropped so a name can never override the ID.
+    if(t.assignee==='team'){t.assigneeId=null;t.assigneeName='team';}
+    else if(t.assignee==='me'){t.assigneeId=CURRENT_USER?.id||t.assigneeId||null;t.assigneeName=null;}
+    else if(t.assigneeId){t.assigneeName=null;}
+    else if(t.assignee){
+      const members=(state.workspaces||[]).find(w=>w.id===t.ws)?.members||[];
+      const matches=members.filter(m=>m.name===t.assignee);
+      if(matches.length===1){t.assigneeId=matches[0].id;t.assigneeName=null;}
+      else{t.assigneeId=null;t.assigneeName=t.assignee;}
+    }else if(t.assigneeName&&t.assigneeName!=='team'){
+      t.assigneeId=null;
     }
+    delete t.assignee;
     if(t.project===undefined&&t.projectId!==undefined)t.project=t.projectId;
     if(t.due===undefined&&t.dueDate!==undefined)t.due=t.dueDate;
     if(t.ws===undefined&&t.workspaceId!==undefined)t.ws=t.workspaceId;
-    strip(t,['assigneeId','assigneeName','projectId','dueDate','workspaceId','subtaskProgress','lastReport']);
+    strip(t,['projectId','dueDate','workspaceId','subtaskProgress','lastReport']);
   });
   (state.blocks||[]).forEach(b=>{
     if(b.start===undefined&&b.startMin!==undefined)b.start=b.startMin;
@@ -594,6 +655,8 @@ function normalizeSyncState(state){
     strip(p,['workspaceId']);
   });
   const stripTeam=team=>{
+    // members are user IDs; legacy name entries pass through for the
+    // server's unique-name fallback / ambiguous warning.
     if(!Array.isArray(team.members)&&Array.isArray(team.memberNames))team.members=team.memberNames;
     strip(team,['memberNames']);
   };
@@ -631,6 +694,44 @@ const taskById=id=>DB.tasks.find(t=>t.id===id);
 const blockById=id=>DB.blocks.find(b=>b.id===id);
 const teamById=(wsId,teamId)=>(wsById(wsId).teams||[]).find(t=>t.id===teamId)||null;
 const assigneeLabel=a=>a==='me'?'من':(a==='team'?'کل تیم':a);
+/* Duplicate display names are disambiguated wherever a person is picked:
+   joined date when known, else a short ID suffix. */
+function memberDisplayName(member,members){
+  if(!member)return '';
+  const dup=(members||[]).filter(m=>m.name===member.name).length>1;
+  if(!dup)return member.name;
+  if(member.joinedAt){
+    const d=new Date(member.joinedAt);
+    if(!Number.isNaN(d.getTime()))return member.name+' (عضو از '+d.toLocaleDateString('fa-IR')+')';
+  }
+  return member.name+' (…'+String(member.id||'').slice(-4)+')';
+}
+function memberById(wsId,id){
+  return (wsById(wsId).members||[]).find(m=>m.id===id)||null;
+}
+/* Picker value for a task's assignee: 'team' or a user ID. */
+function assigneeValueOf(t){
+  if(t.assignee==='team')return 'team';
+  if(t.assigneeId)return t.assigneeId;
+  if(t.assignee==='me'||!t.assignee)return CURRENT_USER?.id||'me';
+  const matches=(wsById(t.ws).members||[]).filter(m=>m.name===t.assignee);
+  return matches.length===1?matches[0].id:t.assignee;
+}
+/* Apply a picker value ('team' | user ID) to a task object. */
+function applyAssigneeValue(t,value){
+  if(value==='team'){
+    t.assignee='team';t.assigneeId=null;t.assigneeName='team';
+  }else if(value&&value===CURRENT_USER?.id){
+    t.assignee='me';t.assigneeId=value;t.assigneeName=CURRENT_USER?.displayName||'من';
+  }else{
+    const m=memberById(t.ws,value);
+    t.assignee=m?m.name:value;
+    t.assigneeId=m?m.id:null;
+    t.assigneeName=t.assignee;
+  }
+  t.delegated=t.assignee!=='me';
+  return t;
+}
 const inboxTasks=()=>DB.tasks.filter(t=>t.inbox&&!t.done);
 /* Block occurrences on a date (recurring series expanded virtually).
    Workspace visibility toggles apply everywhere consistently: calendar,
@@ -1231,7 +1332,7 @@ function membersListHTML(room){
   if(!list.length)return '<p class="small muted" style="padding:10px 2px">عضوی ثبت نشده است.</p>';
   return list.map(m=>{
     const name=m.displayName||'';
-    const mts=(room.teams||[]).filter(t=>t.members.includes(name));
+    const mts=(room.teams||[]).filter(t=>m.userId&&t.members.includes(m.userId));
     const joined=m.joinedAt?new Date(m.joinedAt):null;
     const joinedLabel=joined&&!Number.isNaN(joined.getTime())?'عضو از '+joined.toLocaleDateString('fa-IR'):'';
     const sub=[mts.length?'تیم: '+mts.map(t=>esc(t.name)).join('، '):'',joinedLabel].filter(Boolean).join(' · ');
@@ -1298,12 +1399,13 @@ function viewWorkspace(){
     '<section aria-label="تیم‌های این فضا"><div class="sec-head"><h2 class="sec">'+ic('users')+'تیم‌ها</h2><button type="button" class="btn ghost sm" data-action="new-team">'+ic('plus','sm')+'تیم جدید</button></div>'+
     '<div class="team-grid">'+(room.teams||[]).map(team=>{
       const open=DB.tasks.filter(t=>t.ws===room.id&&t.teamId===team.id&&!t.done).length;
-      const candidates=room.members.filter(m=>!team.members.includes(m.name));
+      const candidates=room.members.filter(m=>!team.members.includes(m.id));
+      const teamMemberNames=team.members.map(id=>{const m=memberById(room.id,id);return m?memberDisplayName(m,room.members):id;});
       return '<article class="team-card"><h3><span class="dot" style="background:'+safeColor(room.color)+'"></span>تیم '+esc(team.name)+'</h3>'+
-        '<div class="avatar-stack" aria-hidden="true">'+team.members.slice(0,5).map(n=>'<span class="avatar" title="'+esc(n)+'">'+esc(n.trim()[0]||'؟')+'</span>').join('')+'</div>'+
-        '<div class="small muted">'+(team.members.length?team.members.map(esc).join('، '):'هنوز عضوی ندارد')+'</div>'+
+        '<div class="avatar-stack" aria-hidden="true">'+teamMemberNames.slice(0,5).map(n=>'<span class="avatar" title="'+esc(n)+'">'+esc(n.trim()[0]||'؟')+'</span>').join('')+'</div>'+
+        '<div class="small muted">'+(teamMemberNames.length?teamMemberNames.map(esc).join('، '):'هنوز عضوی ندارد')+'</div>'+
         '<div style="margin-top:8px"><span class="tag">'+faNum(open)+' کار باز</span> <span class="tag">'+faNum(team.members.length)+' عضو</span></div>'+
-        (candidates.length?'<div class="team-add"><select data-team-add="'+esc(team.id)+'" aria-label="انتخاب عضو برای افزودن به تیم '+esc(team.name)+'">'+candidates.map(m=>'<option value="'+esc(m.name)+'">'+esc(m.name)+'</option>').join('')+'</select>'+
+        (candidates.length?'<div class="team-add"><select data-team-add="'+esc(team.id)+'" aria-label="انتخاب عضو برای افزودن به تیم '+esc(team.name)+'">'+candidates.map(m=>'<option value="'+esc(m.id)+'">'+esc(memberDisplayName(m,room.members))+'</option>').join('')+'</select>'+
           '<button type="button" class="btn ghost sm" data-action="add-team-member" data-id="'+esc(team.id)+'">'+ic('plus','sm')+'افزودن عضو</button></div>'
           :'<div class="tiny muted" style="margin-top:12px">همهٔ اعضای فضا در این تیم هستند.</div>')+
         '</article>';
@@ -1400,10 +1502,12 @@ function viewSettings(){
   '<div class="card" style="max-width:760px;padding:8px 20px">'+
     '<div class="set-row" id="notifRow">'+notifRowInnerHTML()+'</div>'+
     '<div class="set-row" id="gcalRow">'+gcalRowInnerHTML()+'</div>'+
-    '<div class="set-row"><div class="grow"><b>برون‌بری داده‌ها</b><div class="small muted">همهٔ کارها، بلوک‌ها و عادت‌ها در یک فایل JSON دانلود می‌شود.</div></div>'+
+    '<div class="set-row"><div class="grow"><b>برون‌بری داده‌ها</b><div class="small muted">همهٔ کارها، زیرکارها، گزارش‌ها، بلوک‌ها، پروژه‌ها و تاریخچهٔ کامل عادت‌ها در یک فایل JSON دانلود می‌شود.</div></div>'+
     '<button type="button" class="btn ghost" data-action="export">'+ic('download','sm')+'دانلود JSON</button></div>'+
-    '<div class="set-row"><div class="grow"><b>وارد کردن داده‌ها</b><div class="small muted">فایل JSON برون‌بری‌شده را بازیابی کنید؛ داده‌ها با سرور همگام می‌شوند.</div></div>'+
+    '<div class="set-row"><div class="grow"><b>وارد کردن داده‌ها (ادغام)</b><div class="small muted">فایل برون‌بری با داده‌های فعلی ادغام می‌شود؛ چیزی حذف یا بازنویسی نمی‌شود و گزارش ادغام نمایش داده می‌شود.</div></div>'+
     '<button type="button" class="btn ghost" data-action="import">وارد کردن JSON</button><input type="file" id="importFile" accept="application/json" hidden></div>'+
+    '<div class="set-row"><div class="grow"><b>سطل بازیابی</b><div class="small muted">کارها، بلوک‌ها، عادت‌ها، پروژه‌ها، زیرکارها و گزارش‌های حذف‌شده تا ۳۰ روز قابل بازگردانی‌اند؛ بعد از آن برای همیشه پاک می‌شوند.</div></div>'+
+    '<button type="button" class="btn ghost" data-action="trash-open">'+ic('trash','sm')+'مشاهدهٔ حذف‌شده‌ها</button></div>'+
     '<div class="set-row"><div class="grow"><b>دستگاه‌ها و دعوت‌ها</b><div class="small muted">دستگاه‌های متصل، جفت‌سازی دستگاه جدید و دعوت عضو به فضای کاری.</div></div>'+
     '<button type="button" class="btn ghost" data-action="devices">دستگاه‌ها</button> <button type="button" class="btn ghost" data-action="invite">دعوت عضو</button></div>'+
     '<div class="set-row"><div class="grow"><b>کد بازیابی حساب</b><div class="small muted">اگر همهٔ دستگاه‌ها را از دست بدهید، با این کد دوباره وارد حساب‌تان می‌شوید. کد فقط یک بار، هنگام ساخت، نمایش داده می‌شود؛ ساخت کد تازه، کد قبلی را باطل می‌کند.</div></div>'+
@@ -1442,23 +1546,23 @@ function teamOptions(wsId,val){
   return '<option value="">بدون تیم</option>'+(w.teams||[]).map(t=>
     '<option value="'+esc(t.id)+'"'+(t.id===val?' selected':'')+'>'+esc(t.name)+'</option>').join('');
 }
-function memberOption(name,val){
-  const myName=CURRENT_USER?.displayName||'من';
-  const isMe=(name==='من'||name===myName);
-  const v=isMe?'me':name;
-  return '<option value="'+esc(v)+'"'+(v===val?' selected':'')+'>'+esc(isMe?name+' (خودم)':name)+'</option>';
+function memberOption(member,members,val){
+  const isMe=Boolean(member.id&&CURRENT_USER&&member.id===CURRENT_USER.id);
+  const label=memberDisplayName(member,members)+(isMe?' (خودم)':'');
+  return '<option value="'+esc(member.id)+'"'+(member.id===val?' selected':'')+'>'+esc(label)+'</option>';
 }
 function assigneeOptions(wsId,teamId,val){
+  const w=wsById(wsId);
+  const members=w.members||[];
   const team=teamById(wsId,teamId);
   if(team){
+    const teamMembers=(team.members||[]).map(id=>memberById(wsId,id)).filter(Boolean);
     return '<option value="team"'+(val==='team'?' selected':'')+'>کل تیم «'+esc(team.name)+'»</option>'+
-      (team.memberNames||team.members||[]).map(name=>memberOption(name,val)).join('');
+      teamMembers.map(m=>memberOption(m,members,val)).join('');
   }
-  // No team: assign directly to any workspace member.
-  const w=wsById(wsId);
-  const names=(w.members||[]).map(m=>m.name).filter(Boolean);
-  if(!names.length)names.push(CURRENT_USER?.displayName||'من');
-  return names.map(name=>memberOption(name,val)).join('');
+  // No team: assign directly to any workspace member (by user ID).
+  const list=members.length?members:[{id:CURRENT_USER?.id||'me',name:CURRENT_USER?.displayName||'من'}];
+  return list.map(m=>memberOption(m,members,val)).join('');
 }
 function projectOptions(wsId,val){
   return '<option value="">بدون پروژه</option>'+visibleProjects(DB.projects,wsId,val).map(pr=>
@@ -1522,8 +1626,10 @@ function destLabelText(){
   const w=wsById(tfVal('#tf-ws')||'personal');
   if(!w.shared)return 'برای خودم';
   const team=teamById(w.id,tfVal('#tf-teamId'));
-  const a=tfVal('#tf-assignee')||'me';
-  return w.name+(team?' · '+team.name:'')+' · '+assigneeLabel(a);
+  const a=tfVal('#tf-assignee')||CURRENT_USER?.id||'me';
+  const m=a==='team'?null:memberById(w.id,a);
+  const label=a==='team'?'کل تیم':m?(m.id===CURRENT_USER?.id?'من':memberDisplayName(m,w.members)):assigneeLabel(a);
+  return w.name+(team?' · '+team.name:'')+' · '+label;
 }
 function projectPickerHTML(wsId,val){
   const ps=visibleProjects(DB.projects,wsId,val);
@@ -1543,16 +1649,16 @@ function updateDestUI(){
   const teamSel=$('#tf-team-sel'),asgSel=$('#tf-assignee-sel');
   let curTeam=tfVal('#tf-teamId');
   if(w.shared){
-    if(curTeam&&!teamById(w.id,curTeam)){curTeam='';setTf('#tf-teamId','');if(tfVal('#tf-assignee')==='team')setTf('#tf-assignee','me');}
-    if(!curTeam&&tfVal('#tf-assignee')==='team')setTf('#tf-assignee','me');
+    if(curTeam&&!teamById(w.id,curTeam)){curTeam='';setTf('#tf-teamId','');if(tfVal('#tf-assignee')==='team')setTf('#tf-assignee',CURRENT_USER?.id||'me');}
+    if(!curTeam&&tfVal('#tf-assignee')==='team')setTf('#tf-assignee',CURRENT_USER?.id||'me');
     if(teamSel){teamSel.innerHTML=teamOptions(w.id,curTeam);teamSel.value=curTeam;}
     if(asgSel){
-      asgSel.innerHTML=assigneeOptions(w.id,curTeam,tfVal('#tf-assignee')||'me');
+      asgSel.innerHTML=assigneeOptions(w.id,curTeam,tfVal('#tf-assignee')||CURRENT_USER?.id||'me');
       asgSel.disabled=false;
       if(asgSel.value)setTf('#tf-assignee',asgSel.value);
     }
   }else{
-    setTf('#tf-teamId','');setTf('#tf-assignee','me');
+    setTf('#tf-teamId','');setTf('#tf-assignee',CURRENT_USER?.id||'me');
   }
   /* project must belong to the chosen workspace */
   let proj=tfVal('#tf-project');
@@ -1581,8 +1687,9 @@ function taskFormHTML(t,isEdit){
   const proj=(t.project&&projById(t.project)&&projById(t.project).ws===t.ws)?t.project:'';
   const recBase=(t.recurrence||'').startsWith('روزهای انتخابی')?'روزهای انتخابی':(t.recurrence||'');
   const team=t.teamId?teamById(t.ws,t.teamId):null;
-  const assignee=dest.shared?((t.assignee&&t.assignee!=='team')||team?t.assignee||'me':'me'):'me';
-  const destText=dest.shared?(dest.name+(team?' · '+team.name:'')+' · '+assigneeLabel(assignee)):'برای خودم';
+  const assignee=dest.shared?assigneeValueOf(t):(CURRENT_USER?.id||'me');
+  const asgMember=assignee==='team'?null:memberById(t.ws,assignee);
+  const destText=dest.shared?(dest.name+(team?' · '+team.name:'')+' · '+(assignee==='team'?'کل تیم':asgMember?(asgMember.id===CURRENT_USER?.id?'من':memberDisplayName(asgMember,dest.members)):assigneeLabel(t.assignee))):'برای خودم';
   const opt=(kind,val,label,sel,sub)=>'<button type="button" class="opt" role="option" aria-selected="'+!!sel+'" data-action="tf-opt" data-kind="'+kind+'" data-value="'+esc(val)+'">'+label+(sub?' <span class="sub">'+sub+'</span>':'')+'</button>';
   const sharedWorkspaces=DB.workspaces.filter(w=>w.shared);
   const pWsId=personalWsId();
@@ -1691,7 +1798,7 @@ function openTaskForm(existing,prefillWs,opts){
       // Keep a still-valid member selection; otherwise default to the
       // whole team when a team is chosen, or to me without a team.
       const valid=[...asgSel.options].some(o=>o.value===prev&&prev!=='team');
-      setTf('#tf-assignee',valid?prev:(e.target.value?'team':'me'));
+      setTf('#tf-assignee',valid?prev:(e.target.value?'team':CURRENT_USER?.id||'me'));
       asgSel.value=tfVal('#tf-assignee');
     }
     updateDestUI();
@@ -1711,7 +1818,10 @@ function openTaskForm(existing,prefillWs,opts){
     const ws=String(fd.get('ws'));
     const shared=wsById(ws).shared;
     const teamId=shared?(String(fd.get('teamId')||'')||null):null;
-    const assignee=shared?String(fd.get('assignee')||'me'):'me';
+    const assigneeValue=shared?String(fd.get('assignee')||CURRENT_USER?.id||'me'):(CURRENT_USER?.id||'me');
+    const assigneeHolder={ws:ws};
+    applyAssigneeValue(assigneeHolder,assigneeValue);
+    const assignee=assigneeHolder.assignee;
     const dateVal=String(fd.get('quickDate')||'')||null;
     const plannedSel=String(fd.get('planned')||'')||null;
     const recDays=[...document.querySelectorAll('[data-action="tf-rec-day"][aria-pressed="true"]')].map(b=>+b.dataset.day);
@@ -1722,7 +1832,8 @@ function openTaskForm(existing,prefillWs,opts){
       dateVal:dateVal,plannedSel:plannedSel,initialDateVal:initialDateVal,
       existingDue:existingDue,existingPlanned:existingPlanned});
     const data={title:title,notes:String(fd.get('notes')||''),ws:ws,teamId:teamId,project:project,
-      assignee:assignee,due:dates.due,planned:dates.planned,
+      assignee:assignee,assigneeId:assigneeHolder.assigneeId,assigneeName:assigneeHolder.assigneeName,
+      due:dates.due,planned:dates.planned,
       reminder:(dates.due||dates.planned)?(String(fd.get('reminder')||'').trim()||null):null,
       recurrence:recurrence,
       blockId:String(fd.get('blockId')||'')||null,privateNote:String(fd.get('privateNote')||'')};
@@ -1896,7 +2007,7 @@ function openTeamForm(wsId){
   openDialog(closeX+'<h2>تیم جدید در «'+esc(room.name)+'»</h2><p class="small muted">این فضا با اعضا به اشتراک گذاشته شده؛ تیم‌ها داخل همین فضا تعریف می‌شوند و کارهای مشترک به یک تیم و مسئول آن واگذار می‌شوند.</p>'+
   '<form id="teamForm"><div class="field" style="margin-top:14px"><label class="f" for="tm-name">نام تیم *</label><input type="text" id="tm-name" name="name" required maxlength="120" placeholder="مثلاً: هوش مصنوعی"></div>'+
   '<div class="field"><label class="f">اعضای تیم</label><div class="link-list">'+
-    room.members.map(m=>'<label><input type="checkbox" name="members" value="'+esc(m.name)+'"'+(m.name==='من'?' checked':'')+'>'+esc(m.name)+' <span class="tag">'+esc(m.role)+'</span></label>').join('')+
+    room.members.map(m=>'<label><input type="checkbox" name="members" value="'+esc(m.id)+'"'+(m.id===CURRENT_USER?.id?' checked':'')+'>'+esc(memberDisplayName(m,room.members))+' <span class="tag">'+esc(m.role)+'</span></label>').join('')+
   '</div></div>'+
   '<div class="form-actions"><button type="submit" class="btn primary">ساختن تیم</button>'+
   '<button type="button" class="btn ghost" data-action="close-dialog">انصراف</button></div></form>');
@@ -2196,10 +2307,10 @@ function isTaskCreatorOrOwner(t){
 }
 function isTaskAssignee(t){
   if(t.assignee==='me')return true;
+  if(t.assigneeId&&CURRENT_USER&&t.assigneeId===CURRENT_USER.id)return true;
   const team=t.teamId?teamById(t.ws,t.teamId):null;
   if(t.assignee==='team'&&team){
-    const myName=CURRENT_USER?.displayName;
-    return Boolean(myName&&(team.members||[]).includes(myName));
+    return Boolean(CURRENT_USER?.id&&(team.members||[]).includes(CURRENT_USER.id));
   }
   return false;
 }
@@ -2401,7 +2512,7 @@ function openAssignForm(t){
   openDialog(closeX+'<h2>واگذاری کار</h2><p class="small muted">مسئول انجام «'+esc(t.title)+'» را از اعضای فضای «'+esc(wsById(t.ws).name)+'» انتخاب کنید؛ تیم اختیاری است و واگذاری مستقیم به یک عضو هم ممکن است.</p>'+
   '<form id="assignForm" style="margin-top:14px">'+
     '<div class="field"><label class="f" for="as-team">تیم (اختیاری)</label><select id="as-team">'+teamOptions(t.ws,t.teamId)+'</select></div>'+
-    '<div class="field"><label class="f" for="as-assignee">مسئول انجام</label><select id="as-assignee">'+assigneeOptions(t.ws,t.teamId,t.assignee||'me')+'</select></div>'+
+    '<div class="field"><label class="f" for="as-assignee">مسئول انجام</label><select id="as-assignee">'+assigneeOptions(t.ws,t.teamId,assigneeValueOf(t))+'</select></div>'+
     '<div class="form-actions"><button type="submit" class="btn primary">ثبت واگذاری</button>'+
     '<button type="button" class="btn ghost" data-action="close-dialog">انصراف</button></div></form>');
   const teamSel=$('#as-team'),asgSel=$('#as-assignee');
@@ -2409,13 +2520,12 @@ function openAssignForm(t){
     const prev=asgSel.value;
     asgSel.innerHTML=assigneeOptions(t.ws,teamSel.value,prev);
     const valid=[...asgSel.options].some(o=>o.value===prev&&prev!=='team');
-    asgSel.value=valid?prev:(teamSel.value?'team':'me');
+    asgSel.value=valid?prev:(teamSel.value?'team':CURRENT_USER?.id||'me');
   });
   $('#assignForm').addEventListener('submit',e=>{
     e.preventDefault();
     t.teamId=teamSel.value||null;
-    t.assignee=asgSel.value||'me';
-    t.delegated=t.assignee!=='me';
+    applyAssigneeValue(t,asgSel.value||CURRENT_USER?.id||'me');
     t.inbox=false;
     t.assignmentStatus=t.assignee==='me'?'none':'pending';
     syncTaskTwins(t);save();closeDialog();render();
@@ -2689,7 +2799,7 @@ document.addEventListener('click',e=>{
       else if(kind==='dest'){
         setTf('#tf-ws',val);
         const w=wsById(val);
-        if(!w.shared){setTf('#tf-teamId','');setTf('#tf-assignee','me');togglePicker('dest',false);}
+        if(!w.shared){setTf('#tf-teamId','');setTf('#tf-assignee',CURRENT_USER?.id||'me');togglePicker('dest',false);}
         else{setTf('#tf-teamId','');setTf('#tf-assignee','team');}
         updateDestUI();
       }
@@ -2718,7 +2828,8 @@ document.addEventListener('click',e=>{
       const sel=[...document.querySelectorAll('[data-team-add]')].find(el=>el.dataset.teamAdd===id);
       if(team&&sel&&sel.value&&!team.members.includes(sel.value)){
         team.members.push(sel.value);save();render();
-        toast('«'+sel.value+'» به تیم «'+team.name+'» اضافه شد.');
+        const added=memberById(room.id,sel.value);
+        toast('«'+(added?memberDisplayName(added,room.members):sel.value)+'» به تیم «'+team.name+'» اضافه شد.');
       }
       break;}
     case 'new-task':openTaskForm(null);break;
@@ -2856,6 +2967,7 @@ document.addEventListener('click',e=>{
     case 'auth-recovery':showRecoveryForm();break;
     case 'auth-back':showAuth(true);break;
     case 'auth-cancel-landing':clearLandingParams();showAuth(true);break;
+    case 'join-existing-cancel':clearLandingParams();unmountAuth();render();break;
     case 'room':ui.room=id;render();break;
     case 'carry-over':{
       const t=taskById(id);if(!t)break;
@@ -2884,16 +2996,12 @@ document.addEventListener('click',e=>{
     case 'gcal-disconnect':disconnectGcal();break;
     case 'gcal-sync':syncGcalNow();break;
     case 'gcal-refresh':GCAL.stale=true;refreshGcalStatus();break;
-    case 'export':{
-      const blob=new Blob([JSON.stringify(DB,null,2)],{type:'application/json'});
-      const url=URL.createObjectURL(blob);
-      const aEl=document.createElement('a');aEl.href=url;aEl.download='karnama-export.json';
-      document.body.appendChild(aEl);aEl.click();aEl.remove();
-      setTimeout(()=>URL.revokeObjectURL(url),2000);
-      toast('فایل JSON داده‌ها دانلود شد.');
-      break;}
+    case 'export':{exportDataFile();break;}
     case 'import':{const f=document.getElementById('importFile');if(f)f.click();break;}
     case 'devices':{showDevices();break;}
+    case 'trash-open':{showTrash();break;}
+    case 'trash-restore':{trashAction('restore',el.dataset.kind,id);break;}
+    case 'trash-purge':{trashAction('purge',el.dataset.kind,id,el.dataset.title||'این مورد');break;}
     case 'invite':{createInvite();break;}
     case 'site-invite-create':createSiteInvite();break;
     case 'site-invite-revoke':revokeSiteInvite(id);break;
@@ -3347,6 +3455,10 @@ async function syncNow(force){
   }
 }
 window.addEventListener('online',()=>{
+  // Booted offline from cache: revalidate the session first (a 401 in
+  // loadState drops to the auth screen); dirty edits then sync through
+  // the normal loadState path.
+  if(OFFLINE_BOOT){loadState();return;}
   if(CURRENT_USER?.id&&(lsGet(CURRENT_USER.id,'dirty')||hasPendingDeleted()))syncNow(true);
   else pullState();
 });
@@ -3574,6 +3686,7 @@ async function doLogout(){
     persistDeleted();
   }
   try{await api('/workspace/logout',{method:'POST',body:'{}'});}catch(e){}
+  clearSessionHint();
   resetInMemorySession();
   setSync('خارج شدید');
   render();
@@ -3677,6 +3790,22 @@ function authInviteHTML(token){
     authErrHTML('authNameErr')+'</div>'+
     '<button class="auth-btn-primary" type="submit" id="inviteSubmit" data-loading="در حال پیوستن…">پیوستن به فضا</button>'+
   '</form>'+
+  '<ul class="auth-assure"><li>'+ic('lock','sm')+'<span>برنامه، یادداشت و فضای شخصی شما <b>هرگز برای اعضای فضا دیده نمی‌شود</b>.</span></li></ul>'+
+  '</div>',
+  'این لینک یک‌بارمصرف است و بعد از پیوستن شما دیگر کار نمی‌کند.');
+}
+function authJoinExistingHTML(token,userName){
+  return authShellHTML(
+  '<div class="auth-card"><h1>پیوستن به فضای کاری</h1>'+
+  '<p class="lede">شما با حساب فعلی‌تان'+(userName?' («'+esc(userName)+'»)':'')+' وارد شده‌اید؛ با تأیید، همین حساب عضو این فضا می‌شود و حساب تازه‌ای ساخته نمی‌شود.</p>'+
+  '<div id="authInviteState"><p class="auth-checking"><span class="auth-spinner on-dark" aria-hidden="true"></span>در حال بررسی دعوت…</p>'+
+  '<div class="auth-skel" aria-hidden="true"><i></i><i></i></div></div>'+
+  '<form id="authForm" data-auth-kind="join-existing" novalidate hidden>'+
+    '<input type="hidden" name="token" value="'+esc(token)+'">'+
+    authErrHTML('authJoinErr')+
+    '<button class="auth-btn-primary" type="submit" data-loading="در حال پیوستن…">پیوستن به فضا</button>'+
+  '</form>'+
+  '<button type="button" class="auth-quiet" data-action="join-existing-cancel" style="margin-top:8px">انصراف و ورود به برنامه</button>'+
   '<ul class="auth-assure"><li>'+ic('lock','sm')+'<span>برنامه، یادداشت و فضای شخصی شما <b>هرگز برای اعضای فضا دیده نمی‌شود</b>.</span></li></ul>'+
   '</div>',
   'این لینک یک‌بارمصرف است و بعد از پیوستن شما دیگر کار نمی‌کند.');
@@ -3900,12 +4029,13 @@ function wireAuthForm(form,bootstrapped){
       else if(kind==='join')res=await api('/site/invitations/redeem',{method:'POST',body:JSON.stringify({token:String(fd.get('joinToken')||'').trim(),displayName:fd.get('displayName'),deviceName:navigator.userAgent.slice(0,60)})});
       else if(kind==='pair'||kind==='login-pair')res=await api('/workspace/devices/pair/redeem',{method:'POST',body:JSON.stringify({code:String(fd.get('pairCode')||'').replace(/[^0-9A-Za-z]/g,'').toUpperCase(),deviceName:navigator.userAgent.slice(0,60)})});
       else if(kind==='recovery')res=await api('/auth/recover',{method:'POST',body:JSON.stringify({code:String(fd.get('code')||'').trim(),deviceName:navigator.userAgent.slice(0,60)})});
+      else if(kind==='join-existing')res=await api('/workspace/invitations/join',{method:'POST',body:JSON.stringify({token:String(fd.get('token')||'').trim()})});
       else res=await api('/workspace/invitations/redeem',{method:'POST',body:JSON.stringify({token:String(fd.get('token')||'').trim(),displayName:fd.get('displayName'),deviceName:navigator.userAgent.slice(0,60)})});
     }catch(err){
       setAuthLoading(form,false);
       const target={recovery:['authRecoveryCode','authRecoveryErr'],'login-pair':['authPairCode','authPairErr'],
         'login-invite':['authInviteToken','authInviteTokenErr'],pair:[null,'authPairErr'],
-        invite:['authName','authNameErr'],join:['authName','authNameErr'],
+        invite:['authName','authNameErr'],join:['authName','authNameErr'],'join-existing':[null,'authJoinErr'],
         bootstrap:['authBootstrapSecret','authSecretErr']}[kind]||[null,'authNameErr'];
       setAuthFieldError(target[0]?document.getElementById(target[0]):null,target[1],
         'اتصال برقرار نشد؛ اینترنت را بررسی و دوباره تلاش کنید. چیزی که وارد کرده‌اید سر جایش می‌ماند.');
@@ -3933,6 +4063,10 @@ function wireAuthForm(form,bootstrapped){
         show('authBootstrapSecret','authSecretErr','حساب قبلی در سرور وجود دارد و راه‌اندازی دوباره ممکن نیست؛ با مدیر سرور تماس بگیرید.');
       else if(kind==='join')
         show('authName','authNameErr','ساخت حساب ناموفق بود؛ این دعوت معتبر نیست یا منقضی شده است. از دعوت‌کننده لینک تازه بخواهید.');
+      else if(kind==='join-existing'&&code==='already_member')
+        show(null,'authJoinErr','شما هم‌اکنون عضو این فضا هستید؛ دعوت مصرف نشد. با «انصراف و ورود به برنامه» وارد شوید.');
+      else if(kind==='join-existing')
+        show(null,'authJoinErr','پیوستن ناموفق بود؛ این دعوت معتبر نیست یا منقضی شده است. از دعوت‌کننده لینک تازه بخواهید.');
       else if(kind==='invite')
         show('authName','authNameErr','پیوستن ناموفق بود؛ این دعوت معتبر نیست یا منقضی شده است. از دعوت‌کننده لینک تازه بخواهید.');
       else if(kind==='pair')
@@ -3943,6 +4077,15 @@ function wireAuthForm(form,bootstrapped){
         show('authInviteToken','authInviteTokenErr','ورود ناموفق بود؛ کد دعوت را بررسی کنید، یا اگر لینک دعوت دارید همان لینک را باز کنید.');
       else
         show('authName','authNameErr','ورود ناموفق بود؛ کد یا رمز را بررسی کنید.');
+      return;
+    }
+    if(kind==='join-existing'){
+      const wsId=res.data&&res.data.workspaceId;
+      const wsName=res.data&&res.data.workspaceName;
+      clearLandingParams();unmountAuth();
+      if(wsId){ui.view='workspace';ui.room=wsId;}
+      await loadState();
+      toast('به فضای «'+(wsName||'کاری')+'» پیوستید.');
       return;
     }
     await finishAuth(res);
@@ -3969,6 +4112,29 @@ function authInviteStateHTML(kind,status,data){
     :'این لینک دعوت معتبر نیست یا منقضی و لغو شده است. از دعوت‌کننده لینک تازه بخواهید.';
   return '<div class="auth-alert" role="alert">'+ic('alert','sm')+'<span><b>این لینک دیگر کار نمی‌کند</b><br>'+msg+'</span></div>'+
     '<button type="button" class="auth-quiet" data-action="auth-cancel-landing" style="margin-top:8px">رفتن به صفحهٔ ورود</button>';
+}
+function showJoinExisting(token){
+  mountAuth(authJoinExistingHTML(token,CURRENT_USER&&CURRENT_USER.displayName));
+  wireAuthForm(document.getElementById('authForm'),true);
+  api('/workspace/invitations/info',{method:'POST',body:JSON.stringify({token})})
+    .then(({status,data})=>{
+      const state=document.getElementById('authInviteState');
+      const form=document.getElementById('authForm');
+      if(!state||!form)return;
+      state.innerHTML=authInviteStateHTML('invite',status,data||{});
+      const back=state.querySelector('[data-action="auth-cancel-landing"]');
+      if(back){back.dataset.action='join-existing-cancel';back.textContent='ورود به برنامه';}
+      if(status===200&&data.workspaceName)form.hidden=false;
+    })
+    .catch(()=>{
+      const state=document.getElementById('authInviteState');
+      const form=document.getElementById('authForm');
+      if(!state||!form)return;
+      state.innerHTML='<div class="auth-who"><span class="avatar" aria-hidden="true">؟</span>'+
+        '<span><b>فضای کاری</b><span class="sub">دعوت به فضای مشترک</span><br>'+
+        '<span class="auth-chip"><span class="dot"></span>فضای مشترک</span></span></div>';
+      form.hidden=false;
+    });
 }
 function showAuth(bootstrapped,force){
   const landing=landingParams();
@@ -4071,19 +4237,131 @@ if('serviceWorker' in navigator&&navigator.serviceWorker.addEventListener){
     }
   });
 }
+const TRASH_KIND_FA={tasks:'کار',blocks:'بلوک زمانی',habits:'عادت',projects:'پروژه',subtasks:'زیرکار',reports:'گزارش پیشرفت'};
+async function showTrash(){
+  openDialog('<h2>سطل بازیابی</h2><p class="small muted">در حال دریافت حذف‌شده‌ها…</p>');
+  try{
+    const {status,data}=await api('/api/v5/trash');
+    if(status!==200||!Array.isArray(data.items))throw new Error('trash failed');
+    const items=data.items;
+    openDialog('<h2>سطل بازیابی</h2>'+
+      '<p class="small muted">موارد حذف‌شده تا '+faNum(data.retentionDays||30)+' روز اینجا می‌مانند و بعد برای همیشه پاک می‌شوند.</p>'+
+      (items.length?'<div class="link-list">'+items.map(i=>{
+        const d=new Date(i.deletedAt);
+        const when=Number.isNaN(d.getTime())?'':d.toLocaleDateString('fa-IR');
+        const sub=[TRASH_KIND_FA[i.kind]||i.kind,i.workspaceName,i.parentTitle?'در کار «'+i.parentTitle+'»':'',when?'حذف: '+when:''].filter(Boolean).join(' · ');
+        return '<div class="set-row"><span class="grow"><b>'+esc(i.title)+'</b><br><span class="small muted">'+esc(sub)+'</span></span>'+
+          (i.parentDeleted?'<span class="tiny muted">کار والد حذف شده است</span>'
+            :'<button type="button" class="btn ghost sm" data-action="trash-restore" data-kind="'+esc(i.kind)+'" data-id="'+esc(i.id)+'">بازگردانی</button>')+
+          '<button type="button" class="btn danger-ghost sm" data-action="trash-purge" data-kind="'+esc(i.kind)+'" data-id="'+esc(i.id)+'" data-title="'+esc(i.title)+'">حذف همیشگی</button></div>';
+      }).join('')+'</div>'
+      :'<p class="small muted">سطل بازیابی خالی است.</p>')+
+      '<div class="dialog-actions"><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>');
+  }catch(e){
+    openDialog('<h2>سطل بازیابی</h2><p class="small muted">دریافت حذف‌شده‌ها ناموفق بود؛ اتصال را بررسی کنید.</p>'+
+      '<div class="dialog-actions"><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>');
+  }
+}
+async function trashAction(action,kind,id,title){
+  if(action==='purge'&&!confirm('«'+title+'» برای همیشه حذف شود؟ این کار برگشت‌پذیر نیست.'))return;
+  try{
+    const {status,data}=await api('/api/v5/trash/'+action,{method:'POST',body:JSON.stringify({kind:kind,id:id})});
+    if(status!==200){
+      toast(data&&data.error==='parent_deleted'?'اول کار والد را بازگردانی کنید.':'انجام نشد؛ دوباره تلاش کنید.');
+      return;
+    }
+    toast(action==='restore'?'بازگردانی شد.':'برای همیشه حذف شد.');
+    await loadState();
+    showTrash();
+  }catch(e){toast('اتصال برقرار نشد؛ دوباره تلاش کنید.');}
+}
+async function exportDataFile(){
+  try{
+    const {status,data}=await api('/api/v5/export');
+    if(status!==200||!data||data.format!=='karnama-export')throw new Error('export failed');
+    const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
+    const url=URL.createObjectURL(blob);
+    const aEl=document.createElement('a');aEl.href=url;
+    aEl.download='karnama-export-'+dstr(0)+'.json';
+    document.body.appendChild(aEl);aEl.click();aEl.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),2000);
+    toast('فایل JSON داده‌ها دانلود شد.');
+  }catch(e){toast('برون‌بری ناموفق بود؛ اتصال را بررسی و دوباره تلاش کنید.');}
+}
+async function importDataFile(file){
+  let payload;
+  try{payload=JSON.parse(await file.text());}
+  catch(e){toast('فایل JSON معتبر نیست.');return;}
+  if(!confirm('این فایل با داده‌های فعلی شما ادغام می‌شود؛ چیزی حذف یا بازنویسی نمی‌شود. ادامه می‌دهید؟'))return;
+  try{
+    const {status,data}=await api('/api/v5/import',{method:'POST',body:JSON.stringify(payload)});
+    if(status!==200||!data||!data.report){toast('وارد کردن ناموفق بود؛ فایل را بررسی کنید.');return;}
+    const r=data.report;
+    const rows=[
+      ['فضای مشترک تازه',r.workspaces],['تیم',r.teams],['پروژه',r.projects],
+      ['کار',r.tasks],['زیرکار',r.subtasks],['گزارش پیشرفت',r.reports],
+      ['بلوک زمانی',r.blocks],['عادت',r.habits],['ثبت روزانهٔ عادت',r.habitEntries],
+    ].filter(x=>x[1]>0);
+    const skipped=[];
+    if(r.skipped?.teamMembers)skipped.push(faNum(r.skipped.teamMembers)+' عضو تیم (فقط خودتان به تیم‌های واردشده اضافه شدید)');
+    if(r.skipped?.assignees)skipped.push(faNum(r.skipped.assignees)+' واگذاری به دیگران (کارها به خودتان برگشت)');
+    if(r.skipped?.entities)skipped.push(faNum(r.skipped.entities)+' مورد ناقص');
+    openDialog('<h2>گزارش ادغام داده‌ها</h2>'+
+      '<p class="small muted">ادغام انجام شد؛ داده‌های قبلی شما دست‌نخورده ماند.</p>'+
+      (rows.length?'<div class="link-list">'+rows.map(x=>'<div class="set-row"><span class="grow">'+x[0]+'</span><b>'+faNum(x[1])+'</b></div>').join('')+'</div>'
+        :'<p class="small muted">مورد تازه‌ای وارد نشد.</p>')+
+      (skipped.length?'<p class="small" style="margin-top:10px">ردشده‌ها: '+esc(skipped.join('؛ '))+'</p>':'')+
+      '<div class="dialog-actions"><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>');
+    await loadState();
+  }catch(e){toast('وارد کردن ناموفق بود؛ اتصال را بررسی و دوباره تلاش کنید.');}
+}
 async function loadState(){
   const myEpoch=authEpoch;
-  const st=await api('/workspace/status');
+  let st;
+  try{
+    st=await api('/workspace/status');
+  }catch(e){
+    // Network down at boot: if this device has a cached session + state,
+    // open the app on the last synced copy with a clear offline banner
+    // instead of trapping the user on the auth screen. Edits persist as
+    // dirty and sync after reconnect revalidates the session.
+    if(myEpoch!==authEpoch)return;
+    const hint=cachedSessionHint();
+    if(hint&&!landingParams().invite&&!landingParams().join&&!landingParams().pair){
+      CURRENT_USER=hint;
+      OFFLINE_BOOT=true;
+      loadUserCache(hint.id);
+      const ai=document.getElementById('accountInfo');
+      if(ai)ai.textContent=accountRoleLabel();
+      if(!ui.room||!DB.workspaces.some(w=>w.id===ui.room))ui.room=(personalWs()||DB.workspaces[0]||{}).id;
+      DB.workspaces.forEach(w=>{if(ui.calVisible[w.id]===undefined)ui.calVisible[w.id]=true;});
+      unmountAuth();
+      render();
+      setSync('آفلاین — نمایش آخرین نسخهٔ همگام‌شده',true);
+      return;
+    }
+    showAuth(true);
+    render();
+    setSync('اتصال به سرور برقرار نشد؛ اینترنت را بررسی کنید.',true);
+    return;
+  }
   if(myEpoch!==authEpoch)return;
+  OFFLINE_BOOT=false;
   if(st.data.csrfToken)CSRF=st.data.csrfToken;
   if(!st.data.authenticated||!st.data.user){
+    // Server confirms no session: the cached hint must not resurrect it.
+    clearSessionHint();
     resetInMemorySession();
     showAuth(st.data.bootstrapped);
     render();
     return;
   }
   CURRENT_USER=st.data.user;
+  rememberSessionHint(CURRENT_USER);
   startLiveUpdates();
+  // Invite link opened while logged in: join with this account instead
+  // of silently ignoring the link (or forcing a second account).
+  if(landingParams().invite)showJoinExisting(landingParams().invite);
   syncPushSubscription();
   loadUserCache(CURRENT_USER.id);
   const ai=document.getElementById('accountInfo');
@@ -4112,7 +4390,9 @@ async function loadState(){
 }
 document.addEventListener('change',e=>{
   if(e.target.id==='importFile'&&e.target.files[0]){
-    e.target.files[0].text().then(t=>{try{DB=ensureShape(JSON.parse(t));save();render();toast('داده‌ها وارد شد و در حال همگام‌سازی است.');}catch(err){toast('فایل JSON معتبر نیست.');}});
+    const file=e.target.files[0];
+    e.target.value='';
+    importDataFile(file);
   }
 });
 document.addEventListener('click',async e=>{

@@ -499,7 +499,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
   }
   function membersOf(ws) {
     const rows = all(
-      `SELECT u.id, u.display_name AS name, wm.role
+      `SELECT u.id, u.display_name AS name, wm.role, wm.joined_at AS joinedAt
        FROM workspace_memberships wm JOIN users u ON u.id = wm.user_id
        WHERE wm.workspace_id = ? AND wm.status = 'active'
        ORDER BY wm.joined_at ASC`,
@@ -507,7 +507,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     );
     if (!rows.some(r => r.id === ws.owner_user_id)) {
       const owner = get('SELECT id, display_name AS name FROM users WHERE id = ?', ws.owner_user_id);
-      if (owner) rows.unshift({...owner, role: 'owner'});
+      if (owner) rows.unshift({...owner, role: 'owner', joinedAt: null});
     }
     return rows;
   }
@@ -840,7 +840,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       shared: ws.kind === 'shared',
       color: safeColor(ws.color),
       ownerId: ws.owner_user_id,
-      members: members.map(m => ({id: m.id, name: m.name, role: m.role})),
+      members: members.map(m => ({id: m.id, name: m.name, role: m.role, joinedAt: m.joinedAt ?? null})),
       teams,
     };
   }
@@ -1028,12 +1028,14 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         : {assigneeId: null, assigneeName: null};
     }
     const members = membersOf(ws);
-    const sanitize = () => {
-      if (!syncCtx) throw bad('invalid_assignee');
-      warn(syncCtx, 'assignee_sanitized', warnId,
+    const sanitize = (type = 'assignee_sanitized', message = null) => {
+      if (!syncCtx) throw bad(type === 'assignee_ambiguous' ? 'ambiguous_assignee' : 'invalid_assignee');
+      warn(syncCtx, type, warnId, message ||
         'مسئول این کار دیگر عضو این فضا نیست؛ کار به سازنده‌اش برگشت.');
       return {assigneeId: existing?.creator_id ?? user.id, assigneeName: null};
     };
+    const ambiguous = () => sanitize('assignee_ambiguous',
+      'چند عضو این فضا هم‌نام‌اند و مسئول کار از روی نام قابل تشخیص نیست؛ کار به سازنده‌اش برگشت. مسئول را دوباره انتخاب کنید.');
     if (!hasShort && hasId && (input.assigneeId || !hasLongName || !input.assigneeName)) {
       if (!input.assigneeId) return {assigneeId: null, assigneeName: null};
       const member = members.find(m => m.id === input.assigneeId);
@@ -1045,7 +1047,14 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     if (typeof rawName === 'string' && rawName.trim().length > 120) return sanitize();
     const name = cleanString(rawName, {max: 120, error: 'invalid_assignee'});
     if (!name) return {assigneeId: null, assigneeName: null};
-    if (name === 'me' || name === (user.display_name ?? user.displayName)) {
+    if (name === 'me') {
+      return {assigneeId: user.id, assigneeName: null};
+    }
+    if (name === (user.display_name ?? user.displayName)) {
+      // Own display name means self only when it is unique in the
+      // workspace; with a same-name member it is ambiguous, never a guess.
+      const sameName = members.filter(m => m.name === name);
+      if (sameName.length > 1) return ambiguous();
       return {assigneeId: user.id, assigneeName: null};
     }
     if (name === 'team') {
@@ -1054,8 +1063,9 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       if (!teamId) return sanitize();
       return {assigneeId: null, assigneeName: 'team'};
     }
-    const member = members.find(m => m.name === name);
-    if (member) return {assigneeId: member.id, assigneeName: null};
+    const matches = members.filter(m => m.name === name);
+    if (matches.length > 1) return ambiguous();
+    if (matches.length === 1) return {assigneeId: matches[0].id, assigneeName: null};
     if (existing && existing.assignee_name === name && !existing.assignee_id) {
       // Already-stored external assignee name: keep server value.
       return {assigneeId: existing.assignee_id, assigneeName: existing.assignee_name};
@@ -1237,6 +1247,11 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       if (row) return row;
     }
     return null;
+  }
+  // Permanently purged trash ids stay dead: stale sync copies must
+  // never resurrect them (migration 014, mirroring deleted_workspaces).
+  function isPurgedId(id) {
+    return Boolean(id) && Boolean(get('SELECT 1 AS x FROM purged_entities WHERE id = ?', id));
   }
   function normalizeTaskFields(op, input, ws, user, existing = null, {syncCtx = null} = {}) {
     const warnId = input.id ?? existing?.id ?? null;
@@ -1463,21 +1478,24 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     if (wantsMembers) {
       const members = membersOf(ws);
       const wanted = new Set();
+      const addRef = ref => {
+        // ID first, then unique name; an ambiguous name is dropped with a
+        // warning rather than guessing which same-name member was meant.
+        const byId = members.find(m => m.id === ref);
+        if (byId) { wanted.add(byId.id); return; }
+        const byName = members.filter(m => m.name === ref);
+        if (byName.length === 1) wanted.add(byName[0].id);
+        else if (byName.length > 1) warn(syncCtx, 'team_member_ambiguous', team.id,
+          'چند عضو این فضا هم‌نام‌اند؛ عضو هم‌نام از تیم حذف شد تا اشتباهی اضافه نشود.');
+        else warn(syncCtx, 'team_member_missing', team.id,
+          'یکی از اعضای تیم دیگر عضو این فضا نیست و از تیم حذف شد.');
+      };
       if (Array.isArray(input.members)) {
         for (const entry of input.members) {
-          const ref = typeof entry === 'string' ? entry : (entry?.id ?? entry?.name);
-          const member = members.find(m => m.id === ref || m.name === ref);
-          if (member) wanted.add(member.id);
-          else warn(syncCtx, 'team_member_missing', team.id,
-            'یکی از اعضای تیم دیگر عضو این فضا نیست و از تیم حذف شد.');
+          addRef(typeof entry === 'string' ? entry : (entry?.id ?? entry?.name));
         }
       } else {
-        for (const ref of input.memberNames) {
-          const member = members.find(m => m.name === ref);
-          if (member) wanted.add(member.id);
-          else warn(syncCtx, 'team_member_missing', team.id,
-            'یکی از اعضای تیم دیگر عضو این فضا نیست و از تیم حذف شد.');
-        }
+        for (const ref of input.memberNames) addRef(ref);
       }
       const current = new Set(all('SELECT user_id FROM workspace_team_members WHERE team_id = ?', team.id).map(r => r.user_id));
       const same = current.size === wanted.size && [...wanted].every(id => current.has(id));
@@ -1794,6 +1812,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         if (!project) {
           const now = nowMs();
           const id = serverIdFor(`project:${ws.id}`, clientId);
+          if (isPurgedId(id)) continue;
           run(
             'INSERT INTO projects (id, workspace_id, name, color, archived, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
             id, ws.id, fields.name, fields.color, fields.archived, user.id, now, now,
@@ -1879,6 +1898,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         if (!block) {
           const now = nowMs();
           const id = serverIdFor(`block:${user.id}`, clientId);
+          if (isPurgedId(id)) continue;
           run(
             `INSERT INTO time_blocks (id, workspace_id, owner_id, project_id, title, date, start_min, end_min,
              recurrence, weekdays_json, visibility, created_at, updated_at)
@@ -1913,6 +1933,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         if (!habit) {
           const now = nowMs();
           const id = serverIdFor(`habit:${user.id}`, clientId);
+          if (isPurgedId(id)) continue;
           run(
             `INSERT INTO habits (id, user_id, name, type, unit, target, weekly_target, monthly_target,
              weekdays_json, start_date, end_date, reminder_at, archived, sort_order, created_at, updated_at)
@@ -1935,6 +1956,24 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
           habit = get('SELECT * FROM habits WHERE id = ?', habit.id);
         }
         const today = tehranToday();
+        // Full dated entry history (export/import fidelity + past-day
+        // correction beyond the trailing-7 `history` window). Invalid
+        // rows are skipped with a warning, never wedging the sync.
+        // Processed BEFORE `history`/`value`: the projection's entries
+        // echo can be staler than the client's edited trailing window
+        // (e.g. a past day just cleared to 0), and the window must win.
+        if (Array.isArray(entry.entries)) {
+          if (entry.entries.length > 5000) throw bad('invalid_habit_history');
+          for (const item of entry.entries) {
+            if (!item || typeof item !== 'object' || !isValidDate(item.date)
+              || !Number.isFinite(item.value) || item.value < 0) {
+              warn(syncCtx, 'habit_entry_skipped', habit.id,
+                'یک ثبت روزانهٔ عادت نامعتبر بود و رد شد.');
+              continue;
+            }
+            upsertHabitEntry(op, habit, user.id, item.date, item.value, {skipZeroCreate: true});
+          }
+        }
         if (has(entry, 'history') && entry.history !== undefined) {
           if (!Array.isArray(entry.history) || entry.history.length > 366) throw bad('invalid_habit_history');
           entry.history.forEach((item, i) => {
@@ -1981,6 +2020,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         if (!task) {
           const now = nowMs();
           const id = serverIdFor(`task:${ws.id}`, clientId);
+          if (isPurgedId(id)) continue;
           run(
             `INSERT INTO tasks (id, workspace_id, project_id, team_id, title, notes, creator_id,
              assignee_id, assignee_name, due_date, recurrence, status, assignment_status, created_at, updated_at)
@@ -2121,7 +2161,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
             const now = nowMs();
             const id = serverIdFor(`subtask:${task.id}`, clientId);
             const clash = get('SELECT * FROM subtasks WHERE id = ?', id);
-            if (clash) continue; // tombstoned/foreign deterministic id
+            if (clash || isPurgedId(id)) continue; // tombstoned/foreign/purged deterministic id
             if (sortOrder === null) {
               sortOrder = (get(
                 'SELECT MAX(sort_order) AS m FROM subtasks WHERE task_id = ? AND deleted_at IS NULL',
@@ -2199,7 +2239,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
             ? Math.min(Math.trunc(entry.createdAt), now)
             : now;
           const id = serverIdFor(`report:${user.id}`, clientId);
-          if (get('SELECT 1 AS x FROM task_reports WHERE id = ?', id)) continue;
+          if (isPurgedId(id) || get('SELECT 1 AS x FROM task_reports WHERE id = ?', id)) continue;
           run(
             'INSERT INTO task_reports (id, task_id, author_id, body, created_at) VALUES (?, ?, ?, ?, ?)',
             id, task.id, user.id, body, createdAt,
@@ -2403,6 +2443,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       const clientId = cleanId(body.id);
       const id = serverIdFor(`task:${ws.id}`, clientId);
       const clash = get('SELECT * FROM tasks WHERE id = ?', id);
+      if (!clash && isPurgedId(id)) throw new HttpError(409, 'task_purged');
       if (clash) {
         if (!canAccess(workspaceById(clash.workspace_id), user.id)) throw forbidden('unauthorized_workspace');
         throw new HttpError(409, 'task_exists');
@@ -2624,6 +2665,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       const fields = normalizeHabitFields(body, null);
       const now = nowMs();
       const id = existing?.id ?? serverIdFor(`habit:${user.id}`, clientId);
+      if (!existing && isPurgedId(id)) throw new HttpError(409, 'habit_purged');
       if (existing) {
         run('UPDATE habits SET deleted_at = NULL WHERE id = ?', id);
         updateRow(op, 'habits', {...existing, deleted_at: null}, fields, {});
@@ -2741,6 +2783,336 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     }
   }
 
+  // ---- trash bin -------------------------------------------------------------
+  // Soft-deleted entities stay restorable for 30 days, then are purged
+  // opportunistically when the owner lists their trash. Authorization
+  // mirrors the sync deletion rules per entity.
+  const TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+  function trashRows(user) {
+    const items = [];
+    const wsName = id => workspaceById(id)?.name ?? null;
+    for (const r of all('SELECT * FROM tasks WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC')) {
+      const ws = workspaceById(r.workspace_id);
+      if (!canAccess(ws, user.id)) continue;
+      if (r.creator_id !== user.id && !isWsOwner(ws, user.id)) continue;
+      items.push({kind: 'tasks', id: r.id, title: r.title, deletedAt: r.deleted_at, workspaceName: wsName(r.workspace_id), row: r});
+    }
+    for (const r of all('SELECT * FROM time_blocks WHERE deleted_at IS NOT NULL AND owner_id = ? ORDER BY deleted_at DESC', user.id)) {
+      items.push({kind: 'blocks', id: r.id, title: r.title, deletedAt: r.deleted_at, workspaceName: wsName(r.workspace_id), row: r});
+    }
+    for (const r of all('SELECT * FROM habits WHERE deleted_at IS NOT NULL AND user_id = ? ORDER BY deleted_at DESC', user.id)) {
+      items.push({kind: 'habits', id: r.id, title: r.name, deletedAt: r.deleted_at, workspaceName: null, row: r});
+    }
+    for (const r of all('SELECT * FROM projects WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC')) {
+      const ws = workspaceById(r.workspace_id);
+      if (!canAccess(ws, user.id)) continue;
+      if (r.created_by !== user.id && !isWsOwner(ws, user.id)) continue;
+      items.push({kind: 'projects', id: r.id, title: r.name, deletedAt: r.deleted_at, workspaceName: wsName(r.workspace_id), row: r});
+    }
+    for (const r of all('SELECT * FROM subtasks WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC')) {
+      const task = get('SELECT * FROM tasks WHERE id = ?', r.task_id);
+      if (!task) continue;
+      const ws = workspaceById(task.workspace_id);
+      if (!canAccess(ws, user.id)) continue;
+      if (!canEditSubtasks(task, ws, user.id) && r.created_by !== user.id) continue;
+      items.push({kind: 'subtasks', id: r.id, title: r.title, deletedAt: r.deleted_at,
+        workspaceName: wsName(task.workspace_id), parentTitle: task.title,
+        parentDeleted: Boolean(task.deleted_at), row: r});
+    }
+    for (const r of all('SELECT * FROM task_reports WHERE deleted_at IS NOT NULL AND author_id = ? ORDER BY deleted_at DESC', user.id)) {
+      const task = get('SELECT * FROM tasks WHERE id = ?', r.task_id);
+      items.push({kind: 'reports', id: r.id, title: String(r.body).slice(0, 80), deletedAt: r.deleted_at,
+        workspaceName: task ? wsName(task.workspace_id) : null,
+        parentTitle: task?.title ?? null, parentDeleted: !task || Boolean(task.deleted_at), row: r});
+    }
+    return items.sort((a, b) => b.deletedAt - a.deletedAt);
+  }
+  const TRASH_TABLES = {
+    tasks: 'tasks', blocks: 'time_blocks', habits: 'habits',
+    projects: 'projects', subtasks: 'subtasks', reports: 'task_reports',
+  };
+  function purgeTrashItem(item) {
+    run(`DELETE FROM ${TRASH_TABLES[item.kind]} WHERE id = ?`, item.id);
+    run('INSERT OR IGNORE INTO purged_entities (id, kind, purged_at) VALUES (?, ?, ?)',
+      item.id, item.kind, nowMs());
+  }
+  function listTrash(user) {
+    ensurePersonalIfNeeded(user.id);
+    const cutoff = nowMs() - TRASH_RETENTION_MS;
+    return tx(() => {
+      const items = trashRows(user);
+      const alive = [];
+      let purged = 0;
+      for (const item of items) {
+        if (item.deletedAt < cutoff) { purgeTrashItem(item); purged += 1; }
+        else alive.push(item);
+      }
+      if (purged) bumpVersions([user.id]);
+      return {
+        retentionDays: 30,
+        items: alive.map(({row, ...rest}) => rest),
+      };
+    });
+  }
+  function trashAction(user, body, action) {
+    const kind = body?.kind;
+    const id = body?.id;
+    if (!TRASH_TABLES[kind] || typeof id !== 'string') throw bad('invalid_trash_item');
+    return tx(() => {
+      const item = trashRows(user).find(i => i.kind === kind && i.id === id);
+      if (!item) throw new HttpError(404, 'trash_item_not_found');
+      if (action === 'purge') {
+        purgeTrashItem(item);
+      } else {
+        if (item.parentDeleted) throw new HttpError(409, 'parent_deleted');
+        const table = TRASH_TABLES[kind];
+        const hasVersion = kind !== 'reports';
+        run(`UPDATE ${table} SET deleted_at = NULL${hasVersion ? ', version = version + 1, updated_at = ?' : ''} WHERE id = ?`,
+          ...(hasVersion ? [nowMs(), id] : [id]));
+        if (kind === 'tasks') history(id, user.id, 'restored');
+      }
+      bumpVersions([user.id]);
+      return {ok: true, kind, id, action};
+    });
+  }
+
+  // ---- export / import -------------------------------------------------------
+  // Export is the exporter's own view (projection) plus the FULL habit
+  // entry history (projection carries only the trailing 7 days). Private
+  // plans in it are the exporter's only, by construction of projection().
+  function exportData(user) {
+    ensurePersonalIfNeeded(user.id);
+    const state = projection(user);
+    for (const habit of state.habits) {
+      habit.entries = all(
+        'SELECT date, value FROM habit_entries WHERE habit_id = ? AND user_id = ? ORDER BY date ASC',
+        habit.id, user.id,
+      );
+    }
+    return {
+      format: 'karnama-export',
+      version: 1,
+      exportedAt: new Date(nowMs()).toISOString(),
+      exporter: {id: user.id, name: user.display_name ?? user.displayName ?? userName(user.id)},
+      state,
+    };
+  }
+
+  // Import is an honest MERGE with full id remapping: nothing is
+  // overwritten or deleted, foreign ids never enter the DB, shared
+  // workspaces are recreated as new workspaces owned by the importer
+  // (other members are not added), and every skipped/adjusted entity is
+  // counted in the returned report. Safe into any account, including the
+  // exporter's own (it duplicates rather than wedging sync).
+  function importData(user, payload) {
+    const data = payload?.format === 'karnama-export' ? payload.state : payload;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw bad('invalid_import');
+    const arr = key => {
+      const v = data[key];
+      if (v === undefined) return [];
+      if (!Array.isArray(v) || v.length > 20000) throw bad('invalid_import');
+      return v.filter(x => x && typeof x === 'object');
+    };
+    const str = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
+    const dateOrNull = v => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : null);
+    const tsOrNow = v => (Number.isFinite(v) && v > 0 ? Math.trunc(v) : nowMs());
+    const exporterId = payload?.exporter?.id || data.user?.id || null;
+    const report = {
+      workspaces: 0, teams: 0, projects: 0, tasks: 0, subtasks: 0,
+      reports: 0, blocks: 0, habits: 0, habitEntries: 0,
+      skipped: {teamMembers: 0, assignees: 0, entities: 0},
+    };
+    return tx(() => {
+      ensurePersonal(user.id);
+      const now = nowMs();
+      const personal = get(
+        "SELECT * FROM workspaces WHERE owner_user_id = ? AND kind = 'personal'", user.id);
+      // Workspaces: personal merges into importer's personal; shared are
+      // recreated owned by the importer.
+      const wsMap = new Map();
+      for (const ws of arr('workspaces')) {
+        if (!ws.id) continue;
+        if (!ws.shared && ws.kind !== 'shared') { wsMap.set(ws.id, personal.id); continue; }
+        const id = randomUUID();
+        run(
+          'INSERT INTO workspaces (id, name, owner_user_id, bootstrap_completed, created_at, kind, color) VALUES (?, ?, ?, 0, ?, ?, ?)',
+          id, str(ws.name, 120) || 'فضای واردشده', user.id, now, 'shared',
+          typeof ws.color === 'string' && HEX_COLOR_RE.test(ws.color) ? ws.color : null,
+        );
+        wsMap.set(ws.id, id);
+        report.workspaces += 1;
+      }
+      const mapWs = ref => wsMap.get(ref) || personal.id;
+      // Teams (members other than the importer cannot be added).
+      const teamMap = new Map();
+      for (const ws of arr('workspaces')) {
+        for (const team of Array.isArray(ws.teams) ? ws.teams : []) {
+          if (!team?.id || !team.name) continue;
+          const id = randomUUID();
+          run('INSERT INTO workspace_teams (id, workspace_id, name, created_by, created_at) VALUES (?, ?, ?, ?, ?)',
+            id, mapWs(ws.id), str(team.name, 120), user.id, now);
+          teamMap.set(team.id, id);
+          report.teams += 1;
+          const memberRefs = Array.isArray(team.members) ? team.members : [];
+          let importerInTeam = false;
+          for (const ref of memberRefs) {
+            if (ref === exporterId || ref === user.id) importerInTeam = true;
+            else report.skipped.teamMembers += 1;
+          }
+          if (importerInTeam) {
+            run('INSERT OR IGNORE INTO workspace_team_members (team_id, user_id) VALUES (?, ?)', id, user.id);
+          }
+        }
+      }
+      // Projects (archived preserved).
+      const projectMap = new Map();
+      for (const pr of arr('projects')) {
+        if (!pr.id || !pr.name) { report.skipped.entities += 1; continue; }
+        const id = randomUUID();
+        run(
+          'INSERT INTO projects (id, workspace_id, name, color, archived, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          id, mapWs(pr.ws || pr.workspaceId), str(pr.name, 120),
+          typeof pr.color === 'string' && HEX_COLOR_RE.test(pr.color) ? pr.color : null,
+          pr.archived ? 1 : 0, user.id, now, now,
+        );
+        projectMap.set(pr.id, id);
+        report.projects += 1;
+      }
+      // Blocks first so private plans can link to them.
+      const blockMap = new Map();
+      for (const b of arr('blocks')) {
+        const start = Number.isFinite(b.start) ? b.start : b.startMin;
+        const end = Number.isFinite(b.end) ? b.end : b.endMin;
+        if (!b.id || !b.title || !Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+          report.skipped.entities += 1; continue;
+        }
+        const id = randomUUID();
+        run(
+          `INSERT INTO time_blocks (id, workspace_id, owner_id, project_id, title, date,
+             start_min, end_min, recurrence, weekdays_json, visibility, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, mapWs(b.ws || b.workspaceId), user.id,
+          projectMap.get(b.project || b.projectId) || null,
+          str(b.title, 500), dateOrNull(b.date),
+          Math.max(0, Math.min(1440, Math.trunc(start))),
+          Math.max(0, Math.min(1440, Math.trunc(end))),
+          cleanRecurrence(b.recurrence || null),
+          Array.isArray(b.weekdays) ? JSON.stringify(cleanWeekdays(b.weekdays)) : null,
+          b.visibility === 'shared' ? 'shared' : 'personal', now, now,
+        );
+        blockMap.set(b.id, id);
+        report.blocks += 1;
+      }
+      // Tasks + importer's private plan.
+      const taskMap = new Map();
+      for (const t of arr('tasks')) {
+        if (!t.id || !t.title) { report.skipped.entities += 1; continue; }
+        const wsId = mapWs(t.ws || t.workspaceId);
+        const teamId = t.teamId ? (teamMap.get(t.teamId) || null) : null;
+        let assigneeId = null;
+        let assigneeName = null;
+        if (t.assignee === 'team' && teamId) assigneeName = 'team';
+        else if (t.assignee === 'me' || (exporterId && t.assigneeId === exporterId)) assigneeId = user.id;
+        else if (t.assigneeId || (t.assignee && t.assignee !== 'me')) {
+          // Someone else's assignment cannot transfer; task lands with
+          // the importer and the report says so.
+          assigneeId = user.id;
+          report.skipped.assignees += 1;
+        }
+        const status = ['open', 'in_progress', 'done'].includes(t.status)
+          ? t.status : (t.done ? 'done' : 'open');
+        const id = randomUUID();
+        run(
+          `INSERT INTO tasks (id, workspace_id, project_id, team_id, title, notes, creator_id,
+             assignee_id, assignee_name, due_date, recurrence, status, assignment_status,
+             created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?)`,
+          id, wsId, projectMap.get(t.project || t.projectId) || null, teamId,
+          str(t.title, 500), str(t.notes, 10000), user.id,
+          assigneeId, assigneeName, dateOrNull(t.due || t.dueDate),
+          cleanRecurrence(t.recurrence || null), status,
+          tsOrNow(t.createdAt), now,
+        );
+        taskMap.set(t.id, id);
+        report.tasks += 1;
+        const planned = dateOrNull(t.planned);
+        const reminder = typeof t.reminderAt === 'string' ? t.reminderAt.slice(0, 64)
+          : (typeof t.reminder === 'string' ? t.reminder.slice(0, 64) : null);
+        const privateNote = str(t.privateNote, 10000) || null;
+        const blockId = t.blockId ? (blockMap.get(t.blockId) || null) : null;
+        if (planned || reminder || privateNote || blockId) {
+          run(
+            `INSERT INTO private_plans (task_id, user_id, planned_date, reminder_at, private_note, block_id, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            id, user.id, planned, reminder, privateNote, blockId, now,
+          );
+        }
+        if (blockId) {
+          run('INSERT OR IGNORE INTO task_block_links (task_id, block_id) VALUES (?, ?)', id, blockId);
+        }
+      }
+      for (const s of arr('subtasks')) {
+        const taskId = taskMap.get(s.taskId);
+        if (!taskId || !s.title) { report.skipped.entities += 1; continue; }
+        run(
+          `INSERT INTO subtasks (id, task_id, title, done, sort_order, created_by, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          randomUUID(), taskId, str(s.title, 500), s.done ? 1 : 0,
+          Number.isFinite(s.sortOrder) ? Math.trunc(s.sortOrder) : 0,
+          user.id, tsOrNow(s.createdAt), now,
+        );
+        report.subtasks += 1;
+      }
+      for (const r of arr('reports')) {
+        const taskId = taskMap.get(r.taskId);
+        if (!taskId || !r.body) { report.skipped.entities += 1; continue; }
+        run(
+          'INSERT INTO task_reports (id, task_id, author_id, body, created_at) VALUES (?, ?, ?, ?, ?)',
+          randomUUID(), taskId, user.id, str(r.body, 10000), tsOrNow(r.createdAt),
+        );
+        report.reports += 1;
+      }
+      // Habits with FULL entry history, dates preserved exactly.
+      for (const h of arr('habits')) {
+        if (!h.id || !h.name) { report.skipped.entities += 1; continue; }
+        const id = randomUUID();
+        run(
+          `INSERT INTO habits (id, user_id, name, type, unit, target, weekly_target,
+             monthly_target, weekdays_json, start_date, end_date, reminder_at,
+             archived, sort_order, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, user.id, str(h.name, 120),
+          ['bool', 'qty', 'duration', 'count'].includes(h.type) ? h.type : 'bool',
+          str(h.unit, 32) || null,
+          Number.isFinite(h.target) ? h.target : null,
+          Number.isFinite(h.weeklyTarget) ? h.weeklyTarget : null,
+          Number.isFinite(h.monthlyTarget) ? h.monthlyTarget : null,
+          Array.isArray(h.weekdays) ? JSON.stringify(cleanWeekdays(h.weekdays)) : null,
+          dateOrNull(h.startDate), dateOrNull(h.endDate),
+          typeof h.reminder === 'string' ? h.reminder.slice(0, 64) : null,
+          h.archived ? 1 : 0,
+          Number.isFinite(h.sortOrder) ? Math.trunc(h.sortOrder) : 0,
+          now, now,
+        );
+        report.habits += 1;
+        const entries = Array.isArray(h.entries) ? h.entries : [];
+        for (const e of entries) {
+          const date = dateOrNull(e?.date);
+          if (!date || !Number.isFinite(e.value)) continue;
+          run(
+            `INSERT INTO habit_entries (id, habit_id, user_id, date, value, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(habit_id, date) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+            randomUUID(), id, user.id, date, e.value, now, now,
+          );
+          report.habitEntries += 1;
+        }
+      }
+      bumpVersions([user.id]);
+      return {ok: true, report};
+    });
+  }
+
   // ---- router ------------------------------------------------------------------
   const handler = async (request, response, ctx = {}) => {
     const url = ctx.url ?? new URL(request.url, `http://${request.headers?.host || 'localhost'}`);
@@ -2825,6 +3197,25 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
             if (pending && typeof pending.catch === 'function') pending.catch(() => {});
           } catch { /* calendar sync must never fail state sync */ }
         }
+        return true;
+      }
+      if (rest.length === 1 && rest[0] === 'trash') {
+        if (method === 'GET') { reply(200, listTrash(user)); return true; }
+        reply(405, {error: 'method_not_allowed'}); return true;
+      }
+      if (rest.length === 2 && rest[0] === 'trash' && (rest[1] === 'restore' || rest[1] === 'purge')) {
+        if (method !== 'POST') { reply(405, {error: 'method_not_allowed'}); return true; }
+        reply(200, trashAction(user, await readJsonBody(request, ctx), rest[1]));
+        return true;
+      }
+      if (rest.length === 1 && rest[0] === 'export') {
+        if (method !== 'GET') { reply(405, {error: 'method_not_allowed'}); return true; }
+        reply(200, exportData(user));
+        return true;
+      }
+      if (rest.length === 1 && rest[0] === 'import') {
+        if (method !== 'POST') { reply(405, {error: 'method_not_allowed'}); return true; }
+        reply(200, importData(user, await readJsonBody(request, ctx)));
         return true;
       }
       if (rest[0] === 'tasks' && rest.length === 1) {

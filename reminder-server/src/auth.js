@@ -300,6 +300,62 @@ export function redeemInvitation(db, { token, displayName, deviceName = 'مرو�
   }
 }
 
+// Existing-account join: an already-authenticated user opens a workspace
+// invite link and joins with their current account instead of creating a
+// second one. Same single-use/expiry/revoke semantics as redeemInvitation;
+// an already-active member gets a clear 409 and the invite is NOT consumed.
+export function joinWorkspaceInvitation(db, { token, userId }) {
+  const tokenHash = hashToken(token);
+  const now = Date.now();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const inv = db.prepare(
+      `SELECT i.id, i.workspace_id, i.expires_at, i.redeemed_at, i.revoked_at,
+              w.name AS workspace_name, u.disabled_at AS inviter_disabled_at
+       FROM workspace_invitations i
+       JOIN workspaces w ON w.id = i.workspace_id
+       LEFT JOIN users u ON u.id = i.created_by
+       WHERE i.token_hash = ?`
+    ).get(tokenHash);
+    if (!inv || inv.revoked_at || inv.redeemed_at || inv.expires_at <= now || inv.inviter_disabled_at) {
+      db.exec('ROLLBACK');
+      return { status: 400, error: 'invalid_or_expired_invitation' };
+    }
+    const existing = db.prepare(
+      'SELECT role, status FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?'
+    ).get(inv.workspace_id, userId);
+    if (existing && existing.status === 'active') {
+      db.exec('ROLLBACK');
+      return { status: 409, error: 'already_member', workspaceId: inv.workspace_id, workspaceName: inv.workspace_name };
+    }
+    const upd = db.prepare(
+      'UPDATE workspace_invitations SET redeemed_at = ?, redeemed_by = ? WHERE id = ? AND redeemed_at IS NULL AND revoked_at IS NULL AND expires_at > ?'
+    ).run(now, userId, inv.id, now);
+    if (upd.changes === 0) {
+      db.exec('ROLLBACK');
+      return { status: 409, error: 'invitation_already_redeemed' };
+    }
+    if (existing) {
+      // Previously removed member rejoining via a fresh invite.
+      db.prepare(
+        "UPDATE workspace_memberships SET role = 'member', status = 'active', joined_at = ?, revoked_at = NULL, revoked_by = NULL WHERE workspace_id = ? AND user_id = ?"
+      ).run(now, inv.workspace_id, userId);
+    } else {
+      db.prepare(
+        'INSERT INTO workspace_memberships (workspace_id, user_id, role, status, joined_at) VALUES (?, ?, ?, ?, ?)'
+      ).run(inv.workspace_id, userId, 'member', 'active', now);
+    }
+    audit(db, { workspaceId: inv.workspace_id, actorUserId: userId, eventType: 'invitation_joined_existing', targetId: inv.id, now });
+    const notifyUserIds = workspaceMemberIds(db, inv.workspace_id);
+    bumpSyncVersions(db, notifyUserIds, now);
+    db.exec('COMMIT');
+    return { status: 200, ok: true, workspaceId: inv.workspace_id, workspaceName: inv.workspace_name, notifyUserIds };
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+}
+
 export function authenticateSession(db, request) {
   const cookies = parseCookies(request);
   let token = cookies[SESSION_COOKIE_NAME] || '';

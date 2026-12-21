@@ -14,6 +14,7 @@ import {
   listInvitations,
   invitationInfo,
   redeemInvitation,
+  joinWorkspaceInvitation,
   authenticateSession,
   verifyCsrf,
   sessionCookieHeader,
@@ -437,6 +438,15 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
         v5Handler.closeStreams({sessionId: user.session.sessionId});
         response.setHeader('Set-Cookie', clearSessionCookieHeader({ secure: isHttps }));
         return reply(200, { ok: true });
+      }
+      if (path === '/workspace/invitations/join' && request.method === 'POST') {
+        const parsed = await readJsonBody(request, 4096);
+        if (!parsed.ok) return reply(parsed.status, { error: parsed.error });
+        const res = joinWorkspaceInvitation(db, { token: parsed.data?.token || '', userId: user.id });
+        if (!res.error) notifyAuthChange(res);
+        return reply(res.status, res.error
+          ? { error: res.error, workspaceId: res.workspaceId || null, workspaceName: res.workspaceName || null }
+          : { ok: true, workspaceId: res.workspaceId, workspaceName: res.workspaceName });
       }
       if (path === '/workspace/invitations' && request.method === 'POST') {
         const parsed = await readJsonBody(request, 4096);
