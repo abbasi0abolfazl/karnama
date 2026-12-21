@@ -80,8 +80,8 @@ test('task detail: full page replaces the slide-over panel', () => {
   assert.match(source, /data-task-status/);
   assert.match(source, /\['open','in_progress','done'\]/);
   // Main + side columns from the prototype.
-  for (const label of ['جزئیات', 'توضیحات', 'زیرکارها', 'فعالیت', 'گزارش‌ها',
-    'تاریخچه', 'افراد', 'تاریخ‌ها', 'پیشرفت', 'برنامهٔ شخصی من']) {
+  for (const label of ['توضیحات', 'زیرکارها', 'فعالیت', 'گزارش‌ها',
+    'تاریخچه', 'مشخصات', 'برنامهٔ شخصی من']) {
     assert.ok(source.includes(label), `detail page shows «${label}»`);
   }
   assert.match(html, /\.td-layout\{display:grid;grid-template-columns:minmax\(0,1fr\) 300px/);
@@ -112,7 +112,8 @@ test('task detail: subtask/report CRUD wiring, voice, close warning', () => {
 test('task detail: privacy copy and card progress/report snippet', () => {
   assert.match(source, /گزارش‌ها فقط برای خودتان دیده می‌شوند/);
   assert.match(source, /یادداشت خصوصی شما جدا و محرمانه می‌ماند/);
-  assert.match(source, /زیرکارها: /);
+  assert.ok(!source.includes('td-chev'), 'decorative chevrons removed');
+  assert.match(source, /td-meta-line/);
   assert.match(source, /آخرین گزارش: /);
   // Sync payload: status+done pair kept, server-owned history stripped,
   // subtasks/reports ride whole-state sync with pending deletions.

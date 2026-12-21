@@ -831,18 +831,30 @@ const NAV=[
   {id:'calendar',label:'تقویم',icon:'cal'},
   {id:'habits',label:'عادت‌ها',icon:'habit'},
   {id:'projects',label:'پروژه‌ها',icon:'proj'},
-  {id:'workspace',label:'فضای کاری',icon:'room',sec:'فضاها'},
+  {id:'workspace',label:'فضای کاری',icon:'room'},
   {id:'review',label:'مرور هفتگی',icon:'review'},
   {id:'settings',label:'تنظیمات',icon:'settings'}
 ];
 function renderNav(){
   const inbox=inboxTasks().length;
   const activeView=ui.view==='task'?(ui.prevView||'today'):ui.view;
-  $('#sideNav').innerHTML=NAV.map(n=>
-    (n.sec?'<div class="nav-sec">'+n.sec+'</div>':'')+
-    '<button type="button" class="nav-item'+(activeView===n.id?' active':'')+'" data-nav="'+n.id+'" '+(activeView===n.id?'aria-current="page"':'')+'>'+ic(n.icon)+'<span>'+n.label+'</span>'+
-    (n.badge&&n.badge()?'<span class="badge" aria-label="'+faNum(n.badge())+' کار دریافتی">'+faNum(n.badge())+'</span>':'')+'</button>'
-  ).join('');
+  const item=n=>'<button type="button" class="nav-item'+(activeView===n.id?' active':'')+'" data-nav="'+n.id+'" '+(activeView===n.id?'aria-current="page"':'')+' title="'+n.label+'">'+ic(n.icon)+'<span>'+n.label+'</span>'+
+    (n.badge&&n.badge()?'<span class="badge" aria-label="'+faNum(n.badge())+' کار دریافتی">'+faNum(n.badge())+'</span>':'')+'</button>';
+  const wsItems=DB.workspaces.map(w=>{
+    const open=DB.tasks.filter(t=>t.ws===w.id&&!t.done).length;
+    const active=activeView==='workspace'&&ui.room===w.id;
+    return '<button type="button" class="nav-item side-ws'+(active?' active':'')+'" data-action="room-go" data-id="'+esc(w.id)+'" '+(active?'aria-current="page"':'')+' title="'+esc(w.name)+'">'+
+      '<span class="dot" style="background:'+safeColor(w.color)+'"></span><span class="ws-name">'+esc(w.name)+'</span>'+
+      (open?'<span class="badge" aria-label="'+faNum(open)+' کار باز">'+faNum(open)+'</span>':'')+'</button>';
+  }).join('');
+  $('#sideNav').innerHTML=
+    '<div class="side-quick">'+
+      '<button type="button" class="btn primary side-add" data-action="new-task" title="افزودن کار (n)">'+ic('plus','sm')+'<span>افزودن کار</span></button>'+
+      '<button type="button" class="btn mic-btn side-mic" data-action="voice-new" aria-label="ضبط صدا و افزودن کار با گفتار" title="ضبط صدا">'+ic('mic','sm')+'</button>'+
+    '</div>'+
+    NAV.slice(0,5).map(item).join('')+
+    '<div class="nav-sec">فضاهای کاری</div>'+wsItems+
+    NAV.slice(5).map(item).join('');
   const main=[NAV[0],NAV[1],NAV[2],NAV[3]];
   const moreActive=['projects','workspace','review','settings'].includes(activeView);
   $('#bottomNav').innerHTML=main.map(n=>
@@ -859,10 +871,9 @@ function checkBtn(t){
 }
 function taskMeta(t,opts){
   opts=opts||{};const bits=[];
-  if(wsById(t.ws).shared)bits.push(wsTag(t.ws));
+  if(wsById(t.ws).shared&&!opts.hideWs)bits.push(wsTag(t.ws));
   const p=projById(t.project);
-  if(p)bits.push('<span class="tag"><span class="dot" style="background:'+safeColor(p.color,'#A8AFBB')+'"></span>'+esc(p.name)+'</span>');
-  else if(!wsById(t.ws).shared)bits.push('<span class="m">'+ic('lock','sm')+'شخصی · خصوصی</span>');
+  if(p&&!opts.hideProject)bits.push('<span class="tag"><span class="dot" style="background:'+safeColor(p.color,'#A8AFBB')+'"></span>'+esc(p.name)+'</span>');
   const tm=t.teamId?teamById(t.ws,t.teamId):null;
   if(tm)bits.push('<span class="m">'+ic('users','sm')+'تیم '+esc(tm.name)+'</span>');
   if(t.from&&t.inbox)bits.push('<span class="m">'+ic('inbox','sm')+'از '+esc(t.from)+'</span>');
@@ -870,13 +881,12 @@ function taskMeta(t,opts){
   if(taskStatusOf(t)==='in_progress')bits.push('<span class="tag" style="color:var(--amber);border-color:rgba(242,196,109,.45)">در حال انجام</span>');
   const subProg=subtaskProgressOf(DB.subtasks,t.id);
   const progTotal=subProg.total||t.subtaskProgress?.total||0;
-  if(progTotal)bits.push('<span class="m">'+ic('tasks','sm')+'زیرکارها: '+faNum(subProg.total?subProg.done:(t.subtaskProgress?.done||0))+' از '+faNum(progTotal)+'</span>');
+  if(progTotal)bits.push('<span class="m">'+ic('tasks','sm')+faNum(subProg.total?subProg.done:(t.subtaskProgress?.done||0))+'/'+faNum(progTotal)+'</span>');
   if(opts.showAssignee&&t.assignee&&t.assignee!=='me')bits.push('<span class="m">'+ic('users','sm')+'مسئول: '+esc(assigneeLabel(t.assignee))+'</span>');
-  if(opts.showAssignee&&t.assignee==='me'&&wsById(t.ws).shared)bits.push('<span class="m">'+ic('users','sm')+'مسئول: من</span>');
-  if(t.sooner&&!t.done)bits.push('<span class="tag sooner-tag">'+ic('flag','sm')+'بهتر است زودتر</span>');
+  if(t.sooner&&!t.done&&!canToggleSooner(t))bits.push('<span class="tag sooner-tag">'+ic('flag','sm')+'بهتر است زودتر</span>');
   if(t.due){
     const over=!t.done&&offOf(t.due)<0;
-    bits.push('<span class="m'+(over?' overdue':'')+'">'+ic('cal','sm')+'مهلت '+dateLabel(t.due)+(over?' (گذشته)':'')+'</span>');
+    if(!opts.countdown)bits.push('<span class="m'+(over?' overdue':'')+'">'+ic('cal','sm')+'مهلت '+dateLabel(t.due)+(over?' (گذشته)':'')+'</span>');
     if(opts.countdown&&!t.done){
       const cd=deadlineCountdown(t.due,dstr(0));
       bits.push('<span class="tag countdown'+(cd.tone?' '+cd.tone:'')+'">'+(cd.days<=0?'امروز سررسید است':cd.days===1?'۱ روز مانده':faNum(cd.days)+' روز مانده')+'</span>');
@@ -886,11 +896,11 @@ function taskMeta(t,opts){
     const age=taskAgeDays(t,dstr(0));
     bits.push('<span class="m">'+ic('clock','sm')+(age===0?'امروز ثبت شده':age===1?'۱ روز است اینجاست':faNum(age)+' روز است اینجاست')+'</span>');
   }
-  if(t.planned&&t.planned!==t.due)bits.push('<span class="m">'+ic('lock','sm')+'برنامهٔ من: '+dateLabel(t.planned)+'</span>');
+  if(t.planned&&t.planned!==t.due&&!(opts.hidePlannedToday&&t.planned===dstr(0)))bits.push('<span class="m">'+ic('lock','sm')+'برنامهٔ من: '+dateLabel(t.planned)+'</span>');
   if(t.reminder)bits.push('<span class="m">'+ic('bell','sm')+'یادآور '+esc(t.reminder)+'</span>');
   if(t.recurrence)bits.push('<span class="m">'+ic('repeat','sm')+esc(t.recurrence)+'</span>');
   if(t.blockId&&blockById(t.blockId)){const b=blockById(t.blockId);bits.push('<span class="m">'+ic('clock','sm')+esc(b.title)+' '+timeLabel(b.start)+'</span>');}
-  return '<div class="task-meta">'+bits.join('')+'</div>';
+  return bits.length?'<div class="task-meta">'+bits.join('')+'</div>':'';
 }
 /* Who may flip «بهتر است زودتر»: creator / workspace owner / assignee
    (mirrors the server: shared-field editors plus the assignee, like
@@ -910,8 +920,8 @@ function taskRow(t,opts){
   return '<div class="task-row'+(t.done?' is-done':'')+'">'+checkBtn(t)+
     '<button type="button" class="task-main" data-action="open-task" data-id="'+esc(t.id)+'" aria-label="جزئیات کار «'+esc(t.title)+'»">'+
     '<span class="task-title">'+esc(t.title)+'</span>'+taskMeta(t,opts)+repSnippet+'</button>'+
-    '<span class="row-actions">'+soonerBtn(t)+'<button type="button" data-action="edit-task" data-id="'+esc(t.id)+'" aria-label="ویرایش «'+esc(t.title)+'»">'+ic('edit','sm')+'</button>'+
-    '<button type="button" data-action="delete-task" data-id="'+esc(t.id)+'" aria-label="حذف «'+esc(t.title)+'»">'+ic('trash','sm')+'</button></span></div>';
+    '<span class="row-actions">'+soonerBtn(t)+'<button type="button" data-action="edit-task" data-id="'+esc(t.id)+'" aria-label="ویرایش «'+esc(t.title)+'»" title="ویرایش">'+ic('edit','sm')+'</button>'+
+    '<button type="button" data-action="delete-task" data-id="'+esc(t.id)+'" aria-label="حذف «'+esc(t.title)+'»" title="حذف">'+ic('trash','sm')+'</button></span></div>';
 }
 function emptyState(big,sub,btnLabel,btnAction){
   return '<div class="empty"><div class="big">'+big+'</div><div>'+sub+'</div>'+
@@ -1063,16 +1073,16 @@ function habitRow(h,full){
     '<span class="habit-name">'+esc(h.name)+'</span>'+
     (h.type!=='bool'?'<span class="habit-val"><b>'+faNum(h.value)+'</b> از '+faNum(h.target)+' '+esc(h.unit)+'</span>':'<span class="habit-val">'+(h.value?'امروز انجام شد':'هنوز ثبت نشده')+'</span>')+
     (habitDueOn(h,dstr(0))?habitControls(h):'<span class="week-note">امروز روز این عادت نیست</span>')+
-    (full?'<button type="button" class="icon-btn" data-action="habit-move" data-id="'+esc(h.id)+'" data-d="-1" aria-label="بالا بردن «'+esc(h.name)+'»" style="width:38px;height:38px">↑</button>'
-      +'<button type="button" class="icon-btn" data-action="habit-move" data-id="'+esc(h.id)+'" data-d="1" aria-label="پایین بردن «'+esc(h.name)+'»" style="width:38px;height:38px">↓</button>'
-      +'<button type="button" class="icon-btn" data-action="edit-habit" data-id="'+esc(h.id)+'" aria-label="ویرایش عادت «'+esc(h.name)+'»" style="width:38px;height:38px">'+ic('edit','sm')+'</button>'
-      +'<button type="button" class="icon-btn" data-action="archive-habit" data-id="'+esc(h.id)+'" aria-label="آرشیو عادت «'+esc(h.name)+'»" style="width:38px;height:38px">'+ic('archive','sm')+'</button>'
-      +'<button type="button" class="icon-btn" data-action="delete-habit" data-id="'+esc(h.id)+'" aria-label="حذف عادت «'+esc(h.name)+'»" style="width:38px;height:38px">'+ic('trash','sm')+'</button>':'')+
+    (full?'<button type="button" class="icon-btn" data-action="habit-move" data-id="'+esc(h.id)+'" data-d="-1" aria-label="بالا بردن «'+esc(h.name)+'»" title="بالا">↑</button>'
+      +'<button type="button" class="icon-btn" data-action="habit-move" data-id="'+esc(h.id)+'" data-d="1" aria-label="پایین بردن «'+esc(h.name)+'»" title="پایین">↓</button>'
+      +'<button type="button" class="icon-btn" data-action="edit-habit" data-id="'+esc(h.id)+'" aria-label="ویرایش عادت «'+esc(h.name)+'»" title="ویرایش">'+ic('edit','sm')+'</button>'
+      +'<button type="button" class="icon-btn" data-action="archive-habit" data-id="'+esc(h.id)+'" aria-label="آرشیو عادت «'+esc(h.name)+'»" title="آرشیو">'+ic('archive','sm')+'</button>'
+      +'<button type="button" class="icon-btn" data-action="delete-habit" data-id="'+esc(h.id)+'" aria-label="حذف عادت «'+esc(h.name)+'»" title="حذف">'+ic('trash','sm')+'</button>':'')+
     '</div>'+
     '<div class="progress" role="progressbar" aria-valuenow="'+pct+'" aria-valuemin="0" aria-valuemax="100" aria-label="پیشرفت امروز '+esc(h.name)+'"><i style="width:'+pct+'%"></i></div>'+
     '<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap"><span class="week-note">هدف هفتگی: <b>'+faNum(habitWeeklyProgress(h,dstr(0)).done)+' از '+faNum(habitWeeklyProgress(h,dstr(0)).target)+' روز</b></span>'+
     (h.reminder?'<span class="week-note">'+ic('bell','sm')+' یادآور ساعت '+esc(faNum(String(h.reminder).match(/\d{1,2}:\d{2}/)?.[0]||h.reminder))+'</span>':'')+
-    (done?'<span class="week-note"><b>هدف امروز محقق شد</b></span>':'<span class="week-note">'+faNum(pct)+'٪ هدف امروز</span>')+'</div>'+
+''+'</div>'+
     hist+'</div>';
 }
 
@@ -1083,16 +1093,17 @@ function viewToday(){
   const current=blocks.find(b=>NOW_MIN>=b.start&&NOW_MIN<b.end);
   const next=blocks.find(b=>b.start>NOW_MIN);
   const conf=conflictsFor(today);
-  const nowHTML='<section class="now-card" aria-label="وضعیت اکنون و بعدی">'+
-    '<div><div class="lab">اکنون · '+timeLabel(NOW_MIN)+'</div><div class="val">'+(current?esc(current.title):'بازهٔ آزاد')+'</div><div class="sub2">'+(current?'تا ساعت '+timeLabel(current.end)+' · '+esc(wsById(current.ws).name):(next?'تا شروع «'+esc(next.title)+'» در '+timeLabel(next.start)+' آزادید ('+durLabel(next.start-NOW_MIN)+')':'برنامهٔ امروز به پایان رسیده است'))+'</div></div>'+
-    (next?'<div><div class="lab">بعدی</div><div class="val">'+esc(next.title)+'</div><div class="sub2">'+timeLabel(next.start)+' تا '+timeLabel(next.end)+' · '+esc(wsById(next.ws).name)+(conf.has(next.id)?' · <span style="color:var(--danger);font-weight:800">تداخل دارد</span>':'')+'</div></div>':'')+
-    '<div style="margin-inline-start:auto;align-self:center"><button type="button" class="btn ghost sm" data-action="go" data-view="calendar">'+ic('cal','sm')+'تقویم یکپارچه</button></div></section>';
+  const nowHTML='<section class="now-bar" aria-label="وضعیت اکنون و بعدی">'+
+    '<span class="now-lab">اکنون '+timeLabel(NOW_MIN)+'</span>'+
+    '<span class="now-val">'+(current?esc(current.title)+' <span class="now-sub">تا '+timeLabel(current.end)+'</span>':'بازهٔ آزاد'+(next?' <span class="now-sub">تا '+timeLabel(next.start)+'</span>':''))+'</span>'+
+    (next?'<span class="now-sep" aria-hidden="true">·</span><span class="now-lab">بعدی '+timeLabel(next.start)+'</span><span class="now-val">'+esc(next.title)+(conf.has(next.id)?' <span style="color:var(--danger);font-weight:800">تداخل</span>':'')+'</span>':'')+
+    '</section>';
   const todays=DB.tasks.filter(t=>!t.inbox&&t.assignee==='me'&&(t.planned===today||t.due===today));
   const open=todays.filter(t=>!t.done),done=todays.filter(t=>t.done);
   const overdue=overdueTasks(DB.tasks,today);
   const overdueHTML=overdue.length?'<section aria-label="کارهای عقب‌افتاده"><div class="sec-head"><h2 class="sec">'+ic('alert')+'عقب‌افتاده <span class="tag">'+faNum(overdue.length)+'</span></h2>'+
-    '<button type="button" class="more" data-action="go" data-view="tasks">همهٔ کارها</button></div>'+
-    '<div class="card" style="padding:8px 14px">'+overdue.map(t=>taskRow(t)).join('')+'</div></section>':'';
+    '</div>'+
+    '<div class="card" style="padding:8px 14px">'+overdue.map(t=>taskRow(t,{hidePlannedToday:true})).join('')+'</div></section>':'';
   const shownIds=new Set([...todays,...overdue].map(t=>t.id));
   const nearDue=nearDeadlineTasks(DB.tasks,today,shownIds);
   const nearDueHTML=nearDue.length?'<section aria-label="سررسید نزدیک"><div class="sec-head"><h2 class="sec">'+ic('cal')+'سررسید نزدیک <span class="tag">'+faNum(nearDue.length)+'</span></h2>'+
@@ -1109,16 +1120,16 @@ function viewToday(){
       '<button type="button" class="review-title" style="font-size:16px" data-action="open-task" data-id="'+esc(t.id)+'">'+esc(t.title)+'</button>'+(t.notes?'<div class="small muted">'+esc(t.notes)+'</div>':'')+
       '<div class="triage-actions"><button type="button" class="btn primary sm" data-action="accept-task" data-id="'+esc(t.id)+'">'+ic('check','sm')+'پذیرش و افزودن به کارهای من</button>'+
       '<button type="button" class="btn ghost sm" data-action="return-task" data-id="'+esc(t.id)+'">بازگرداندن برای شفاف‌سازی</button></div></div>').join('')+'</section>':'';
-  return '<div class="page-head"><div><h1>'+fullLabel(BASE)+'</h1><div class="sub">نمای جامع خصوصی شما از همهٔ فضاها · '+faNum(open.length)+' کار باز برای امروز'+(overdue.length?' · '+faNum(overdue.length)+' عقب‌افتاده':'')+'</div></div>'+
+  return '<div class="page-head"><div><h1>'+fullLabel(BASE)+'</h1><div class="sub">'+faNum(open.length)+' کار باز برای امروز'+(overdue.length?' · '+faNum(overdue.length)+' عقب‌افتاده':'')+'</div></div>'+
     headActions()+'</div>'+
     nowHTML+
     '<div class="today-grid"><section aria-label="برنامهٔ زمانی امروز"><div class="sec-head"><h2 class="sec">'+ic('clock')+'برنامهٔ زمانی امروز</h2>'+
     '<button type="button" class="more" data-action="new-block">+ بلوک جدید</button></div>'+agendaHTML(today)+'</section>'+
     '<div class="col-stack">'+
       triage+overdueHTML+
-      '<section aria-label="کارهای امروز"><div class="sec-head"><h2 class="sec">'+ic('tasks')+'کارهای امروز</h2><button type="button" class="more" data-action="go" data-view="tasks">همهٔ کارها</button></div>'+
+      '<section aria-label="کارهای امروز"><div class="sec-head"><h2 class="sec">'+ic('tasks')+'کارهای امروز</h2></div>'+
       '<div class="card" style="padding:8px 14px">'+
-      (todays.length?open.map(t=>taskRow(t)).join('')+(done.length?'<div class="group-label">انجام‌شده</div>'+done.map(t=>taskRow(t)).join(''):'')
+      (todays.length?open.map(t=>taskRow(t,{hidePlannedToday:true})).join('')+(done.length?'<div class="group-label">انجام‌شده</div>'+done.map(t=>taskRow(t,{hidePlannedToday:true})).join(''):'')
         :emptyState('کاری برای امروز برنامه‌ریزی نشده','با دکمهٔ «افزودن کار» یا ضبط صدا، اولین کار امروز را اضافه کنید.','افزودن کار','new-task'))+
       '</div></section>'+
       nearDueHTML+ifTimeHTML+
@@ -1219,7 +1230,7 @@ function viewTasks(){
     body='<div class="list-card">'+open.map(rowHTML).join('')+
       (done.length?'<div class="group-label">انجام‌شده ('+faNum(done.length)+')</div>'+done.map(t=>taskRow(t,rowOpts)).join(''):'')+'</div>';
   }
-  return '<div class="page-head"><div><h1>کارها</h1><div class="sub">همهٔ مسئولیت‌های شما در یک نمای خصوصی؛ مقصد هر کار هنگام ثبت مشخص است.</div></div>'+
+  return '<div class="page-head"><div><h1>کارها</h1></div>'+
     headActions()+'</div>'+
     '<div class="toolbar" role="group" aria-label="نمای اصلی کارها">'+
       '<div class="segmented" role="tablist" aria-label="دستهٔ کارها">'+
@@ -1235,8 +1246,7 @@ function viewTasks(){
         [['all','همهٔ کارها'],['timeless','بدون زمان'],['deadline','فقط سررسید']].map(([id,lb])=>
           '<button type="button" role="tab" aria-selected="'+(ui.timeFilter===id)+'" class="'+(ui.timeFilter===id?'active':'')+'" data-action="time-filter" data-filter="'+id+'">'+lb+'</button>').join('')+
       '</div>'+
-      (ui.timeFilter==='timeless'?'<span class="small muted">پرچم‌دارها اول، بعد قدیمی‌ترین‌ها؛ با یک لمس برای امروز یا این هفته برنامه‌ریزی خصوصی کنید.</span>'
-        :ui.timeFilter==='deadline'?'<span class="small muted">فقط مهلت دارند و روزی برایشان برنامه‌ریزی نشده؛ نزدیک‌ترین سررسید اول.</span>':'')+
+
     '</div>'+activeFilterChips()+body;
 }
 
@@ -1295,7 +1305,7 @@ window.__karnamaJalaliMonth=jalaliMonthInfo;
 function viewCalendar(){
   const tabs='<div class="segmented" role="tablist" aria-label="نمای تقویم">'+
     [['day','روز'],['week','هفته'],['month','ماه']].map(([id,lb])=>'<button type="button" role="tab" aria-selected="'+(ui.calTab===id)+'" class="'+(ui.calTab===id?'active':'')+'" data-action="cal-tab" data-tab="'+id+'">'+lb+'</button>').join('')+'</div>';
-  const toggles='<div class="ws-toggles" role="group" aria-label="نمایش فضاهای کاری در تقویم">'+DB.workspaces.map(w=>
+  const toggles=DB.workspaces.length<2?'':'<div class="ws-toggles" role="group" aria-label="نمایش فضاهای کاری در تقویم">'+DB.workspaces.map(w=>
     '<button type="button" class="ws-toggle" data-action="cal-ws" data-id="'+esc(w.id)+'" aria-pressed="'+(ui.calVisible[w.id]!==false)+'"><span class="dot" style="background:'+safeColor(w.color)+'"></span>'+esc(w.name)+'</button>').join('')+'</div>';
   const navBtns=(kind,offset,prevLabel,nextLabel)=>'<div style="display:flex;gap:8px;align-items:center">'+
     '<button type="button" class="btn ghost sm" data-action="cal-'+kind+'-nav" data-dir="-1" aria-label="'+prevLabel+'">'+ic('chevR','sm')+prevLabel+'</button>'+
@@ -1304,7 +1314,7 @@ function viewCalendar(){
   let body='';
   if(ui.calTab==='day'){
     const off=ui.calDayOffset||0,date=dstr(off);
-    body='<div class="card"><div class="sec-head"><h2 class="sec">'+fullLabel(new Date(date+'T12:00:00'))+(off===0?' (امروز)':'')+'</h2>'+
+    body='<div class="card cal-day-card"><div class="sec-head"><h2 class="sec">'+fullLabel(new Date(date+'T12:00:00'))+(off===0?' (امروز)':'')+'</h2>'+
       navBtns('day',off,'روز قبل','روز بعد')+
       '<button type="button" class="more" data-action="reserve-gap" data-date="'+date+'" data-start="540" data-end="600">+ بلوک جدید</button></div>'+
       agendaHTML(date,{tasks:true})+'</div>';
@@ -1317,7 +1327,7 @@ function viewCalendar(){
       const conf=conflictsFor(date);
       const bs=blocksOn(date);
       const ts=tasksForDate(DB.tasks,date,ui.calVisible);
-      cols+='<div class="day-col'+(off===0?' today':'')+'"><div class="dh"><div class="dn">'+DOW[i]+'</div><div class="dd">'+faNum(new Intl.DateTimeFormat('fa-IR',{day:'numeric'}).format(d))+'</div></div>'+
+      cols+='<div class="day-col'+(off===0?' today':'')+(!bs.length&&!ts.length?' is-empty':'')+'"><div class="dh"><div class="dn">'+DOW[i]+'</div><div class="dd">'+faNum(new Intl.DateTimeFormat('fa-IR',{day:'numeric'}).format(d))+'</div></div>'+
         bs.map(b=>{
           const inner='<span class="ct">'+esc(b.title)+(conf.has(b.id)?' <span class="conflict-tag">'+ic('alert','sm')+'تداخل</span>':'')+'</span><br><span class="cm">'+timeLabel(b.start)+' – '+timeLabel(b.end)+(b.visibility==='shared'?' · مشترک':'')+'</span>';
           const style='border-inline-start-color:'+safeColor(wsById(b.ws).color);
@@ -1362,10 +1372,9 @@ function viewCalendar(){
         '<span class="evdot">'+bs.slice(0,4).map(b=>'<span class="dot" style="background:'+safeColor(wsById(b.ws).color)+'"></span>').join('')+'</span></div>';
     });
     body='<div class="sec-head" style="margin-bottom:12px"><h2 class="sec">'+esc(mi.monthName)+' '+faNum(mi.year)+'</h2>'+
-      navBtns('month',ui.calMonthOffset||0,'ماه قبل','ماه بعد')+'</div><div class="month-grid">'+cells+'</div>'+
-      '<p class="small muted" style="margin-top:12px">روی شمارهٔ هر روز بزنید تا بلوک تازه‌ای در آن روز رزرو کنید؛ روی کار یا بلوک بزنید تا باز شود. کارها خط‌چین‌اند و انجام‌شده‌ها کم‌رنگ.</p>';
+      navBtns('month',ui.calMonthOffset||0,'ماه قبل','ماه بعد')+'</div><div class="month-grid">'+cells+'</div>';
   }
-  return '<div class="page-head"><div><h1>تقویم یکپارچه</h1><div class="sub">تقویم خصوصی شما؛ بلوک‌ها و کارهای همهٔ فضاها کنار هم، با نمایش زمان آزاد و تداخل‌ها. هیچ عضوی از فضاها این نما را نمی‌بیند. تاگل فضاها روی برنامهٔ امروز، کارت اکنون/بعدی و تشخیص تداخل هم اثر می‌گذارد.</div></div>'+
+  return '<div class="page-head"><div><h1>تقویم یکپارچه</h1></div>'+
     '<button type="button" class="btn primary" data-action="new-block">'+ic('plus','sm')+'بلوک جدید</button></div>'+
     '<div class="cal-bar">'+tabs+toggles+'</div>'+body;
 }
@@ -1373,17 +1382,17 @@ function viewCalendar(){
 function viewHabits(){
   const act=sortHabits(activeHabits(DB.habits));
   const arch=sortHabits(archivedHabits(DB.habits));
-  return '<div class="page-head"><div><h1>عادت‌ها</h1><div class="sub">عادت‌ها همیشه خصوصی‌اند و به هیچ فضای مشترکی متصل نمی‌شوند.</div></div>'+
+  return '<div class="page-head"><div><h1>عادت‌ها</h1></div>'+
     '<button type="button" class="btn primary" data-action="new-habit">'+ic('plus','sm')+'عادت جدید</button></div>'+
-    '<div class="card" style="max-width:880px;padding:6px 18px">'+
+    '<div class="card" style="max-width:1080px;padding:6px 18px">'+
     (act.length?act.map(h=>habitRow(h,true)).join(''):emptyState('هنوز عادتی ثبت نشده','با یک عادت ساده شروع کنید؛ مثلاً مطالعهٔ روزانه.','ساختن عادت','new-habit'))+
     '</div>'+
-    (arch.length?'<section aria-label="عادت‌های آرشیوشده" style="max-width:880px;margin-top:22px"><div class="sec-head"><h2 class="sec">'+ic('archive')+'آرشیوشده‌ها</h2></div>'
+    (arch.length?'<section aria-label="عادت‌های آرشیوشده" style="max-width:1080px;margin-top:22px"><div class="sec-head"><h2 class="sec">'+ic('archive')+'آرشیوشده‌ها</h2></div>'
       +'<div class="card" style="padding:6px 18px">'+arch.map(h=>
         '<div class="habit-row"><div class="habit-top"><span class="habit-name">'+esc(h.name)+'</span>'
         +'<span class="week-note">یادآور و نمایش روزانه متوقف است؛ تاریخچه حفظ شده</span>'
         +'<button type="button" class="btn ghost sm" data-action="unarchive-habit" data-id="'+esc(h.id)+'">بازگردانی</button>'
-        +'<button type="button" class="icon-btn" data-action="delete-habit" data-id="'+esc(h.id)+'" aria-label="حذف عادت «'+esc(h.name)+'»" style="width:38px;height:38px">'+ic('trash','sm')+'</button>'
+        +'<button type="button" class="icon-btn" data-action="delete-habit" data-id="'+esc(h.id)+'" aria-label="حذف عادت «'+esc(h.name)+'»" title="حذف">'+ic('trash','sm')+'</button>'
         +'</div></div>').join('')+'</div></section>':'');
 }
 
@@ -1393,10 +1402,10 @@ function projCard(p){
   const pct=ts.length?Math.round(done/ts.length*100):0;
   return '<article class="card proj-card">'+
     '<button type="button" class="proj-open" data-action="open-project" data-id="'+esc(p.id)+'" aria-label="مشاهدهٔ کارهای پروژهٔ '+esc(p.name)+'">'+
-    '<span class="tag"><span class="dot" style="background:'+safeColor(p.color,'#A8AFBB')+'"></span>'+esc(wsById(p.ws).name)+(wsById(p.ws).shared?' · مشترک':' · خصوصی')+'</span>'+
+    '<span class="dot" style="background:'+safeColor(p.color,'#A8AFBB')+'"></span>'+
     '<h3>'+esc(p.name)+'</h3><span class="small muted">'+faNum(open)+' کار باز · '+faNum(done)+' انجام‌شده</span>'+
     '<span class="progress" role="progressbar" aria-valuenow="'+pct+'" aria-valuemin="0" aria-valuemax="100" aria-label="پیشرفت پروژهٔ '+esc(p.name)+'"><i style="width:'+pct+'%"></i></span>'+
-    '<span class="small muted">'+faNum(pct)+'٪ پیشرفت</span></button>'+
+'</button>'+
     '<div class="proj-actions">'+
       '<button type="button" class="btn ghost sm" data-action="edit-project" data-id="'+esc(p.id)+'">'+ic('edit','sm')+'ویرایش</button>'+
       '<button type="button" class="btn ghost sm" data-action="archive-project" data-id="'+esc(p.id)+'">'+ic('archive','sm')+'آرشیو</button>'+
@@ -1416,7 +1425,7 @@ function viewProjects(){
   const groups=DB.workspaces.map(w=>{
     const ps=visibleProjects(DB.projects,w.id);
     return '<div class="proj-group-head"><span class="dot" style="background:'+safeColor(w.color)+'"></span><h2 style="font-size:16px;font-weight:800">پروژه‌های فضای «'+esc(w.name)+'»</h2>'+
-      '<span class="sub">'+(w.shared?'این فضا با اعضا به اشتراک گذاشته شده است؛ تیم‌ها داخل همین فضا تعریف می‌شوند.':'خصوصی؛ فقط خودتان می‌بینید.')+'</span>'+
+
       '<button type="button" class="btn ghost sm" style="margin-inline-start:auto" data-action="new-project" data-id="'+esc(w.id)+'">'+ic('plus','sm')+'پروژهٔ جدید</button></div>'+
       (ps.length?'<div class="proj-grid">'+ps.map(projCard).join('')+'</div>'
         :emptyState('در این فضا پروژه‌ای نیست','پروژه‌ها را خودتان بسازید تا کارها را دسته‌بندی کنید.','',''));
@@ -1424,10 +1433,10 @@ function viewProjects(){
   const archived=archivedProjects(DB.projects);
   const archivedSec=archived.length
     ?'<div class="proj-group-head"><span class="dot" style="background:var(--muted)"></span><h2 style="font-size:16px;font-weight:800">آرشیوشده‌ها</h2>'+
-      '<span class="sub">در انتخاب‌گرها و فیلترها دیده نمی‌شوند؛ کارهایشان سر جایشان می‌مانند.</span></div>'+
+'</div>'+
       '<div class="card" style="padding:6px 18px">'+archived.map(archivedProjRow).join('')+'</div>'
     :'';
-  return '<div class="page-head"><div><h1>پروژه‌ها</h1><div class="sub">هر پروژه به یک فضای کاری تعلق دارد و فقط برچسب دسته‌بندی کارهای همان فضاست، نه مقصد کار. با انتخاب پروژه، کارهایش در نمای کارها فیلتر می‌شود. پروژهٔ تمام‌شده را آرشیو کنید تا از انتخاب‌گرها کنار برود، بدون اینکه کارهایش حذف شوند.</div></div>'+
+  return '<div class="page-head"><div><h1>پروژه‌ها</h1></div>'+
     '<button type="button" class="btn primary" data-action="new-project">'+ic('plus','sm')+'پروژهٔ جدید</button></div>'+groups+archivedSec;
 }
 
@@ -1503,6 +1512,15 @@ async function removeMember(wsId,userId,name){
   }
 }
 
+/* One-time compact privacy note for shared rooms: shown until the
+   user dismisses it (stored per user, locally). The private-plan lock
+   indicators themselves always stay. */
+function privacyNoteHTML(){
+  if(lsGet(CURRENT_USER?.id,'privacy-note-seen'))return '';
+  return '<div class="privacy-note" role="note">'+ic('lock','sm')+
+    '<span>اعضا فقط کارها و بلوک‌های مشترک همین فضا را می‌بینند؛ برنامه‌ریزی خصوصی، یادآور و یادداشت شخصی شما هرگز نمایش داده نمی‌شود.</span>'+
+    '<button type="button" class="btn ghost sm" data-action="privacy-note-dismiss">متوجه شدم</button></div>';
+}
 function viewWorkspace(){
   const room=wsById(ui.room);
   const roomTasks=DB.tasks.filter(t=>t.ws===room.id);
@@ -1514,7 +1532,7 @@ function viewWorkspace(){
     .sort((a,b)=>a.date.localeCompare(b.date)||a.start-b.start)
     .slice(0,20);
   const confToday=conflictsFor(dstr(0));
-  const head='<div class="page-head"><div><h1>فضاهای کاری</h1><div class="sub">فضای شخصی خانهٔ خصوصی شماست؛ فضای مشترک با اعضا به اشتراک گذاشته می‌شود و تیم‌ها داخل همان فضا تعریف می‌شوند.</div></div></div>'+
+  const head='<div class="page-head"><div><h1>فضاهای کاری</h1></div></div>'+
     '<div class="toolbar"><div class="segmented" role="tablist" aria-label="انتخاب فضای کاری">'+DB.workspaces.map(w=>
       '<button type="button" role="tab" aria-selected="'+(ui.room===w.id)+'" class="'+(ui.room===w.id?'active':'')+'" data-action="room" data-id="'+esc(w.id)+'"><span class="dot" style="background:'+safeColor(w.color)+'"></span>'+esc(w.name)+(w.shared?' · مشترک':' · خصوصی')+'</button>').join('')+'</div>'+
     '<button type="button" class="btn primary" data-action="new-task-room">'+ic('plus','sm')+'کار جدید در این فضا</button>'+
@@ -1525,25 +1543,24 @@ function viewWorkspace(){
       :'<div class="card">'+emptyState('در این فضا پروژه‌ای نیست','پروژه‌ها را خودتان بسازید تا کارها را دسته‌بندی کنید.','','')+'</div>')+'</section>';
   if(!room.shared){
     return head+
-    '<div class="room-banner" style="background:rgba(198,241,109,.07);border-color:rgba(198,241,109,.4)">'+ic('lock')+'<div><b>فضای شخصی — خصوصی</b><div class="small" style="color:var(--muted)">این فضا با کسی به اشتراک گذاشته نشده و تیمی ندارد. تا وقتی خودتان با دکمهٔ «فضای کاری جدید» فضای مشترکی نسازید، هیچ فضای مشترکی وجود ندارد. پروژه‌های این فضا را خودتان می‌سازید؛ مقصد کار همیشه یک فضاست و پروژه فقط برچسب دسته‌بندی داخل آن فضاست.</div></div></div>'+
     projectsSec+
     '<section aria-label="کارهای شخصی" style="margin-top:22px"><div class="sec-head"><h2 class="sec">کارهای این فضا</h2></div><div class="card" style="padding:8px 14px">'+
-    (roomTasks.length?roomTasks.map(t=>taskRow(t)).join(''):emptyState('هنوز کار شخصی‌ای نیست','اولین کارتان را ثبت کنید.','کار جدید','new-task-room'))+'</div></section>';
+    (roomTasks.length?roomTasks.map(t=>taskRow(t,{hideWs:true})).join(''):emptyState('هنوز کار شخصی‌ای نیست','اولین کارتان را ثبت کنید.','کار جدید','new-task-room'))+'</div></section>';
   }
   return head+
-    '<div class="room-banner">'+ic('users')+'<div><b>نمای مشترک — «'+esc(room.name)+'»</b><div class="small" style="color:var(--muted)">این فضا با اعضا به اشتراک گذاشته شده؛ تیم‌ها داخل همین فضا تعریف می‌شوند. هرچه اینجا می‌بینید برای همهٔ اعضای این فضا قابل مشاهده است. تقویم شخصی، برنامه‌ریزی خصوصی و عادت‌های شما هرگز در این نما نمایش داده نمی‌شود.</div>'+
-    '<div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap"><button type="button" class="btn ghost sm" data-action="invite-room">دعوت عضو به این فضا</button>'+
+    '<div class="room-bar">'+
+    '<button type="button" class="btn ghost sm" data-action="invite-room">دعوت عضو</button>'+
     '<button type="button" class="btn ghost sm" data-action="invite-list">دعوت‌های فعال</button>'+
-    '<button type="button" class="btn danger-ghost sm" data-action="delete-workspace">حذف این فضا</button></div></div></div>'+
+    '<button type="button" class="btn danger-ghost sm" data-action="delete-workspace">حذف این فضا</button></div>'+
+    privacyNoteHTML()+
     '<section aria-label="تیم‌های این فضا"><div class="sec-head"><h2 class="sec">'+ic('users')+'تیم‌ها</h2><button type="button" class="btn ghost sm" data-action="new-team">'+ic('plus','sm')+'تیم جدید</button></div>'+
     '<div class="team-grid">'+(room.teams||[]).map(team=>{
       const open=DB.tasks.filter(t=>t.ws===room.id&&t.teamId===team.id&&!t.done).length;
       const candidates=room.members.filter(m=>!team.members.includes(m.id));
       const teamMemberNames=team.members.map(id=>{const m=memberById(room.id,id);return m?memberDisplayName(m,room.members):id;});
       return '<article class="team-card"><h3><span class="dot" style="background:'+safeColor(room.color)+'"></span>تیم '+esc(team.name)+'</h3>'+
-        '<div class="avatar-stack" aria-hidden="true">'+teamMemberNames.slice(0,5).map(n=>'<span class="avatar" title="'+esc(n)+'">'+esc(n.trim()[0]||'؟')+'</span>').join('')+'</div>'+
         '<div class="small muted">'+(teamMemberNames.length?teamMemberNames.map(esc).join('، '):'هنوز عضوی ندارد')+'</div>'+
-        '<div style="margin-top:8px"><span class="tag">'+faNum(open)+' کار باز</span> <span class="tag">'+faNum(team.members.length)+' عضو</span></div>'+
+        '<div style="margin-top:8px"><span class="tag">'+faNum(open)+' کار باز</span></div>'+
         (candidates.length?'<div class="team-add"><select data-team-add="'+esc(team.id)+'" aria-label="انتخاب عضو برای افزودن به تیم '+esc(team.name)+'">'+candidates.map(m=>'<option value="'+esc(m.id)+'">'+esc(memberDisplayName(m,room.members))+'</option>').join('')+'</select>'+
           '<button type="button" class="btn ghost sm" data-action="add-team-member" data-id="'+esc(team.id)+'">'+ic('plus','sm')+'افزودن عضو</button></div>'
           :'<div class="tiny muted" style="margin-top:12px">همهٔ اعضای فضا در این تیم هستند.</div>')+
@@ -1552,7 +1569,7 @@ function viewWorkspace(){
     projectsSec+
     '<div class="today-grid" style="margin-top:22px"><div class="col-stack">'+
       '<section aria-label="کارهای مشترک"><div class="sec-head"><h2 class="sec">کارهای مشترک</h2></div><div class="card" style="padding:8px 14px">'+
-      (roomTasks.length?roomTasks.map(t=>taskRow(t,{showAssignee:true})).join(''):emptyState('هنوز کار مشترکی نیست','اولین کار این فضا را ثبت کنید.','کار جدید','new-task-room'))+'</div></section>'+
+      (roomTasks.length?roomTasks.map(t=>taskRow(t,{showAssignee:true,hideWs:true})).join(''):emptyState('هنوز کار مشترکی نیست','اولین کار این فضا را ثبت کنید.','کار جدید','new-task-room'))+'</div></section>'+
       '<section aria-label="تقویم مشترک"><div class="sec-head"><h2 class="sec">بلوک‌های مشترک پیش رو</h2><button type="button" class="more" data-action="new-block-room">+ بلوک مشترک</button></div>'+
       '<div class="card" style="padding:8px 16px">'+(roomBlocks.length?roomBlocks.map(b=>
         '<div class="review-item"><span class="dot" style="background:'+safeColor(room.color)+'"></span><span class="grow"><b>'+esc(b.title)+'</b> '+(b.date===dstr(0)&&confToday.has(b.id)?'<span class="conflict-tag">'+ic('alert','sm')+'تداخل با تقویم شخصی شما</span>':'')+'<br><span class="small muted">'+dateLabel(b.date)+' · '+timeLabel(b.start)+' تا '+timeLabel(b.end)+(b.recurrence?' · '+esc(b.recurrence):'')+(b.visibility==='shared'?' · مشترک':' · خصوصی — فقط شما می‌بینید')+'</span></span>'+
@@ -1564,8 +1581,6 @@ function viewWorkspace(){
       '<section aria-label="اعضای فضا"><div class="sec-head"><h2 class="sec">اعضا</h2></div><div class="card" style="padding:8px 16px">'+
       membersListHTML(room)+
       '</div></section>'+
-      '<section class="card" aria-label="حریم خصوصی"><h2 class="sec" style="margin-bottom:8px">'+ic('lock')+'مرز حریم خصوصی</h2>'+
-      '<p class="small muted">اعضای «'+esc(room.name)+'» فقط کارها و بلوک‌های مشترک همین فضا را می‌بینند. تاریخ برنامه‌ریزی خصوصی، یادآورها، یادداشت‌های شخصی و بلوک‌های فضاهای دیگر شما برای آن‌ها نامرئی است.</p></section>'+
     '</div></div>';
 }
 
@@ -1573,7 +1588,7 @@ function viewReview(){
   const unfinished=reviewUnfinished(DB.tasks,dstr(0));
   const upcoming=DB.tasks.filter(t=>!t.done&&t.due&&offOf(t.due)>=1&&offOf(t.due)<=7).sort((a,b)=>a.due.localeCompare(b.due));
   const maxOpen=Math.max(1,...DB.workspaces.map(w=>DB.tasks.filter(t=>t.ws===w.id&&!t.done).length));
-  return '<div class="page-head"><div><h1>مرور هفتگی</h1><div class="sub">برای هر مورد همین‌جا تصمیم بگیرید؛ این نما برای اقدام است، نه فقط آمار.</div></div></div>'+
+  return '<div class="page-head"><div><h1>مرور هفتگی</h1></div></div>'+
   '<div class="today-grid"><div class="col-stack">'+
     '<section aria-label="کارهای ناتمام"><div class="sec-head"><h2 class="sec">ناتمام‌های این هفته</h2></div><div class="card" style="padding:8px 16px">'+
     (unfinished.length?unfinished.map(t=>'<div class="review-item"><span class="grow"><button type="button" class="review-title" data-action="open-task" data-id="'+esc(t.id)+'">'+esc(t.title)+'</button><br><span class="small muted">'+esc(wsById(t.ws).name)+(t.due?' · مهلت '+dateLabel(t.due):'')+'</span></span>'+
@@ -1583,13 +1598,13 @@ function viewReview(){
     '<section aria-label="مهلت‌های پیش رو"><div class="sec-head"><h2 class="sec">مهلت‌های هفتهٔ پیش رو</h2></div><div class="card" style="padding:8px 16px">'+
     (upcoming.length?upcoming.map(t=>'<div class="review-item"><span class="grow"><button type="button" class="review-title" data-action="open-task" data-id="'+esc(t.id)+'">'+esc(t.title)+'</button><br><span class="small muted">'+esc(wsById(t.ws).name)+' · مهلت '+dateLabel(t.due)+'</span></span>'+
       '<button type="button" class="btn ghost sm" data-action="plan-tomorrow" data-id="'+esc(t.id)+'">برنامه‌ریزی برای فردا</button>'+
-      '<button type="button" class="btn ghost sm" data-action="open-task" data-id="'+esc(t.id)+'">جزئیات</button></div>').join('')
+'</div>').join('')
       :emptyState('مهلتی در هفتهٔ پیش رو نیست','','',''))+'</div></section>'+
   '</div><div class="col-stack">'+
     '<section aria-label="پایبندی به عادت‌ها"><div class="sec-head"><h2 class="sec">پایبندی به عادت‌ها</h2></div><div class="card">'+
     sortHabits(activeHabits(DB.habits)).map(h=>{const pr=habitWeeklyProgress(h,dstr(0));const pct=Math.round(pr.done/pr.target*100);
       return '<div class="bar-row"><span>'+esc(h.name)+'</span><span class="bar-track"><i style="width:'+Math.min(100,pct)+'%;background:var(--lime)"></i></span><span class="muted">'+faNum(pr.done)+'/'+faNum(pr.target)+'</span></div>';}).join('')+
-    '<p class="small muted" style="margin-top:8px">اگر عادتی مدام جا می‌ماند، هدف هفتگی‌اش را واقع‌بینانه‌تر کنید.</p></div></section>'+
+'</div></section>'+
     '<section aria-label="حجم کار بر اساس فضا"><div class="sec-head"><h2 class="sec">حجم کار باز بر اساس فضا</h2></div><div class="card">'+
     DB.workspaces.map(w=>{const n=DB.tasks.filter(t=>t.ws===w.id&&!t.done).length;
       return '<div class="bar-row"><span>'+esc(w.name)+'</span><span class="bar-track"><i style="width:'+Math.round(n/maxOpen*100)+'%;background:'+safeColor(w.color)+'"></i></span><span class="muted">'+faNum(n)+' کار</span></div>';}).join('')+
@@ -1628,29 +1643,31 @@ function siteAdminSectionHTML(){
           '<span class="small muted">عضویت: '+esc(joined)+' · '+faNum(u.workspaceCount||0)+' فضای کاری · وضعیت: '+statusFa+'</span></span>'+btn+'</div>';
       }).join('');
   }
-  return '<section aria-label="دعوت به کارنامه" style="max-width:760px;margin-top:22px">'+
+  return '<section aria-label="دعوت به کارنامه" style="max-width:960px;margin-top:22px">'+
     '<div class="sec-head"><h2 class="sec">دعوت به کارنامه</h2></div>'+
     '<div class="card" style="padding:8px 20px">'+
     '<div class="set-row"><div class="grow"><b>دعوت شخص تازه به کارنامه</b>'+
-    '<div class="small muted">لینک یک‌بارمصرف با اعتبار ۷ روز. هر کس با این لینک حساب مستقل و فضای شخصی خودش را می‌سازد و به فضاهای کاری شما دسترسی ندارد؛ برای عضویت در یک فضای مشترک، از دعوت همان فضا استفاده کنید.</div></div>'+
+    '<div class="small muted">لینک یک‌بارمصرف ۷روزه برای ساخت حساب مستقل، بدون دسترسی به فضاهای شما.</div></div>'+
     '<button type="button" class="btn primary" data-action="site-invite-create">ساخت لینک دعوت</button></div>'+
     body+'</div></section>';
 }
 function viewSettings(){
-  return '<div class="page-head"><div><h1>تنظیمات</h1><div class="sub">کارنامه محلی و خودمیزبان است؛ اتصال‌های بیرونی همیشه اختیاری‌اند.</div></div></div>'+
-  '<div class="card" style="max-width:760px;padding:8px 20px">'+
+  return '<div class="page-head"><div><h1>تنظیمات</h1></div></div>'+
+  '<div class="card" style="max-width:960px;padding:8px 20px">'+
     '<div class="set-row" id="notifRow">'+notifRowInnerHTML()+'</div>'+
     '<div class="set-row" id="gcalRow">'+gcalRowInnerHTML()+'</div>'+
-    '<div class="set-row"><div class="grow"><b>برون‌بری داده‌ها</b><div class="small muted">همهٔ کارها، زیرکارها، گزارش‌ها، بلوک‌ها، پروژه‌ها و تاریخچهٔ کامل عادت‌ها در یک فایل JSON دانلود می‌شود.</div></div>'+
+    '<div class="set-row"><div class="grow"><b>برون‌بری داده‌ها</b><div class="small muted">همهٔ داده‌ها، از جمله تاریخچهٔ کامل عادت‌ها، در یک فایل JSON.</div></div>'+
     '<button type="button" class="btn ghost" data-action="export">'+ic('download','sm')+'دانلود JSON</button></div>'+
-    '<div class="set-row"><div class="grow"><b>وارد کردن داده‌ها (ادغام)</b><div class="small muted">فایل برون‌بری با داده‌های فعلی ادغام می‌شود؛ چیزی حذف یا بازنویسی نمی‌شود و گزارش ادغام نمایش داده می‌شود.</div></div>'+
+    '<div class="set-row"><div class="grow"><b>وارد کردن داده‌ها (ادغام)</b><div class="small muted">ادغام با داده‌های فعلی؛ چیزی حذف یا بازنویسی نمی‌شود.</div></div>'+
     '<button type="button" class="btn ghost" data-action="import">وارد کردن JSON</button><input type="file" id="importFile" accept="application/json" hidden></div>'+
-    '<div class="set-row"><div class="grow"><b>سطل بازیابی</b><div class="small muted">کارها، بلوک‌ها، عادت‌ها، پروژه‌ها، زیرکارها و گزارش‌های حذف‌شده تا ۳۰ روز قابل بازگردانی‌اند؛ بعد از آن برای همیشه پاک می‌شوند.</div></div>'+
+    '<div class="set-row"><div class="grow"><b>سطل بازیابی</b><div class="small muted">حذف‌شده‌ها تا ۳۰ روز قابل بازگردانی‌اند.</div></div>'+
     '<button type="button" class="btn ghost" data-action="trash-open">'+ic('trash','sm')+'مشاهدهٔ حذف‌شده‌ها</button></div>'+
-    '<div class="set-row"><div class="grow"><b>دستگاه‌ها و دعوت‌ها</b><div class="small muted">دستگاه‌های متصل، جفت‌سازی دستگاه جدید و دعوت عضو به فضای کاری.</div></div>'+
+    '<div class="set-row"><div class="grow"><b>دستگاه‌ها و دعوت‌ها</b><div class="small muted">دستگاه‌های متصل و دعوت عضو.</div></div>'+
     '<button type="button" class="btn ghost" data-action="devices">دستگاه‌ها</button> <button type="button" class="btn ghost" data-action="invite">دعوت عضو</button></div>'+
-    '<div class="set-row"><div class="grow"><b>کد بازیابی حساب</b><div class="small muted">اگر همهٔ دستگاه‌ها را از دست بدهید، با این کد دوباره وارد حساب‌تان می‌شوید. کد فقط یک بار، هنگام ساخت، نمایش داده می‌شود؛ ساخت کد تازه، کد قبلی را باطل می‌کند.</div></div>'+
+    '<div class="set-row"><div class="grow"><b>کد بازیابی حساب</b><div class="small muted">برای ورود دوباره اگر همهٔ دستگاه‌ها را از دست بدهید؛ فقط یک بار نمایش داده می‌شود.</div></div>'+
     '<button type="button" class="btn ghost" data-action="recovery-generate">'+ic('lock','sm')+'ساخت کد بازیابی</button></div>'+
+    '<div class="set-row"><div class="grow"><b>میانبرهای کیبورد</b><div class="small muted">n کار جدید · / جست‌وجو · ۱ تا ۸ نماها · ? راهنما</div></div>'+
+    '<button type="button" class="btn ghost" data-action="shortcuts">مشاهده</button></div>'+
     '<div class="set-row"><div class="grow"><b>حساب کاربری</b><div class="small muted" id="accountInfo">'+esc(accountRoleLabel())+'</div></div>'+
     '<button type="button" class="btn danger-ghost" data-action="logout">خروج</button></div>'+
   '</div>'+siteAdminSectionHTML();
@@ -1674,7 +1691,7 @@ function closeDialog(force){
   $('#dialogBox').innerHTML='';
   if(lastFocus&&lastFocus.focus)lastFocus.focus();
 }
-const closeX='<button type="button" class="icon-btn close-x" data-action="close-dialog" aria-label="بستن پنجره">'+ic('x','sm')+'</button>';
+const closeX='<button type="button" class="icon-btn close-x" data-action="close-dialog" aria-label="بستن پنجره" title="بستن">'+ic('x','sm')+'</button>';
 function dateOptions(val){
   const opts=[['','بدون تاریخ'],[dstr(0),'امروز'],[dstr(1),'فردا'],[dstr(2),'پس‌فردا'],[dstr(7),'هفتهٔ بعد']];
   if(val&&!opts.some(o=>o[0]===val))opts.push([val,fullLabel(new Date(val+'T12:00:00'))]);
@@ -2503,9 +2520,7 @@ function viewTaskDetail(){
   const crumbs='<nav class="td-crumbs" aria-label="مسیر">'+
     '<button type="button" class="btn ghost sm" data-action="task-back">'+ic('chevR','sm')+'بازگشت</button>'+
     '<span class="td-ws-ic" style="background:'+safeColor(w.color)+'22;color:'+safeColor(w.color)+'" aria-hidden="true">'+esc(String(w.name||'؟').trim()[0]||'؟')+'</span>'+
-    '<span>'+esc(w.name)+(w.shared?'':' · خصوصی')+'</span>'+
-    (p?'<span class="td-sep">/</span><span>'+esc(p.name)+'</span>':'')+
-    '<span class="td-sep">/</span><b>'+esc(t.title)+'</b></nav>';
+    '<span>'+esc(w.name)+(p?' / '+esc(p.name):'')+'</span></nav>';
   const actions='<div class="td-actions">'+
     (canStatus?'<button type="button" class="btn ghost" data-action="edit-task" data-id="'+esc(t.id)+'">'+ic('edit','sm')+'ویرایش</button>':'')+
     '<button type="button" class="btn ghost" data-action="add-report-focus">'+ic('plus','sm')+'افزودن گزارش</button>'+
@@ -2523,28 +2538,19 @@ function viewTaskDetail(){
       '<button type="button" class="btn ghost sm" data-action="close-anyway" data-id="'+esc(t.id)+'">بستن با همین زیرکارهای باز</button>'+
       '<button type="button" class="btn ghost sm" data-action="close-cancel">انصراف</button></div>':'';
 
-  const detailItem=(k,v)=>'<div><dt>'+k+'</dt><dd>'+v+'</dd></div>';
-  const detailsCard='<section class="card td-card" aria-label="جزئیات"><h2><span class="td-chev">▾</span> جزئیات</h2>'+
-    '<dl class="td-details">'+
-    detailItem('نوع','<span class="tag"><span class="dot" style="background:var(--sky)"></span>کار</span>')+
-    detailItem('فضای کاری',wsTag(t.ws))+
-    (p?detailItem('پروژه',esc(p.name)):'')+
-    (team?detailItem('تیم',esc(team.name)):'')+
-    detailItem(w.shared?'سررسید (مهلت مشترک)':'سررسید',t.due?fullLabel(new Date(t.due+'T12:00:00')):'ندارد')+
-    detailItem('برنامهٔ شخصی من',t.planned?esc(dateLabel(t.planned))+' '+ic('lock','sm'):'برنامه‌ریزی نشده')+
-    detailItem('بهتر است زودتر انجام شود',
-      '<span class="sooner-detail">'+(t.sooner?ic('flag','sm')+'پرچم دارد':'پرچم ندارد')+
-      (canToggleSooner(t)?' <button type="button" class="btn ghost sm" data-action="toggle-sooner" data-id="'+esc(t.id)+'" aria-pressed="'+!!t.sooner+'">'+(t.sooner?'برداشتن پرچم':'زدن پرچم')+'</button>':'')+
-      '</span>')+
-    (t.recurrence?detailItem('تکرار',esc(t.recurrence)):'')+
-    (w.shared&&t.assignmentStatus&&t.assignmentStatus!=='none'
-      ?detailItem('وضعیت واگذاری',esc({pending:'در انتظار پذیرش',accepted:'پذیرفته شده',clarification:'نیازمند شفاف‌سازی'}[t.assignmentStatus]||t.assignmentStatus)):'')+
-    '</dl></section>';
-  const descCard='<section class="card td-card" aria-label="توضیحات"><h2><span class="td-chev">▾</span> توضیحات</h2>'+
-    (t.notes?'<p class="td-desc">'+esc(t.notes)+'</p>'
-      :'<p class="td-desc muted">توضیحی ثبت نشده است.'+(canManage?' با «ویرایش» می‌توانید توضیح اضافه کنید.':'')+'</p>')+
-    '</section>';
-
+  const metaBits=[];
+  if(team)metaBits.push('<span class="m">'+ic('users','sm')+'تیم '+esc(team.name)+'</span>');
+  if(w.shared)metaBits.push('<span class="m">مسئول: '+esc(assigneeName)+'</span>');
+  if(w.shared)metaBits.push('<span class="m">سازنده: '+esc(creatorName)+'</span>');
+  metaBits.push('<span class="m">'+ic('cal','sm')+'سررسید: '+(t.due?esc(dateLabel(t.due)):'ندارد')+'</span>');
+  metaBits.push('<span class="m">'+ic('lock','sm')+'برنامهٔ شخصی من: '+(t.planned?esc(dateLabel(t.planned)):'برنامه‌ریزی نشده')+'</span>');
+  if(t.recurrence)metaBits.push('<span class="m">'+ic('repeat','sm')+esc(t.recurrence)+'</span>');
+  if(w.shared&&t.assignmentStatus&&t.assignmentStatus!=='none')
+    metaBits.push('<span class="m">'+esc({pending:'در انتظار پذیرش',accepted:'پذیرفته شده',clarification:'نیازمند شفاف‌سازی'}[t.assignmentStatus]||t.assignmentStatus)+'</span>');
+  metaBits.push('<span class="sooner-detail">'+(t.sooner?ic('flag','sm')+'بهتر است زودتر انجام شود':'')+
+    (canToggleSooner(t)?'<button type="button" class="btn ghost sm" data-action="toggle-sooner" data-id="'+esc(t.id)+'" aria-pressed="'+!!t.sooner+'">'+(t.sooner?'برداشتن پرچم':'پرچم «بهتر است زودتر»')+'</button>':'')+'</span>');
+  const detailsCard='<div class="td-meta-line" aria-label="مشخصات کار">'+metaBits.join('')+'</div>';
+  const descCard=t.notes?'<section class="card td-card" aria-label="توضیحات"><h2>توضیحات</h2><p class="td-desc">'+esc(t.notes)+'</p></section>':'';
   const subRow=(s,i)=>{
     if(ui.editingSubtaskId===s.id){
       return '<form class="td-sub-edit" id="subtaskEditForm" data-id="'+esc(s.id)+'">'+
@@ -2558,14 +2564,14 @@ function viewTaskDetail(){
         ' aria-label="انجام زیرکار «'+esc(s.title)+'»">'+ic('check','sm')+'</button>'+
       '<span class="td-sub-title">'+esc(s.title)+'</span>'+
       (editableSubs?'<span class="td-sub-actions">'+
-        '<button type="button" data-action="subtask-move" data-id="'+esc(s.id)+'" data-d="-1" '+(i===0?'disabled':'')+' aria-label="بالا بردن زیرکار «'+esc(s.title)+'»">↑</button>'+
-        '<button type="button" data-action="subtask-move" data-id="'+esc(s.id)+'" data-d="1" '+(i===subs.length-1?'disabled':'')+' aria-label="پایین بردن زیرکار «'+esc(s.title)+'»">↓</button>'+
-        '<button type="button" data-action="subtask-edit" data-id="'+esc(s.id)+'" aria-label="ویرایش زیرکار «'+esc(s.title)+'»">'+ic('edit','sm')+'</button>'+
-        '<button type="button" class="td-sub-del" data-action="subtask-delete" data-id="'+esc(s.id)+'" aria-label="حذف زیرکار «'+esc(s.title)+'»">'+ic('x','sm')+'</button>'+
+        '<button type="button" data-action="subtask-move" data-id="'+esc(s.id)+'" data-d="-1" '+(i===0?'disabled':'')+' aria-label="بالا بردن زیرکار «'+esc(s.title)+'»" title="بالا">↑</button>'+
+        '<button type="button" data-action="subtask-move" data-id="'+esc(s.id)+'" data-d="1" '+(i===subs.length-1?'disabled':'')+' aria-label="پایین بردن زیرکار «'+esc(s.title)+'»" title="پایین">↓</button>'+
+        '<button type="button" data-action="subtask-edit" data-id="'+esc(s.id)+'" aria-label="ویرایش زیرکار «'+esc(s.title)+'»" title="ویرایش">'+ic('edit','sm')+'</button>'+
+        '<button type="button" class="td-sub-del" data-action="subtask-delete" data-id="'+esc(s.id)+'" aria-label="حذف زیرکار «'+esc(s.title)+'»" title="حذف">'+ic('x','sm')+'</button>'+
       '</span>':'')+
     '</div>';
   };
-  const subsCard='<section class="card td-card" aria-label="زیرکارها"><h2><span class="td-chev">▾</span> زیرکارها'+
+  const subsCard='<section class="card td-card" aria-label="زیرکارها"><h2>زیرکارها'+
     (prog.total?'<span class="td-hint">'+faNum(prog.done)+'/'+faNum(prog.total)+'</span>':'')+'</h2>'+
     (prog.total?'<div class="td-progress-row"><div class="td-bar" role="progressbar" aria-label="پیشرفت زیرکارها" aria-valuenow="'+pct+'" aria-valuemin="0" aria-valuemax="100"><i style="width:'+pct+'%"></i></div>'+
       '<span class="td-progress-txt">'+faNum(prog.done)+' از '+faNum(prog.total)+' انجام شده</span></div>':'')+
@@ -2574,7 +2580,7 @@ function viewTaskDetail(){
     (editableSubs
       ?'<form class="td-quick-add" id="subtaskForm">'+
         '<input type="text" id="subtaskInput" maxlength="500" placeholder="زیرکار تازه… (بنویس یا ضبط صدا بزن)" aria-label="زیرکار تازه" autocomplete="off" value="'+esc(ui.subtaskDraft)+'">'+
-        '<button type="button" class="td-mic" data-action="dictate" data-target="subtaskInput" aria-label="ضبط صدا برای زیرکار">'+ic('mic','sm')+'</button>'+
+        '<button type="button" class="td-mic" data-action="dictate" data-target="subtaskInput" aria-label="ضبط صدا برای زیرکار" title="ضبط صدا">'+ic('mic','sm')+'</button>'+
         '<button type="submit" class="btn primary">افزودن</button></form>'
       :'<p class="td-empty">فقط سازندهٔ کار، مالک فضا یا مسئول می‌تواند زیرکارها را تغییر دهد.</p>')+
     '</section>';
@@ -2587,57 +2593,40 @@ function viewTaskDetail(){
     (reports.length?reports.map(r=>'<article class="td-report">'+avatarHTML(r.authorName||myName)+
       '<div class="td-report-main"><div class="td-report-meta"><b>'+esc(r.authorName||myName)+'</b> · '+esc(fmtDateTime(r.createdAt))+
       (r.authorId===CURRENT_USER?.id
-        ?'<button type="button" class="td-report-del" data-action="report-delete" data-id="'+esc(r.id)+'" aria-label="حذف گزارش من">'+ic('trash','sm')+'</button>':'')+
+        ?'<button type="button" class="td-report-del" data-action="report-delete" data-id="'+esc(r.id)+'" aria-label="حذف گزارش من" title="حذف گزارش">'+ic('trash','sm')+'</button>':'')+
       '</div><div class="td-report-body">'+esc(r.body)+'</div></div></article>').join('')
       :'<p class="td-empty">هنوز گزارشی ثبت نشده است.</p>')+
     '<form class="td-comment-box" id="reportForm">'+avatarHTML(myName)+
       '<div class="td-comment-grow">'+
       '<textarea id="reportInput" maxlength="5000" placeholder="گزارش پیشرفت بنویسید… مثلاً: بخش اول تمام شد، منتظر پاسخ استادم" aria-label="گزارش تازه">'+esc(ui.reportDraft)+'</textarea>'+
       '<div class="td-comment-actions"><button type="submit" class="btn primary">ثبت گزارش</button>'+
-      '<button type="button" class="td-mic" data-action="dictate" data-target="reportInput" aria-label="ضبط صدا برای گزارش">'+ic('mic','sm')+'</button>'+
+      '<button type="button" class="td-mic" data-action="dictate" data-target="reportInput" aria-label="ضبط صدا برای گزارش" title="ضبط صدا">'+ic('mic','sm')+'</button>'+
       '<span class="td-tip">کار انجام شده ولی تمام نشده؟ همین‌جا گزارشش کنید.</span></div>'+
       '</div></form></div>';
   const activity=mergeActivity(DB.taskHistory,DB.reports,t.id);
   const historyPanel='<div id="tdPanelHistory" '+(ui.detailTab==='history'?'':'hidden')+'>'+
     (activity.length?activity.map(item=>'<div class="td-hist"><span class="td-hist-when">'+esc(fmtDateTime(item.at))+'</span><span>'+historyLabel(item)+'</span></div>').join('')
       :'<p class="td-empty">هنوز رویدادی ثبت نشده است.</p>')+'</div>';
-  const activityCard='<section class="card td-card" id="tdActivity" aria-label="فعالیت"><h2><span class="td-chev">▾</span> فعالیت</h2>'+
+  const activityCard='<section class="card td-card" id="tdActivity" aria-label="فعالیت"><h2>فعالیت</h2>'+
     '<div class="td-tabs" role="tablist" aria-label="فعالیت کار">'+
       '<button type="button" role="tab" aria-selected="'+(ui.detailTab==='reports')+'" data-action="detail-tab" data-tab="reports">گزارش‌ها</button>'+
       '<button type="button" role="tab" aria-selected="'+(ui.detailTab==='history')+'" data-action="detail-tab" data-tab="history">تاریخچه</button>'+
     '</div>'+reportsPanel+historyPanel+'</section>';
 
-  const peopleCard='<section class="card td-card td-side-card" aria-label="افراد"><h2>افراد</h2>'+
-    (w.shared
-      ?kv('مسئول',t.assignee?person(assigneeName):'—')+kv('سازنده',person(creatorName))+
-       (team?kv('تیم',esc(team.name)):'')
-      :'<div class="kv"><span class="k">'+ic('lock','sm')+'خصوصی</span><span class="v">فقط شما</span></div>')+
-    '</section>';
   const block=t.blockId?blockById(t.blockId):null;
-  const datesCard='<section class="card td-card td-side-card" aria-label="تاریخ‌ها"><h2>تاریخ‌ها</h2>'+
+  const sideCard='<section class="card td-card td-side-card" aria-label="مشخصات"><h2>مشخصات</h2>'+
+    (w.shared?kv('مسئول',t.assignee?person(assigneeName):'—')+kv('سازنده',person(creatorName)):'')+
     kv('ساخته‌شده',esc(fmtDateTime(t.createdAt)))+
-    kv('به‌روزرسانی',esc(fmtDateTime(t.updatedAt)))+
-    kv('سررسید',t.due?fullLabel(new Date(t.due+'T12:00:00')):'ندارد')+
-    (!t.due&&!t.planned?kv('زمان','بدون زمان — در بخش «بدون زمان» کارها دیده می‌شود'):'')+
-    (t.planned?kv('برنامهٔ شخصی من',esc(dateLabel(t.planned))+' '+ic('lock','sm')):'')+
     (t.reminder?kv('یادآور خصوصی',esc(t.reminder)+' '+ic('lock','sm')):'')+
     (block?kv('بلوک مرتبط',esc(block.title)+' · '+esc(dateLabel(block.date))+' '+timeLabel(block.start)+' '+ic('lock','sm')):'')+
     (t.privateNote?'<div class="td-private-note"><div class="small muted">'+ic('lock','sm')+' یادداشت خصوصی من</div><div>'+esc(t.privateNote)+'</div></div>':'')+
     '</section>';
-  const progressCard='<section class="card td-card td-side-card" aria-label="پیشرفت"><h2>پیشرفت</h2>'+
-    kv('زیرکارها',prog.total?faNum(prog.done)+' از '+faNum(prog.total)+' انجام شده':'—')+
-    (prog.total?'<div class="td-bar"><i style="width:'+pct+'%"></i></div>':'')+
-    kv('آخرین گزارش',lastRep?esc(fmtDateTime(lastRep.createdAt)):'—')+
-    (lastRep?'<p class="td-last-report">'+esc(String(lastRep.body).length>120?String(lastRep.body).slice(0,120)+'…':lastRep.body)+'</p>':'')+
-    kv('وضعیت',esc(TASK_STATUS_FA[status]))+
-    '</section>';
-
   return crumbs+actions+
-    '<h1 class="td-title'+(status==='done'?' done':'')+'">'+esc(t.title)+'</h1>'+
+    '<h1 class="td-title'+(status==='done'?' done':'')+'">'+esc(t.title)+'</h1>'+detailsCard+
     inboxActions+closeWarn+
     '<div class="td-layout"><div class="td-main">'+
-      detailsCard+descCard+subsCard+activityCard+
-    '</div><aside class="td-side">'+peopleCard+datesCard+progressCard+'</aside></div>';
+      descCard+subsCard+activityCard+
+    '</div><aside class="td-side">'+sideCard+'</aside></div>';
 }
 function openTaskDetail(id){
   const t=taskById(id);if(!t)return;
@@ -2790,6 +2779,7 @@ function render(){
     if(!fp||fp.archived)ui.filters.project='';
   }
   renderNav();
+  document.body.dataset.view=ui.view;
   $('#main').innerHTML=VIEWS[ui.view]();
   if(ui.view==='settings'&&NOTIF.stale)queueMicrotask(()=>refreshNotificationStatus());
   if(ui.view==='settings'&&GCAL.stale)queueMicrotask(()=>refreshGcalStatus());
@@ -3147,6 +3137,8 @@ document.addEventListener('click',e=>{
     case 'auth-cancel-landing':clearLandingParams();showAuth(true);break;
     case 'join-existing-cancel':clearLandingParams();unmountAuth();render();break;
     case 'room':ui.room=id;render();break;
+    case 'room-go':ui.room=id;go('workspace');break;
+    case 'privacy-note-dismiss':lsSet(CURRENT_USER?.id,'privacy-note-seen','1');render();break;
     case 'carry-over':{
       const t=taskById(id);if(!t)break;
       const oldDue=t.due,oldPlanned=t.planned;
@@ -3186,6 +3178,7 @@ document.addEventListener('click',e=>{
     case 'site-user-disable':toggleSiteUser(id,true,el.dataset.name||'');break;
     case 'site-user-enable':toggleSiteUser(id,false,el.dataset.name||'');break;
     case 'site-admin-refresh':SITE_ADMIN.stale=true;refreshSiteAdmin();break;
+    case 'shortcuts':showShortcuts();break;
     case 'logout':{doLogout();break;}
   }
 });
@@ -3195,15 +3188,36 @@ document.addEventListener('change',e=>{
 });
 $('#dialogWrap').addEventListener('click',e=>{if(e.target.id==='dialogWrap')closeDialog();});
 document.addEventListener('keydown',e=>{
+  const typing=/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName||'')
+    ||document.activeElement?.isContentEditable;
   if(e.key==='Escape'){
     if($('#dialogWrap').classList.contains('open'))closeDialog();
     else if(ui.view==='task')backFromTask();
+    return;
   }
-  if(e.key==='/'&&!/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)){
-    const inp=$('#taskSearch');e.preventDefault();if(inp)inp.focus();else openTaskForm(null);
+  if(typing||e.metaKey||e.ctrlKey||e.altKey)return;
+  if($('#dialogWrap').classList.contains('open'))return;
+  if(!document.getElementById('authWrap')?.hidden)return;
+  if(e.key==='/'){
+    e.preventDefault();
+    if(ui.view!=='tasks')go('tasks');
+    const inp=$('#taskSearch');if(inp)inp.focus();
+  }else if(e.key==='n'||e.key==='N'){
+    e.preventDefault();openTaskForm(null);
+  }else if(e.key==='?'){
+    e.preventDefault();showShortcuts();
+  }else if(/^[1-8]$/.test(e.key)){
+    const n=NAV[Number(e.key)-1];
+    if(n){e.preventDefault();go(n.id);}
   }
 });
-
+function showShortcuts(){
+  const row=(k,label)=>'<div class="kv"><span class="k"><kbd>'+k+'</kbd></span><span class="v">'+label+'</span></div>';
+  openDialog(closeX+'<h2>میانبرهای کیبورد</h2>'+
+    row('n','کار جدید')+row('/','جست‌وجوی کارها')+
+    row('۱ تا ۸','جابه‌جایی بین نماها (امروز، کارها، تقویم، عادت‌ها، پروژه‌ها، فضای کاری، مرور، تنظیمات)')+
+    row('Esc','بستن پنجره / بازگشت از جزئیات کار')+row('?','همین راهنما'));
+}
 /* ================= production API / auth / sync ================= */
 let CSRF=null, SYNC_VERSION=0, syncTimer=null, syncing=false;
 const api=async(path,opts={})=>{
@@ -3220,16 +3234,16 @@ function notificationsSupported(){
   return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
 }
 function notifRowInnerHTML(){
-  const rule='یادآور کار دقیقاً در ساعت یادآوری خصوصی‌ای که برای کار تنظیم کرده‌اید ارسال می‌شود؛ یادآور عادت هر روز در ساعت تنظیم‌شده و کار واگذارشدهٔ جدید همان لحظه به صندوق دریافتی‌تان اعلان می‌شود.';
+  const rule='';
   const head='<div class="grow"><b>'+ic('bell','sm')+' اعلان‌ها</b><div class="small muted">';
   const btn=(action,label,cls,disabled)=>'<button type="button" class="btn '+(cls||'ghost')+'" data-action="'+action+'"'+(disabled||NOTIF.busy?' disabled':'')+'>'+label+'</button>';
   switch(NOTIF.status){
     case 'unsupported':
-      return head+'این مرورگر اعلان وب را پشتیبانی نمی‌کند. در آیفون، کارنامه را به صفحهٔ اصلی اضافه کنید و از همان‌جا بازش کنید تا اعلان فعال شود. '+rule+'</div></div>';
+      return head+'این مرورگر اعلان وب را پشتیبانی نمی‌کند؛ در آیفون از صفحهٔ اصلی بازش کنید. '+rule+'</div></div>';
     case 'unconfigured':
-      return head+'اعلان روی سرور پیکربندی نشده است. مدیر سرور باید هر سه متغیر VAPID را تنظیم و سرور را دوباره راه‌اندازی کند. '+rule+'</div></div>';
+      return head+'اعلان روی سرور پیکربندی نشده است (متغیرهای VAPID). '+rule+'</div></div>';
     case 'denied':
-      return head+'اجازهٔ اعلان در مرورگر رد شده است؛ از تنظیمات مرورگر یا تنظیمات سایت، اجازهٔ اعلان کارنامه را فعال کنید و بعد به این صفحه برگردید. '+rule+'</div></div>';
+      return head+'اجازهٔ اعلان در مرورگر رد شده است؛ از تنظیمات سایت فعالش کنید. '+rule+'</div></div>';
     case 'enabled':
       return head+'اعلان روی این دستگاه فعال است. '+rule+'</div></div>'+
         btn('notif-test','ارسال اعلان آزمایشی')+' '+btn('notif-disable','غیرفعال کردن','danger-ghost');
@@ -3257,22 +3271,22 @@ function gcalRowInnerHTML(){
   if(GCAL.status==='unconfigured'){
     const why=GCAL.configError==='app_origin_invalid'
       ?'تنظیم APP_ORIGIN روی سرور معتبر نیست؛ مدیر سرور باید آن را به مبدأ دقیق عمومی اصلاح کند.'
-      :'تنظیمات گوگل روی سرور کامل نیست (GOOGLE_CLIENT_ID و GOOGLE_CLIENT_SECRET و GOOGLE_STATE_SECRET و CALENDAR_ENCRYPTION_KEY).';
-    return head+'<div class="small muted">تقویم گوگل هنوز به نسخهٔ جدید وصل نیست. '+why+' بدون آن هم کارنامه کامل کار می‌کند و ورود با گوگل هرگز اجباری نیست.</div></div>';
+      :'تنظیمات گوگل روی سرور کامل نیست.';
+    return head+'<div class="small muted">'+why+' بدون آن هم کارنامه کامل کار می‌کند.</div></div>';
   }
   if(GCAL.status==='connected'){
     const last=GCAL.lastSyncAt
       ?'آخرین همگام‌سازی: '+new Intl.DateTimeFormat('fa-IR',{dateStyle:'medium',timeStyle:'short'}).format(new Date(GCAL.lastSyncAt))
       :'هنوز همگام‌سازی نشده است.';
     const err=GCAL.lastError?'<div class="small" style="color:var(--danger)">آخرین تلاش ناموفق بود ('+esc(GCAL.lastError)+')؛ با «همگام‌سازی اکنون» دوباره تلاش کنید.</div>':'';
-    return head+'<div class="small muted">متصل با '+(GCAL.email?esc(GCAL.email):'حساب گوگل')+'. بلوک‌های زمانی خودتان یک‌طرفه به تقویم اختصاصی «chika» در گوگل فرستاده می‌شوند؛ ویرایش و حذف هم منتقل می‌شود. '+last+'</div>'+err+'</div>'+
+    return head+'<div class="small muted">متصل با '+(GCAL.email?esc(GCAL.email):'حساب گوگل')+'. بلوک‌هایتان یک‌طرفه به تقویم اختصاصی گوگل می‌روند. '+last+'</div>'+err+'</div>'+
       btn('gcal-sync','همگام‌سازی اکنون')+' '+btn('gcal-disconnect','قطع اتصال','danger-ghost');
   }
   if(GCAL.status==='error'){
     return head+'<div class="small muted">بررسی وضعیت تقویم گوگل ناموفق بود؛ اتصال شبکه را بررسی کنید.</div></div>'+
       btn('gcal-refresh','تلاش دوباره');
   }
-  return head+'<div class="small muted">با اتصال، بلوک‌های زمانی خودتان یک‌طرفه به یک تقویم اختصاصی در گوگل فرستاده می‌شوند. ورود با گوگل هرگز اجباری نیست و بدون آن همه‌چیز کار می‌کند.</div></div>'+
+  return head+'<div class="small muted">بلوک‌هایتان یک‌طرفه به تقویم اختصاصی گوگل می‌روند؛ ورود با گوگل هرگز اجباری نیست.</div></div>'+
     btn('gcal-connect','اتصال به گوگل','primary');
 }
 function updateGcalRow(){
@@ -3754,7 +3768,7 @@ async function generateRecoveryCode(){
 async function showDevices(){
   const {status,data}=await api('/workspace/devices');
   if(status!==200){toast('دریافت دستگاه‌ها ناموفق بود.');return;}
-  openDialog('<h2>دستگاه‌های متصل</h2>'+(data.devices||[]).map(d=>'<div class="set-row"><span class="grow"><b>'+esc(d.displayName)+'</b><br><span class="small muted">'+esc(d.status)+(d.isCurrent?' · دستگاه فعلی':'')+'</span></span>'+(d.isCurrent?'':'<button type="button" class="btn danger-ghost sm" data-revoke-device="'+esc(d.id)+'">لغو دسترسی</button>')+'</div>').join('')+'<div class="dialog-actions"><button type="button" class="btn ghost" data-action="pair-device">جفت‌سازی دستگاه جدید</button><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>');
+  openDialog('<h2>دستگاه‌های متصل</h2>'+(data.devices||[]).map(d=>'<div class="set-row"><span class="grow"><b>'+esc(d.displayName)+'</b><br><span class="small muted">'+esc(d.status)+(d.isCurrent?' · دستگاه فعلی':'')+'</span></span>'+(d.isCurrent?'':'<button type="button" class="btn danger-ghost sm" data-revoke-device="'+esc(d.id)+'">لغو دسترسی</button>')+'</div>').join('')+'<div class="dialog-actions"><button type="button" class="btn ghost" data-action="pair-device">جفت‌سازی دستگاه جدید</button><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>','dialog-wide');
 }
 async function createInvite(wsId){
   const shared=DB.workspaces.filter(w=>w.shared);
@@ -3899,7 +3913,7 @@ function clearLandingParams(){
 /* == auth screen builders (pure, tested) == */
 function authBrandHTML(){
   return '<aside class="auth-brand">'+
-    '<div class="auth-brand-row"><span class="auth-mark" aria-hidden="true">ک</span>'+
+    '<div class="auth-brand-row"><img class="auth-mark" src="/logo-karnama.png" alt="لوگوی کارنامه" width="52" height="52">'+
     '<span><span class="auth-wordmark">کارنامه</span><span class="auth-tagline">کابین شخصی شما</span></span></div>'+
     '<p class="auth-lead">کارها، زمان و عادت‌ها؛<br><span class="lime">همه در یک کابین آرام.</span></p>'+
     '<p class="auth-sub">بدون رمز عبور و بدون حساب گوگل. هر دستگاه با کد خودش وصل می‌شود و برنامهٔ خصوصی شما همیشه خصوصی می‌ماند.</p>'+
@@ -4417,7 +4431,7 @@ if('serviceWorker' in navigator&&navigator.serviceWorker.addEventListener){
 }
 const TRASH_KIND_FA={tasks:'کار',blocks:'بلوک زمانی',habits:'عادت',projects:'پروژه',subtasks:'زیرکار',reports:'گزارش پیشرفت'};
 async function showTrash(){
-  openDialog('<h2>سطل بازیابی</h2><p class="small muted">در حال دریافت حذف‌شده‌ها…</p>');
+  openDialog('<h2>سطل بازیابی</h2><p class="small muted">در حال دریافت حذف‌شده‌ها…</p>','dialog-wide');
   try{
     const {status,data}=await api('/api/v5/trash');
     if(status!==200||!Array.isArray(data.items))throw new Error('trash failed');
@@ -4437,7 +4451,7 @@ async function showTrash(){
       '<div class="dialog-actions"><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>');
   }catch(e){
     openDialog('<h2>سطل بازیابی</h2><p class="small muted">دریافت حذف‌شده‌ها ناموفق بود؛ اتصال را بررسی کنید.</p>'+
-      '<div class="dialog-actions"><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>');
+      '<div class="dialog-actions"><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>','dialog-wide');
   }
 }
 async function trashAction(action,kind,id,title){

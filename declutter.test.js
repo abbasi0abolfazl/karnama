@@ -1,0 +1,51 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const app = fs.readFileSync(path.join(__dirname, 'v5-app.js'), 'utf8');
+const html = fs.readFileSync(path.join(__dirname, 'v5.html'), 'utf8');
+const sw = fs.readFileSync(path.join(__dirname, 'sw.js'), 'utf8');
+
+test('declutter: educational subtitles and obvious labels removed', () => {
+  for (const gone of ['عادت‌ها همیشه خصوصی‌اند', 'شخصی · خصوصی</span>',
+    'مرز حریم خصوصی', 'td-chev', 'now-card', 'تقویم یکپارچه</button>']) {
+    assert.ok(!app.includes(gone), `removed: ${gone}`);
+  }
+  assert.match(app, /now-bar/);
+  assert.match(app, /privacyNoteHTML/);
+  assert.match(app, /privacy-note-seen/);
+  assert.match(app, /hideWs:true/);
+});
+
+test('declutter: logo replaces the letter tile everywhere', () => {
+  assert.ok(!html.includes('>ک<'), 'no letter tile in shell');
+  assert.ok(!app.includes('>ک<'), 'no letter tile in auth');
+  assert.match(html, /<img class="mark" src="\/logo-karnama\.png" alt="لوگوی کارنامه"/);
+  assert.match(app, /<img class="auth-mark" src="\/logo-karnama\.png" alt="لوگوی کارنامه"/);
+  assert.ok(sw.includes("'./logo-karnama.png'"), 'logo precached');
+  assert.ok(sw.includes("'/logo-karnama.png'"), 'logo public asset');
+});
+
+test('declutter: touch targets and mobile density', () => {
+  assert.match(html, /\.row-actions button\{width:44px;height:44px\}/);
+  assert.match(html, /\.td-check\{width:44px;height:44px/);
+  assert.match(html, /\.day-col\.is-empty\{flex-direction:row/);
+  assert.match(html, /body\[data-view="today"\] \.content/);
+  assert.match(app, /document\.body\.dataset\.view=ui\.view/);
+  assert.match(html, /\.task-meta\{flex-wrap:nowrap;overflow:hidden/);
+});
+
+test('declutter desktop: functional sidebar, breakpoint, hover actions, shortcuts', () => {
+  assert.match(app, /side-quick/);
+  assert.match(app, /data-action="room-go"/);
+  assert.match(app, /فضاهای کاری<\/div>/);
+  assert.ok(!app.includes("sec:'فضاها'"), 'misleading nav grouping removed');
+  assert.match(html, /@media \(max-width:1023px\)\{\.today-grid\{grid-template-columns:1fr\}\}/);
+  assert.match(html, /@media \(hover:hover\) and \(min-width:701px\)/);
+  assert.match(html, /\.dialog\.dialog-wide\{width:min\(780px,100%\)\}/);
+  assert.match(app, /e\.key==='n'/);
+  assert.match(app, /showShortcuts/);
+  assert.match(app, /title="ویرایش"/);
+  assert.ok(!html.includes('نمای شخصی، خانهٔ شماست'), 'sidebar slogan removed');
+  assert.match(sw, /karnama-v130-private/);
+});

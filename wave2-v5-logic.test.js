@@ -229,7 +229,7 @@ test('wave2 calendar: day/week navigation, today reset, midnight rollover hooks'
 test('wave2 gcal: no fake switch; settings driven by /calendar/status', () => {
   assert.ok(!source.includes('toggle-gcal'), 'fake gcal switch removed');
   assert.ok(!source.includes('!!s.gcal') && !source.includes('gcal:false'));
-  assert.match(source, /تقویم گوگل هنوز به نسخهٔ جدید وصل نیست/);
+  assert.match(source, /تنظیمات گوگل روی سرور کامل نیست/);
   assert.match(source, /\/calendar\/status/);
   assert.match(source, /\/calendar\/google\/start/);
   assert.match(source, /\/calendar\/sync-v5/);
