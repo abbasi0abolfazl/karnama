@@ -32,7 +32,7 @@ test('declutter: touch targets and mobile density', () => {
   assert.match(html, /\.day-col\.is-empty\{flex-direction:row/);
   assert.match(html, /body\[data-view="today"\] \.content/);
   assert.match(app, /document\.body\.dataset\.view=ui\.view/);
-  assert.match(html, /\.task-meta\{flex-wrap:nowrap;overflow:hidden/);
+  assert.match(html, /\.task-meta\{flex-wrap:wrap;overflow:visible/);
 });
 
 test('declutter desktop: functional sidebar, breakpoint, hover actions, shortcuts', () => {
@@ -47,7 +47,7 @@ test('declutter desktop: functional sidebar, breakpoint, hover actions, shortcut
   assert.match(app, /showShortcuts/);
   assert.match(app, /title="ویرایش"/);
   assert.ok(!html.includes('نمای شخصی، خانهٔ شماست'), 'sidebar slogan removed');
-  assert.match(sw, /karnama-v131-private/);
+  assert.match(sw, /karnama-v132-private/);
 });
 
 test('sidebar: workspace list replaces the redundant فضای کاری nav entry', () => {
@@ -65,4 +65,23 @@ test('sidebar: workspace list replaces the redundant فضای کاری nav entry
   assert.match(html, /\.nav-sec-add span\{display:none\}/);
   // Mobile has no sidebar list, so «بیشتر» keeps the فضای کاری entry.
   assert.match(app, /\['workspace','فضای کاری','room'\]/);
+});
+
+test('overflow: habit strip and meta cannot expand/clip the page', () => {
+  // 7x44px fixed days expanded the mobile layout viewport (page shifted,
+  // bottom nav clipped); columns must shrink via minmax(0,1fr).
+  assert.match(html, /\.hist\{display:grid;grid-template-columns:repeat\(7,minmax\(0,1fr\)\)/);
+  assert.match(html, /\.hist \.d\{min-width:0;min-height:44px/);
+  assert.ok(!html.includes('.hist .d{min-width:44px'), 'fixed-width habit days removed');
+  assert.match(html, /html,body\{overflow-x:clip;max-width:100%\}/);
+  assert.match(html, /\.bottomnav button\{min-width:0\}/);
+  // Meta items wrap; nowrap+hidden clipped them off the RTL edge.
+  assert.ok(!html.includes('.task-meta{flex-wrap:nowrap'), 'meta clipping removed');
+});
+
+test('block reserve: shared default on ws switch, visible after save', () => {
+  assert.match(app, /if\(shared&&!existing&&!visTouched&&visSel\)visSel\.value='shared'/);
+  assert.match(app, /ui\.calVisible\[blk\.ws\]=true/);
+  assert.match(app, /ui\.calWeekOffset=Math\.floor\(\(off\+dowIdx\(BASE\)\)\/7\)/);
+  assert.match(app, /بلوک زمانی برای '\+dateLabel\(blk\.date\)\+' رزرو شد/);
 });

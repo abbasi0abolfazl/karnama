@@ -626,6 +626,17 @@ select.td-status:disabled{opacity:.55;cursor:not-allowed}
   .auth-card input.auth-code{font-size:16px;letter-spacing:.12em}
 }
 
+/* ---- horizontal-overflow guard (all views) ---- */
+html,body{overflow-x:clip;max-width:100%}
+.bottomnav button{min-width:0}
+.bottomnav button span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.stepper{min-width:0}
+.stepper input{min-width:0}
+.habit-top>*{min-width:0}
+.segmented{flex-wrap:wrap;max-width:100%}
+.toolbar{flex-wrap:wrap}
+img,svg{max-width:100%}
+
 /* ---- declutter wave: shared + mobile ---- */
 .now-bar{display:flex;align-items:center;gap:9px;flex-wrap:nowrap;overflow:hidden;background:linear-gradient(135deg,#1C2113,#14161B 62%);border:1px solid #39421F;border-radius:var(--r-card);padding:11px 16px;margin-bottom:18px;font-size:14.5px;white-space:nowrap}
 .now-bar .now-lab{color:var(--lime);font-weight:800;font-size:12.5px;flex:none}
@@ -637,8 +648,11 @@ select.td-status:disabled{opacity:.55;cursor:not-allowed}
 .privacy-note svg{color:var(--violet);flex:none}
 .privacy-note span{flex:1;min-width:0}
 .privacy-note .btn{flex:none}
-.task-meta{flex-wrap:nowrap;overflow:hidden;max-height:30px}
-.task-meta>*{flex:none}
+/* Meta wraps instead of clipping: nowrap+hidden pushed items off the
+   inline-end edge (invisible in RTL) on mobile and narrow columns. */
+.task-meta{flex-wrap:wrap;overflow:visible;max-height:none}
+.task-meta>*{flex:none;max-width:100%}
+.task-meta .m{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .task-report{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .empty{padding:18px 14px}
 .empty .btn{margin-top:10px}
@@ -659,7 +673,11 @@ select.td-status:disabled{opacity:.55;cursor:not-allowed}
 .td-check svg{position:relative;z-index:1}
 .td-sub-actions button{width:44px;height:44px}
 .td-report-del{width:44px;height:44px}
-.hist .d{min-width:44px;min-height:44px;justify-content:flex-end}
+/* 7 fixed 44px days + gaps = 356px, wider than a phone card: the strip
+   expanded the layout viewport and shifted the whole page (bottom nav
+   clipped). Grid columns shrink; height keeps the 44px touch target. */
+.hist{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px}
+.hist .d{min-width:0;min-height:44px;justify-content:flex-end;padding:0}
 .month-day{min-height:44px}
 .td-meta-line{display:flex;gap:8px 16px;flex-wrap:wrap;align-items:center;color:var(--muted);font-size:13.5px;margin:-8px 0 18px}
 .td-meta-line .m{display:inline-flex;align-items:center;gap:5px}

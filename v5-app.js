@@ -2306,10 +2306,20 @@ function openBlockForm(existing,prefill){
     const lab=$('#bf-date-label');
     if(lab&&e.target.value)lab.textContent=fullLabel(new Date(e.target.value+'T12:00:00'));
   });
+  let visTouched=false;
+  const visSel=$('#bf-visibility');
+  if(visSel)visSel.addEventListener('change',()=>{visTouched=true;});
   $('#bf-ws').addEventListener('change',e=>{
     $('#bf-project').innerHTML=projectOptions(e.target.value,'');
     const wrap=$('#bf-vis-wrap');
-    if(wrap)wrap.hidden=!wsById(e.target.value).shared;
+    const shared=wsById(e.target.value).shared;
+    if(wrap)wrap.hidden=!shared;
+    // Switching into a shared workspace defaults the new block to shared
+    // (same as opening the form from the room); the form initially renders
+    // for the personal workspace with «personal» selected, so without this
+    // a block the owner meant to share was silently created personal and
+    // members never saw it. A manual visibility choice is respected.
+    if(shared&&!existing&&!visTouched&&visSel)visSel.value='shared';
   });
   $('#bf-rec').addEventListener('change',e=>{
     $('#bf-days-wrap').hidden=e.target.value!=='سفارشی';
@@ -2337,9 +2347,19 @@ function openBlockForm(existing,prefill){
     else{blk=Object.assign({id:uid(),ownerId:CURRENT_USER?.id||null},data);DB.blocks.push(blk);}
     syncBlockTwins(blk);
     DB.tasks.forEach(t=>{if(linked.includes(t.id))t.blockId=blk.id;else if(t.blockId===blk.id)t.blockId=null;});
+    // A reserved block must be visible where the owner lands: un-hide its
+    // workspace in the calendar toggles and, in the calendar, jump the
+    // viewed day/week to the block's date. Otherwise a successful reserve
+    // (other date, or workspace toggled off) looks like nothing happened.
+    ui.calVisible[blk.ws]=true;
+    if(ui.view==='calendar'){
+      const off=offOf(blk.date);
+      if(off!==null){ui.calDayOffset=off;ui.calWeekOffset=Math.floor((off+dowIdx(BASE))/7);}
+    }
     save();closeDialog();render();
     const conf=conflictsFor(blk.date).has(blk.id);
-    toast(conf?'بلوک رزرو شد، اما با بلوک دیگری تداخل دارد.':'بلوک زمانی رزرو شد.',
+    toast(conf?'بلوک برای '+dateLabel(blk.date)+' رزرو شد، اما با بلوک دیگری تداخل دارد.'
+      :'بلوک زمانی برای '+dateLabel(blk.date)+' رزرو شد.',
       existing?null:()=>{DB.blocks=DB.blocks.filter(x=>x.id!==blk.id);trackDelete('blocks',blk.id);save();render();});
   });
 }
