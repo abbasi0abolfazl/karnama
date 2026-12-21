@@ -120,3 +120,17 @@ test('task detail: privacy copy and card progress/report snippet', () => {
   assert.match(source, /subtasks:\[\],reports:\[\]/);
   assert.match(source, /\['tasks','blocks','habits','projects','subtasks','reports'\]/);
 });
+
+test('task detail: quick-add clears draft before render so input empties', () => {
+  for (const [fn, draft] of [['addSubtask', 'subtaskDraft'], ['addReport', 'reportDraft']]) {
+    const start = source.indexOf(`function ${fn}(`);
+    assert.ok(start >= 0, `${fn} present`);
+    const body = source.slice(start, source.indexOf('\nfunction ', start + 1));
+    const clearAt = body.indexOf(`ui.${draft}='';`);
+    const renderAt = body.indexOf('render()');
+    assert.ok(clearAt >= 0 && renderAt > clearAt,
+      `${fn} clears ui.${draft} before render() (rebuilt input starts empty)`);
+  }
+  // Focus returns to the subtask input for rapid entry.
+  assert.match(source, /const inp=\$\('#subtaskInput'\);if\(inp\)inp\.focus\(\);/);
+});

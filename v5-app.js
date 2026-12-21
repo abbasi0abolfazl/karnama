@@ -2576,6 +2576,7 @@ function addSubtask(taskId,title){
     createdByName:CURRENT_USER?.displayName||'من',
     createdAt:Date.now(),updatedAt:Date.now(),
   });
+  ui.subtaskDraft='';
   save();render();
   const inp=$('#subtaskInput');if(inp)inp.focus();
   return true;
