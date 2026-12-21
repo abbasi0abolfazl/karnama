@@ -246,6 +246,21 @@ label.f{display:block;font-size:13.5px;font-weight:700;color:var(--muted);margin
 .row-actions button{width:38px;height:38px;border-radius:9px;display:grid;place-items:center;color:var(--muted)}
 .row-actions button:hover{background:var(--surface2);color:var(--text)}
 @media (hover:none){.row-actions{opacity:.75}}
+/* timeless / deadline-only tasks */
+.sooner-tag{color:var(--lime);border-color:rgba(198,241,109,.45);background:var(--lime-dim);font-weight:700}
+.tag.countdown{font-weight:700}
+.tag.countdown.amber{color:var(--amber);border-color:rgba(242,196,109,.5)}
+.tag.countdown.danger{color:var(--danger);border-color:rgba(255,138,122,.55);background:var(--danger-dim)}
+.row-actions button.sooner-btn.on{color:var(--lime);background:var(--lime-dim);opacity:1}
+.timeless-item{border-bottom:1px solid var(--border)}
+.timeless-item .task-row{border-bottom:0;padding-bottom:2px}
+.timeless-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:2px 56px 12px 6px}
+.deadline-inline{display:inline-flex;gap:8px;align-items:center;flex-wrap:wrap}
+.deadline-inline input[type=date]{background:var(--surface2);border:1px solid var(--border);border-radius:10px;color:var(--text);padding:7px 10px;font:inherit;font-size:14px;min-height:38px}
+.check-row{display:flex;align-items:center;gap:8px;font-weight:700;cursor:pointer;min-height:38px}
+.check-row input[type=checkbox]{width:20px;height:20px;accent-color:var(--lime);flex:none}
+.sooner-detail{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
+@media (max-width:640px){.timeless-actions{padding-inline-start:6px}}
 .segmented{display:inline-flex;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:4px;gap:3px;flex-wrap:wrap}
 .segmented button{padding:8px 16px;border-radius:9px;color:var(--muted);font-weight:700;font-size:14.5px;min-height:40px;display:inline-flex;gap:7px;align-items:center}
 .segmented button.active{background:var(--lime);color:var(--lime-ink)}

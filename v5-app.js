@@ -40,6 +40,7 @@ const P={
  shield:'<path d="M12 3l7 2.8V12c0 4.4-2.9 7.4-7 9-4.1-1.6-7-4.6-7-9V5.8L12 3z"/><path d="M9 11.8l2.2 2.2L15.5 9.7"/>',
  key:'<circle cx="8" cy="15.5" r="4.5"/><path d="M11.3 12.2L20 3.5M16.5 7l3 3M13.8 9.7l2.4 2.4"/>',
  eyeOff:'<path d="M2.5 12S6 5.5 12 5.5c1.9 0 3.6.5 5.1 1.3M21.5 12S18 18.5 12 18.5c-1.7 0-3.3-.4-4.7-1.1"/><path d="M9.6 9.8a3 3 0 0 0 4.4 4M4 4l16 16"/>',
+ flag:'<path d="M5 21V4"/><path d="M5 4h12l-2.5 4L17 12H5"/>',
  archive:'<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/>'
 };
 const ic=(n,cls)=>'<svg class="ic '+(cls||'')+'" viewBox="0 0 24 24" aria-hidden="true">'+P[n]+'</svg>';
@@ -191,7 +192,7 @@ function buildNextOccurrence(task,todayIso,newId){
     due:task.due?isoAddDays(task.due,delta):null,
     planned:task.planned?isoAddDays(task.planned,delta):(task.due?null:next),
     reminder:shiftReminderDate(task.reminder||null,delta),
-    recurrence:task.recurrence,blockId:null,privateNote:task.privateNote||'',
+    recurrence:task.recurrence,sooner:!!task.sooner,blockId:null,privateNote:task.privateNote||'',
   };
 }
 /* An identical still-open occurrence already exists (spawned before a
@@ -380,6 +381,68 @@ function mergeActivity(history,reports,taskId){
         actorName:r.authorName||null})),
   ];
   return items.sort((a,b)=>(b.at-a.at)||String(b.id).localeCompare(String(a.id)));
+}
+/* ---- timeless / deadline-only tasks («بدون زمان» / «سررسید نزدیک») ----
+   A task may have no execution time at all, only a deadline (due), or
+   neither. `sooner` («بهتر است زودتر انجام شود») is a simple on/off
+   flag on the task itself — visible to workspace members like status;
+   the private planned date stays private and is never derived from it.
+   All sections below are the viewer's own open tasks (assignee 'me',
+   not inbox); shared tasks assigned to others never surface here. */
+function isOwnOpenTask(t){
+  return !!t&&!t.done&&!t.inbox&&t.assignee==='me';
+}
+function isTimelessTask(t){return !t.due&&!t.planned;}
+function isDeadlineOnlyTask(t){return !!t.due&&!t.planned;}
+const byCreatedAsc=(a,b)=>((a.createdAt||0)-(b.createdAt||0))
+  ||String(a.title).localeCompare(String(b.title),'fa');
+/* «بدون زمان»: flagged first, then oldest first, so nothing is buried. */
+function timelessTasks(tasks){
+  return (tasks||[]).filter(t=>isOwnOpenTask(t)&&isTimelessTask(t))
+    .sort((a,b)=>(!!b.sooner-!!a.sooner)||byCreatedAsc(a,b));
+}
+/* «فقط سررسید»: deadline set, no private plan; nearest deadline first. */
+function deadlineOnlyTasks(tasks){
+  return (tasks||[]).filter(t=>isOwnOpenTask(t)&&isDeadlineOnlyTask(t))
+    .sort((a,b)=>String(a.due).localeCompare(String(b.due))||byCreatedAsc(a,b));
+}
+/* «سررسید نزدیک» on Today: deadline in the next 7 days (tomorrow..+7;
+   today/overdue already have their own sections), excluding anything
+   already shown above it. Sorted by deadline. */
+function nearDeadlineTasks(tasks,todayIso,shownIds){
+  const shown=shownIds||new Set();
+  const limit=isoAddDays(todayIso,7);
+  return (tasks||[]).filter(t=>isOwnOpenTask(t)&&t.due
+      &&t.due>todayIso&&t.due<=limit&&!shown.has(t.id))
+    .sort((a,b)=>String(a.due).localeCompare(String(b.due))||byCreatedAsc(a,b));
+}
+/* «اگر وقت شد» on Today: flagged tasks with nothing pulling them into
+   today/overdue/near-deadline — no planned date today or past, and no
+   deadline within 7 days (a past deadline is overdue, not "if time").
+   Oldest first; the UI caps the row at 3. */
+function ifTimeTasks(tasks,todayIso){
+  const limit=isoAddDays(todayIso,7);
+  return (tasks||[]).filter(t=>isOwnOpenTask(t)&&t.sooner
+      &&(!t.planned||t.planned>todayIso)
+      &&(!t.due||t.due>limit))
+    .sort(byCreatedAsc);
+}
+/* Whole days a task has been sitting here, for «N روز است اینجاست». */
+function taskAgeDays(task,todayIso){
+  if(!task||!Number.isFinite(task.createdAt))return 0;
+  const start=Date.parse(todayIso+'T00:00:00Z');
+  if(!Number.isFinite(start))return 0;
+  return Math.max(0,Math.floor((start-task.createdAt)/86400000));
+}
+/* «این هفته» quick plan = end of the current Saturday-first week
+   (Friday). On Friday itself that is today. */
+function endOfWeekIso(todayIso){
+  return isoAddDays(todayIso,6-isoDowIdx(todayIso));
+}
+/* Countdown chip for a near deadline: <=1 day red, <=2 amber. */
+function deadlineCountdown(dueIso,todayIso){
+  const days=isoDiffDays(todayIso,dueIso);
+  return {days:days,tone:days<=1?'danger':days<=2?'amber':''};
 }
 /* == end v5 pure logic == */
 
@@ -637,6 +700,7 @@ function normalizeSyncState(state){
     }else if(t.assigneeName&&t.assigneeName!=='team'){
       t.assigneeId=null;
     }
+    if(t.sooner!==undefined)t.sooner=!!t.sooner;
     delete t.assignee;
     if(t.project===undefined&&t.projectId!==undefined)t.project=t.projectId;
     if(t.due===undefined&&t.dueDate!==undefined)t.due=t.dueDate;
@@ -671,6 +735,7 @@ const ui={
   view:'today', taskTab:'mine', calTab:'day', calMonthOffset:0,
   calDayOffset:0, calWeekOffset:0, room:null,
   query:'', filters:{ws:'',project:'',status:'',date:'',reminder:'',sort:'due'},
+  timeFilter:'all', deadlineFor:null,
   calVisible:{},
   detailId:null,
   taskId:null, prevView:'today', detailTab:'reports',
@@ -808,15 +873,35 @@ function taskMeta(t,opts){
   if(progTotal)bits.push('<span class="m">'+ic('tasks','sm')+'زیرکارها: '+faNum(subProg.total?subProg.done:(t.subtaskProgress?.done||0))+' از '+faNum(progTotal)+'</span>');
   if(opts.showAssignee&&t.assignee&&t.assignee!=='me')bits.push('<span class="m">'+ic('users','sm')+'مسئول: '+esc(assigneeLabel(t.assignee))+'</span>');
   if(opts.showAssignee&&t.assignee==='me'&&wsById(t.ws).shared)bits.push('<span class="m">'+ic('users','sm')+'مسئول: من</span>');
+  if(t.sooner&&!t.done)bits.push('<span class="tag sooner-tag">'+ic('flag','sm')+'بهتر است زودتر</span>');
   if(t.due){
     const over=!t.done&&offOf(t.due)<0;
     bits.push('<span class="m'+(over?' overdue':'')+'">'+ic('cal','sm')+'مهلت '+dateLabel(t.due)+(over?' (گذشته)':'')+'</span>');
+    if(opts.countdown&&!t.done){
+      const cd=deadlineCountdown(t.due,dstr(0));
+      bits.push('<span class="tag countdown'+(cd.tone?' '+cd.tone:'')+'">'+(cd.days<=0?'امروز سررسید است':cd.days===1?'۱ روز مانده':faNum(cd.days)+' روز مانده')+'</span>');
+    }
+  }
+  if(opts.age&&!t.done){
+    const age=taskAgeDays(t,dstr(0));
+    bits.push('<span class="m">'+ic('clock','sm')+(age===0?'امروز ثبت شده':age===1?'۱ روز است اینجاست':faNum(age)+' روز است اینجاست')+'</span>');
   }
   if(t.planned&&t.planned!==t.due)bits.push('<span class="m">'+ic('lock','sm')+'برنامهٔ من: '+dateLabel(t.planned)+'</span>');
   if(t.reminder)bits.push('<span class="m">'+ic('bell','sm')+'یادآور '+esc(t.reminder)+'</span>');
   if(t.recurrence)bits.push('<span class="m">'+ic('repeat','sm')+esc(t.recurrence)+'</span>');
   if(t.blockId&&blockById(t.blockId)){const b=blockById(t.blockId);bits.push('<span class="m">'+ic('clock','sm')+esc(b.title)+' '+timeLabel(b.start)+'</span>');}
   return '<div class="task-meta">'+bits.join('')+'</div>';
+}
+/* Who may flip «بهتر است زودتر»: creator / workspace owner / assignee
+   (mirrors the server: shared-field editors plus the assignee, like
+   status). Read-only members see the flag but get no toggle. */
+function canToggleSooner(t){
+  if(!t||t.done)return false;
+  return isTaskCreatorOrOwner(t)||isTaskAssignee(t);
+}
+function soonerBtn(t){
+  if(!canToggleSooner(t))return '';
+  return '<button type="button" class="sooner-btn'+(t.sooner?' on':'')+'" data-action="toggle-sooner" data-id="'+esc(t.id)+'" aria-pressed="'+!!t.sooner+'" aria-label="'+(t.sooner?'برداشتن پرچم «بهتر است زودتر انجام شود» از «':'زدن پرچم «بهتر است زودتر انجام شود» روی «')+esc(t.title)+'»" title="بهتر است زودتر انجام شود">'+ic('flag','sm')+'</button>';
 }
 function taskRow(t,opts){
   const lastRep=lastReportOf(DB.reports,t.id)||t.lastReport||null;
@@ -825,7 +910,7 @@ function taskRow(t,opts){
   return '<div class="task-row'+(t.done?' is-done':'')+'">'+checkBtn(t)+
     '<button type="button" class="task-main" data-action="open-task" data-id="'+esc(t.id)+'" aria-label="جزئیات کار «'+esc(t.title)+'»">'+
     '<span class="task-title">'+esc(t.title)+'</span>'+taskMeta(t,opts)+repSnippet+'</button>'+
-    '<span class="row-actions"><button type="button" data-action="edit-task" data-id="'+esc(t.id)+'" aria-label="ویرایش «'+esc(t.title)+'»">'+ic('edit','sm')+'</button>'+
+    '<span class="row-actions">'+soonerBtn(t)+'<button type="button" data-action="edit-task" data-id="'+esc(t.id)+'" aria-label="ویرایش «'+esc(t.title)+'»">'+ic('edit','sm')+'</button>'+
     '<button type="button" data-action="delete-task" data-id="'+esc(t.id)+'" aria-label="حذف «'+esc(t.title)+'»">'+ic('trash','sm')+'</button></span></div>';
 }
 function emptyState(big,sub,btnLabel,btnAction){
@@ -1008,6 +1093,15 @@ function viewToday(){
   const overdueHTML=overdue.length?'<section aria-label="کارهای عقب‌افتاده"><div class="sec-head"><h2 class="sec">'+ic('alert')+'عقب‌افتاده <span class="tag">'+faNum(overdue.length)+'</span></h2>'+
     '<button type="button" class="more" data-action="go" data-view="tasks">همهٔ کارها</button></div>'+
     '<div class="card" style="padding:8px 14px">'+overdue.map(t=>taskRow(t)).join('')+'</div></section>':'';
+  const shownIds=new Set([...todays,...overdue].map(t=>t.id));
+  const nearDue=nearDeadlineTasks(DB.tasks,today,shownIds);
+  const nearDueHTML=nearDue.length?'<section aria-label="سررسید نزدیک"><div class="sec-head"><h2 class="sec">'+ic('cal')+'سررسید نزدیک <span class="tag">'+faNum(nearDue.length)+'</span></h2>'+
+    '<button type="button" class="more" data-action="go-deadline">همهٔ فقط‌سررسیدها</button></div>'+
+    '<div class="card" style="padding:8px 14px">'+nearDue.map(t=>taskRow(t,{countdown:true})).join('')+'</div></section>':'';
+  const ifTime=ifTimeTasks(DB.tasks,today);
+  const ifTimeHTML=ifTime.length?'<section aria-label="اگر وقت شد"><div class="sec-head"><h2 class="sec">'+ic('flag')+'اگر وقت شد</h2>'+
+    (ifTime.length>3?'<button type="button" class="more" data-action="go-timeless">همه ('+faNum(ifTime.length)+')</button>':'')+'</div>'+
+    '<div class="card" style="padding:8px 14px">'+ifTime.slice(0,3).map(t=>taskRow(t)).join('')+'</div></section>':'';
   const inbox=inboxTasks();
   const triage=inbox.length?'<section class="triage" aria-label="کارهای دریافتی نیازمند تصمیم"><div class="sec-head"><h2 class="sec">'+ic('inbox')+'دریافتی‌های جدید <span class="tag">'+faNum(inbox.length)+'</span></h2>'+
     '<button type="button" class="more" data-action="go-inbox">همهٔ دریافتی‌ها</button></div>'+
@@ -1027,6 +1121,7 @@ function viewToday(){
       (todays.length?open.map(t=>taskRow(t)).join('')+(done.length?'<div class="group-label">انجام‌شده</div>'+done.map(t=>taskRow(t)).join(''):'')
         :emptyState('کاری برای امروز برنامه‌ریزی نشده','با دکمهٔ «افزودن کار» یا ضبط صدا، اولین کار امروز را اضافه کنید.','افزودن کار','new-task'))+
       '</div></section>'+
+      nearDueHTML+ifTimeHTML+
     '</div></div>';
 }
 
@@ -1046,12 +1141,18 @@ function filteredTasks(){
     if(f.date==='week'&&!(offOf(t.due||t.planned)>=0&&offOf(t.due||t.planned)<=6))return false;
     if(f.date==='overdue'&&!(t.due&&offOf(t.due)<0&&!t.done))return false;
     if(f.date==='none'&&(t.due||t.planned))return false;
+    if(ui.timeFilter==='timeless'&&!isTimelessTask(t))return false;
+    if(ui.timeFilter==='deadline'&&!isDeadlineOnlyTask(t))return false;
     if(f.reminder==='yes'&&!t.reminder)return false;
     if(f.reminder==='no'&&t.reminder)return false;
     return true;
   });
   const key=t=>t.due||t.planned||'9999';
-  if(f.sort==='due')list.sort((a,b)=>(a.done-b.done)||key(a).localeCompare(key(b)));
+  if(ui.timeFilter==='timeless'&&f.sort==='due'){
+    // «بدون زمان»: flagged first, then oldest first (done sink last).
+    list.sort((a,b)=>(a.done-b.done)||(!!b.sooner-!!a.sooner)||byCreatedAsc(a,b));
+  }
+  else if(f.sort==='due')list.sort((a,b)=>(a.done-b.done)||key(a).localeCompare(key(b)));
   if(f.sort==='title')list.sort((a,b)=>(a.done-b.done)||a.title.localeCompare(b.title,'fa'));
   if(f.sort==='ws')list.sort((a,b)=>(a.done-b.done)||wsById(a.ws).name.localeCompare(wsById(b.ws).name,'fa'));
   return list;
@@ -1068,6 +1169,27 @@ function activeFilterChips(){
   if(!chips.length)return '';
   return '<div class="filter-chips" aria-label="فیلترهای فعال">'+chips.join('')+'<button type="button" class="clear-all" data-action="clear-filters">پاک کردن همه</button></div>';
 }
+/* One-tap scheduling for a timeless task: private plan today / end of
+   this week (Friday), or a real deadline. «امروز»/«این هفته» only set
+   the viewer's private planned date — on a shared task nobody else
+   sees it. Setting a deadline edits the shared field, so it is offered
+   only to the creator / workspace owner. */
+function timelessActionsHTML(t){
+  if(t.done)return '';
+  const eow=endOfWeekIso(dstr(0));
+  let h='<div class="timeless-actions">'+
+    '<button type="button" class="btn ghost sm" data-action="plan-today" data-id="'+esc(t.id)+'">امروز</button>'+
+    '<button type="button" class="btn ghost sm" data-action="plan-week" data-id="'+esc(t.id)+'" aria-label="برنامه‌ریزی خصوصی تا پایان این هفته، جمعه '+esc(dateLabel(eow))+'">این هفته (تا جمعه)</button>';
+  if(isTaskCreatorOrOwner(t)){
+    h+=ui.deadlineFor===t.id
+      ?'<span class="deadline-inline"><label class="f" for="dl-'+esc(t.id)+'" style="margin:0">سررسید</label>'+
+        '<input type="date" id="dl-'+esc(t.id)+'" value="'+esc(dstr(7))+'" aria-label="تاریخ سررسید «'+esc(t.title)+'»">'+
+        '<button type="button" class="btn primary sm" data-action="set-deadline" data-id="'+esc(t.id)+'">ثبت سررسید</button>'+
+        '<button type="button" class="btn ghost sm" data-action="set-deadline-cancel">انصراف</button></span>'
+      :'<button type="button" class="btn ghost sm" data-action="set-deadline-open" data-id="'+esc(t.id)+'">سررسید بگذار</button>';
+  }
+  return h+'</div>';
+}
 function viewTasks(){
   const inbox=inboxTasks().length;
   const delegated=DB.tasks.filter(t=>t.delegated&&!t.done).length;
@@ -1078,15 +1200,24 @@ function viewTasks(){
   if(!list.length){
     body='<div class="list-card">'+(ui.taskTab==='inbox'
       ?emptyState('صندوق دریافتی خالی است','کارهایی که دیگران به شما واگذار کنند اینجا می‌آیند تا بپذیرید یا برای شفاف‌سازی برگردانید.','','')
-      :emptyState('کاری با این شرایط پیدا نشد','فیلترها را تغییر دهید یا کار تازه‌ای ثبت کنید.','افزودن کار','new-task'))+'</div>';
+      :ui.timeFilter==='timeless'
+        ?emptyState('کار بدون زمانی نیست','هر کار بازی که نه تاریخ برنامه داشته باشد نه سررسید، اینجا می‌آید تا گم نشود.','','')
+        :ui.timeFilter==='deadline'
+          ?emptyState('کار فقط‌سررسیدداری نیست','کارهایی که فقط مهلت دارند و برایشان روزی برنامه‌ریزی نکرده‌اید اینجا دیده می‌شوند.','','')
+          :emptyState('کاری با این شرایط پیدا نشد','فیلترها را تغییر دهید یا کار تازه‌ای ثبت کنید.','افزودن کار','new-task'))+'</div>';
   }else if(ui.taskTab==='inbox'){
     body='<div class="list-card">'+list.map(t=>'<div style="padding:6px 0;border-bottom:1px solid var(--border)">'+taskRow(t)+
       '<div class="triage-actions" style="padding:0 50px 10px"><button type="button" class="btn primary sm" data-action="accept-task" data-id="'+esc(t.id)+'">'+ic('check','sm')+'پذیرش</button>'+
       '<button type="button" class="btn ghost sm" data-action="return-task" data-id="'+esc(t.id)+'">بازگرداندن برای شفاف‌سازی</button></div></div>').join('')+'</div>';
   }else{
     const open=list.filter(t=>!t.done),done=list.filter(t=>t.done);
-    body='<div class="list-card">'+open.map(t=>taskRow(t,{showAssignee:ui.taskTab==='delegated'})).join('')+
-      (done.length?'<div class="group-label">انجام‌شده ('+faNum(done.length)+')</div>'+done.map(t=>taskRow(t,{showAssignee:ui.taskTab==='delegated'})).join(''):'')+'</div>';
+    const rowOpts={showAssignee:ui.taskTab==='delegated',
+      age:ui.timeFilter==='timeless',countdown:ui.timeFilter==='deadline'};
+    const rowHTML=t=>ui.timeFilter==='timeless'
+      ?'<div class="timeless-item">'+taskRow(t,rowOpts)+timelessActionsHTML(t)+'</div>'
+      :taskRow(t,rowOpts);
+    body='<div class="list-card">'+open.map(rowHTML).join('')+
+      (done.length?'<div class="group-label">انجام‌شده ('+faNum(done.length)+')</div>'+done.map(t=>taskRow(t,rowOpts)).join(''):'')+'</div>';
   }
   return '<div class="page-head"><div><h1>کارها</h1><div class="sub">همهٔ مسئولیت‌های شما در یک نمای خصوصی؛ مقصد هر کار هنگام ثبت مشخص است.</div></div>'+
     headActions()+'</div>'+
@@ -1098,6 +1229,14 @@ function viewTasks(){
       '</div>'+
       '<div class="search">'+ic('search','sm')+'<input type="search" id="taskSearch" placeholder="جست‌وجوی کارها…" aria-label="جست‌وجوی کارها" value="'+esc(ui.query)+'"></div>'+
       '<button type="button" class="btn ghost" data-action="open-filters" aria-haspopup="dialog">'+ic('filter','sm')+'فیلترها'+(activeCount?' <span class="cnt" style="background:var(--lime);color:var(--lime-ink);border-radius:10px;padding:0 7px;font-weight:800;font-size:12.5px">'+faNum(activeCount)+'</span>':'')+'</button>'+
+    '</div>'+
+    '<div class="toolbar" role="group" aria-label="فیلتر زمانی کارها">'+
+      '<div class="segmented" role="tablist" aria-label="زمان کارها">'+
+        [['all','همهٔ کارها'],['timeless','بدون زمان'],['deadline','فقط سررسید']].map(([id,lb])=>
+          '<button type="button" role="tab" aria-selected="'+(ui.timeFilter===id)+'" class="'+(ui.timeFilter===id?'active':'')+'" data-action="time-filter" data-filter="'+id+'">'+lb+'</button>').join('')+
+      '</div>'+
+      (ui.timeFilter==='timeless'?'<span class="small muted">پرچم‌دارها اول، بعد قدیمی‌ترین‌ها؛ با یک لمس برای امروز یا این هفته برنامه‌ریزی خصوصی کنید.</span>'
+        :ui.timeFilter==='deadline'?'<span class="small muted">فقط مهلت دارند و روزی برایشان برنامه‌ریزی نشده؛ نزدیک‌ترین سررسید اول.</span>':'')+
     '</div>'+activeFilterChips()+body;
 }
 
@@ -1759,6 +1898,8 @@ function taskFormHTML(t,isEdit){
   '</section>'+
   '<div class="voice-privacy">برای تبدیل گفتار فارسی، مرورگر ممکن است صدا را به سرویس تشخیص گفتار ارسال کند.</div>'+
   '<details class="sheet-more"><summary>'+ic('dots','sm')+'گزینه‌های بیشتر</summary><div class="more-body">'+
+    '<div class="field"><label class="check-row" for="tf-sooner"><input type="checkbox" id="tf-sooner" name="sooner"'+(t.sooner?' checked':'')+'> '+ic('flag','sm')+'بهتر است زودتر انجام شود</label>'+
+    '<div class="tiny muted">برای کاری که زمان مشخصی ندارد ولی نباید عقب بیفتد؛ در «اگر وقت شد» امروز و بالای بخش «بدون زمان» دیده می‌شود.</div></div>'+
     '<div class="field"><label class="f" for="tf-block">اتصال به بلوک زمانی</label><select id="tf-block" name="blockId"><option value="">بدون بلوک</option>'+DB.blocks.filter(b=>b.date>=dstr(0)||b.recurrence||b.id===t.blockId).map(b=>'<option value="'+esc(b.id)+'"'+(b.id===t.blockId?' selected':'')+'>'+esc(b.title)+' · '+dateLabel(b.date)+' '+timeLabel(b.start)+(b.recurrence?' · '+esc(b.recurrence):'')+'</option>').join('')+'</select></div>'+
     '<div class="panel-sec private" style="margin-top:4px"><h3>'+ic('lock','sm')+'برنامه‌ریزی خصوصی من — فقط خودم می‌بینم</h3>'+
       '<div class="field"><label class="f" for="tf-planned">تاریخ برنامه‌ریزی من</label><select id="tf-planned" name="planned">'+dateOptions(t.planned)+'</select></div>'+
@@ -1772,7 +1913,7 @@ function taskFormHTML(t,isEdit){
 }
 function openTaskForm(existing,prefillWs,opts){
   opts=opts||{};
-  const t=existing||{id:'',title:'',notes:'',ws:prefillWs||personalWsId(),teamId:null,project:'',assignee:'me',due:dstr(0),planned:dstr(0),reminder:null,recurrence:'',blockId:null,privateNote:''};
+  const t=existing||{id:'',title:'',notes:'',ws:prefillWs||personalWsId(),teamId:null,project:'',assignee:'me',due:dstr(0),planned:dstr(0),reminder:null,recurrence:'',sooner:false,blockId:null,privateNote:''};
   // Snapshot for due/planned preservation: the picker starts at the shared
   // due date, or the personal planned date (falling back to due).
   const initialDateVal=existing
@@ -1835,7 +1976,7 @@ function openTaskForm(existing,prefillWs,opts){
       assignee:assignee,assigneeId:assigneeHolder.assigneeId,assigneeName:assigneeHolder.assigneeName,
       due:dates.due,planned:dates.planned,
       reminder:(dates.due||dates.planned)?(String(fd.get('reminder')||'').trim()||null):null,
-      recurrence:recurrence,
+      recurrence:recurrence,sooner:fd.get('sooner')==='on',
       blockId:String(fd.get('blockId')||'')||null,privateNote:String(fd.get('privateNote')||'')};
     // Keep every block's task list in step with the authoritative
     // task.blockId, so an unlink/switch here is not undone by a stale
@@ -2389,7 +2530,12 @@ function viewTaskDetail(){
     detailItem('فضای کاری',wsTag(t.ws))+
     (p?detailItem('پروژه',esc(p.name)):'')+
     (team?detailItem('تیم',esc(team.name)):'')+
-    detailItem(w.shared?'مهلت':'تاریخ انجام',t.due?fullLabel(new Date(t.due+'T12:00:00')):'—')+
+    detailItem(w.shared?'سررسید (مهلت مشترک)':'سررسید',t.due?fullLabel(new Date(t.due+'T12:00:00')):'ندارد')+
+    detailItem('برنامهٔ شخصی من',t.planned?esc(dateLabel(t.planned))+' '+ic('lock','sm'):'برنامه‌ریزی نشده')+
+    detailItem('بهتر است زودتر انجام شود',
+      '<span class="sooner-detail">'+(t.sooner?ic('flag','sm')+'پرچم دارد':'پرچم ندارد')+
+      (canToggleSooner(t)?' <button type="button" class="btn ghost sm" data-action="toggle-sooner" data-id="'+esc(t.id)+'" aria-pressed="'+!!t.sooner+'">'+(t.sooner?'برداشتن پرچم':'زدن پرچم')+'</button>':'')+
+      '</span>')+
     (t.recurrence?detailItem('تکرار',esc(t.recurrence)):'')+
     (w.shared&&t.assignmentStatus&&t.assignmentStatus!=='none'
       ?detailItem('وضعیت واگذاری',esc({pending:'در انتظار پذیرش',accepted:'پذیرفته شده',clarification:'نیازمند شفاف‌سازی'}[t.assignmentStatus]||t.assignmentStatus)):'')+
@@ -2471,7 +2617,8 @@ function viewTaskDetail(){
   const datesCard='<section class="card td-card td-side-card" aria-label="تاریخ‌ها"><h2>تاریخ‌ها</h2>'+
     kv('ساخته‌شده',esc(fmtDateTime(t.createdAt)))+
     kv('به‌روزرسانی',esc(fmtDateTime(t.updatedAt)))+
-    kv('مهلت',t.due?fullLabel(new Date(t.due+'T12:00:00')):'—')+
+    kv('سررسید',t.due?fullLabel(new Date(t.due+'T12:00:00')):'ندارد')+
+    (!t.due&&!t.planned?kv('زمان','بدون زمان — در بخش «بدون زمان» کارها دیده می‌شود'):'')+
     (t.planned?kv('برنامهٔ شخصی من',esc(dateLabel(t.planned))+' '+ic('lock','sm')):'')+
     (t.reminder?kv('یادآور خصوصی',esc(t.reminder)+' '+ic('lock','sm')):'')+
     (block?kv('بلوک مرتبط',esc(block.title)+' · '+esc(dateLabel(block.date))+' '+timeLabel(block.start)+' '+ic('lock','sm')):'')+
@@ -2884,11 +3031,41 @@ document.addEventListener('click',e=>{
     case 'cal-month-today':{
       ui.calMonthOffset=0;ui.calDayOffset=0;ui.calWeekOffset=0;render();break;}
     case 'task-tab':ui.taskTab=el.dataset.tab;render();break;
+    case 'time-filter':ui.timeFilter=el.dataset.filter;ui.deadlineFor=null;render();break;
+    case 'go-timeless':ui.taskTab='mine';ui.timeFilter='timeless';go('tasks');break;
+    case 'go-deadline':ui.taskTab='mine';ui.timeFilter='deadline';go('tasks');break;
+    case 'toggle-sooner':{
+      const t=taskById(id);if(!t||!canToggleSooner(t))break;
+      t.sooner=!t.sooner;save();render();
+      toast(t.sooner?'پرچم «بهتر است زودتر انجام شود» روی «'+t.title+'» زده شد.':'پرچم «بهتر است زودتر» از «'+t.title+'» برداشته شد.');
+      break;}
+    case 'plan-today':{
+      const t=taskById(id);if(!t)break;
+      const old=t.planned;t.planned=dstr(0);save();render();
+      toast('«'+t.title+'» به‌صورت خصوصی برای امروز برنامه‌ریزی شد.',()=>{t.planned=old;save();render();});
+      break;}
+    case 'plan-week':{
+      const t=taskById(id);if(!t)break;
+      const old=t.planned,eow=endOfWeekIso(dstr(0));t.planned=eow;save();render();
+      toast('«'+t.title+'» به‌صورت خصوصی تا پایان این هفته (جمعه '+dateLabel(eow)+') برنامه‌ریزی شد.',()=>{t.planned=old;save();render();});
+      break;}
+    case 'set-deadline-open':ui.deadlineFor=id;render();{
+      const inp=document.getElementById('dl-'+id);if(inp)inp.focus();}break;
+    case 'set-deadline-cancel':ui.deadlineFor=null;render();break;
+    case 'set-deadline':{
+      const t=taskById(id);if(!t||!isTaskCreatorOrOwner(t))break;
+      const inp=document.getElementById('dl-'+id);
+      const val=inp?inp.value:'';
+      if(!/^\d{4}-\d{2}-\d{2}$/.test(val)){toast('تاریخ سررسید را انتخاب کنید.');break;}
+      const old=t.due;t.due=val;syncTaskTwins(t);ui.deadlineFor=null;save();render();
+      toast('سررسید «'+t.title+'» برای '+dateLabel(val)+' ثبت شد.',()=>{t.due=old;syncTaskTwins(t);save();render();});
+      break;}
     case 'open-filters':openFilters();break;
     case 'clear-filter':{
       const k=el.dataset.k;ui.filters[k]=(k==='sort'?'due':'');render();break;}
     case 'clear-filters':
       ui.filters={ws:'',project:'',status:'',date:'',reminder:'',sort:'due'};
+      ui.timeFilter='all';ui.deadlineFor=null;
       closeDialog();render();break;
     case 'cal-tab':ui.calTab=el.dataset.tab;render();break;
     case 'cal-ws':ui.calVisible[id]=!(ui.calVisible[id]!==false);render();break;

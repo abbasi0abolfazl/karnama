@@ -670,6 +670,9 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       delegated: row.creator_id === userId && Boolean((row.assignee_id && !mine) || row.assignee_name),
       done: row.status === 'done',
       status: row.status,
+      // «بهتر است زودتر انجام شود»: a task field like status, visible to
+      // workspace members; the private plan stays per-user (migration 015).
+      sooner: Boolean(row.sooner),
       due: row.due_date ?? null,
       dueDate: row.due_date ?? null,
       planned: privatePlan?.planned_date ?? null,
@@ -1332,6 +1335,13 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     } else {
       assignmentStatus = existing.assignment_status;
     }
+    // sooner flag: absence (stale client) preserves the stored value;
+    // a present non-boolean is invalid, mirroring `archived` on projects.
+    let sooner = existing?.sooner ?? 0;
+    if (has(input, 'sooner') && input.sooner !== undefined) {
+      if (typeof input.sooner !== 'boolean') throw bad('invalid_sooner');
+      sooner = input.sooner ? 1 : 0;
+    }
     return {
       workspace_id: ws.id,
       project_id: projectId,
@@ -1343,6 +1353,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       due_date: dueDate,
       recurrence,
       status,
+      sooner,
       assignment_status: assignmentStatus,
     };
   }
@@ -2023,11 +2034,11 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
           if (isPurgedId(id)) continue;
           run(
             `INSERT INTO tasks (id, workspace_id, project_id, team_id, title, notes, creator_id,
-             assignee_id, assignee_name, due_date, recurrence, status, assignment_status, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             assignee_id, assignee_name, due_date, recurrence, status, sooner, assignment_status, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             id, fields.workspace_id, fields.project_id, fields.team_id, fields.title, fields.notes,
             user.id, fields.assignee_id, fields.assignee_name, fields.due_date, fields.recurrence,
-            fields.status, fields.assignment_status, now, now,
+            fields.status, fields.sooner, fields.assignment_status, now, now,
           );
           task = get('SELECT * FROM tasks WHERE id = ?', id);
           history(task.id, user.id, 'created');
@@ -2054,7 +2065,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
           let applied = {};
           if (canEditShared) applied = fields;
           else if (isAssignee) {
-            applied = {status: fields.status, assignment_status: fields.assignment_status};
+            applied = {status: fields.status, sooner: fields.sooner, assignment_status: fields.assignment_status};
           }
           // Other members: shared fields in their payload are ignored; only
           // their own private plan (below) is written.
@@ -2451,12 +2462,12 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       const now = nowMs();
       run(
         `INSERT INTO tasks (id, workspace_id, project_id, team_id, title, notes, creator_id,
-         assignee_id, assignee_name, due_date, recurrence, status, assignment_status,
+         assignee_id, assignee_name, due_date, recurrence, status, sooner, assignment_status,
          created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id, fields.workspace_id, fields.project_id, fields.team_id, fields.title, fields.notes,
         user.id, fields.assignee_id, fields.assignee_name, fields.due_date,
-        fields.recurrence, fields.status, fields.assignment_status, now, now,
+        fields.recurrence, fields.status, fields.sooner, fields.assignment_status, now, now,
       );
       history(id, user.id, 'created');
       if (onAssignment) onAssignment(id, user.id);
@@ -2515,6 +2526,12 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         if (has(body, 'assignmentStatus')) {
           if (!ASSIGNMENT_STATUSES.includes(body.assignmentStatus)) throw bad('invalid_assignment_status');
           fields.assignment_status = body.assignmentStatus;
+        }
+        // The assignee may flag urgency («بهتر است زودتر») like status;
+        // it is a task field, not private planning.
+        if (has(body, 'sooner') && body.sooner !== undefined) {
+          if (typeof body.sooner !== 'boolean') throw bad('invalid_sooner');
+          fields.sooner = body.sooner ? 1 : 0;
         }
       }
       const changed = updateRow(op, 'tasks', task, fields, {ws: targetWs});
@@ -3024,13 +3041,13 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         const id = randomUUID();
         run(
           `INSERT INTO tasks (id, workspace_id, project_id, team_id, title, notes, creator_id,
-             assignee_id, assignee_name, due_date, recurrence, status, assignment_status,
+             assignee_id, assignee_name, due_date, recurrence, status, sooner, assignment_status,
              created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?)`,
           id, wsId, projectMap.get(t.project || t.projectId) || null, teamId,
           str(t.title, 500), str(t.notes, 10000), user.id,
           assigneeId, assigneeName, dateOrNull(t.due || t.dueDate),
-          cleanRecurrence(t.recurrence || null), status,
+          cleanRecurrence(t.recurrence || null), status, t.sooner ? 1 : 0,
           tsOrNow(t.createdAt), now,
         );
         taskMap.set(t.id, id);
