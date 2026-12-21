@@ -132,4 +132,20 @@ live_sha_after="$(sha256sum "$DB" | awk '{print $1}')"
 [[ "$live_sha_before" == "$live_sha_after" ]] || fail "live DB file changed during backup/verify"
 pass "live DB untouched"
 
+# 9. Status file: success records ok+lastSuccessAt; failure flips ok
+#    but preserves the last success (honesty wave alerting).
+STATUS="$ROOT/status.json"
+[[ -f "$STATUS" ]] || fail "status.json not written after successful backup"
+grep -q '"ok":true' "$STATUS" || fail "status.json does not record ok:true after success"
+grep -Eq '"lastSuccessAt":[0-9]{10,}' "$STATUS" || fail "status.json lacks lastSuccessAt"
+success_at="$(grep -oE '"lastSuccessAt":[0-9]+' "$STATUS")"
+if KARNAMA_DB_PATH="$WORK/does-not-exist.sqlite" KARNAMA_BACKUP_STAMP=20260106-033000 \
+    bash "$SCRIPT_DIR/backup-scheduled.sh" >"$WORK/run-status-fail.log" 2>&1; then
+  fail "backup with missing DB unexpectedly succeeded (status case)"
+fi
+grep -q '"ok":false' "$STATUS" || fail "status.json does not record ok:false after failure"
+grep -q "$success_at" "$STATUS" || fail "failed run lost previous lastSuccessAt"
+grep -q 'backup failed' "$STATUS" || fail "status.json lacks failure reason"
+pass "status.json tracks success and failure, preserving lastSuccessAt"
+
 echo "ALL BACKUP SCRIPT TESTS PASSED"

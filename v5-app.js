@@ -122,6 +122,32 @@ function canEditBlock(block,userId){
    The currently-selected project stays listed (editing a task/block that
    already points at an archived project) so the label is never silently
    dropped; it is marked «آرشیوشده» in the picker. */
+/* UI honesty gates mirroring server authz: shared task fields are
+   creator/workspace-owner only; status/sooner/private plan also the
+   assignee; project/team management is creator/owner; workspace
+   invite/delete is owner only. Buttons the server would silently
+   ignore are not rendered. */
+function canToggleTaskUI(t){return isTaskCreatorOrOwner(t)||isTaskAssignee(t);}
+function isWsOwnerUI(w){
+  if(!w)return false;
+  if(!w.shared)return true;
+  const me=CURRENT_USER?.id;
+  if(!me)return false;
+  if(w.ownerId===me)return true;
+  const m=(w.members||[]).find(x=>x.id===me);
+  return Boolean(m&&m.role==='owner');
+}
+function canManageProjectUI(p){
+  const w=wsById(p.ws);
+  if(!w.shared)return true;
+  const me=CURRENT_USER?.id;
+  return Boolean(me&&(p.creatorId===me||isWsOwnerUI(w)));
+}
+function canManageTeamUI(w,team){
+  if(!w||!w.shared)return false;
+  const me=CURRENT_USER?.id;
+  return Boolean(me&&(team?.creatorId===me||isWsOwnerUI(w)));
+}
 function visibleProjects(projects,wsId,currentId){
   return (projects||[]).filter(p=>(wsId===undefined||wsId===null||p.ws===wsId)
     &&(!p.archived||p.id===currentId));
@@ -164,6 +190,15 @@ function resolveRecurrenceOnSave(selected,checkedDayIdx,existingRecurrence){
   const prev=parseTaskRecurrence(existingRecurrence);
   if(prev&&prev.kind==='weekdays'&&prev.days.length)return existingRecurrence;
   return 'روزهای انتخابی';
+}
+/* When a task's planned/due date moves, its reminder (time-of-day in
+   t.reminder, full instant in the reminderAt twin) moves to the same
+   new date instead of being left behind on the old day. */
+function moveTaskReminderTo(t,newDate){
+  if(!t||!newDate||!t.reminder)return;
+  if(typeof t.reminderAt==='string'&&/^\d{4}-\d{2}-\d{2}/.test(t.reminderAt)){
+    t.reminderAt=newDate+t.reminderAt.slice(10);
+  }
 }
 function shiftReminderDate(reminder,deltaDays){
   if(!reminder||typeof reminder!=='string')return reminder||null;
@@ -484,9 +519,35 @@ function lsGet(userId,key){
   if(!userId)return null;
   try{return localStorage.getItem(storagePrefix(userId)+':'+key);}catch(e){return null;}
 }
+/* Local-save failure must never be silent: a full/blocked localStorage
+   means offline edits would vanish on close while the UI said «ذخیرهٔ
+   محلی». Surface a persistent banner + throttled toast; cleared by the
+   next successful local write. */
+let LOCAL_SAVE_FAILED=false;
+let localSaveToastAt=0;
+function noteLocalSaveFailure(){
+  LOCAL_SAVE_FAILED=true;
+  const msg='ذخیره روی این دستگاه ناموفق بود (حافظهٔ مرورگر پر یا مسدود است)؛ تا همگام‌سازی موفق، برنامه را نبندید.';
+  try{setSync(msg,true);}catch(e){}
+  const now=Date.now();
+  if(now-localSaveToastAt>30000){
+    localSaveToastAt=now;
+    try{toast(msg);}catch(e){}
+  }
+}
 function lsSet(userId,key,val){
-  if(!userId)return;
-  try{localStorage.setItem(storagePrefix(userId)+':'+key,val);}catch(e){}
+  if(!userId)return false;
+  try{
+    localStorage.setItem(storagePrefix(userId)+':'+key,val);
+    if(LOCAL_SAVE_FAILED&&(key==='state'||key==='dirty')){
+      LOCAL_SAVE_FAILED=false;
+      try{setSync('ذخیرهٔ محلی انجام شد');}catch(e){}
+    }
+    return true;
+  }catch(e){
+    noteLocalSaveFailure();
+    return false;
+  }
 }
 function lsDel(userId,key){
   if(!userId)return;
@@ -706,7 +767,7 @@ function normalizeSyncState(state){
     if(t.project===undefined&&t.projectId!==undefined)t.project=t.projectId;
     if(t.due===undefined&&t.dueDate!==undefined)t.due=t.dueDate;
     if(t.ws===undefined&&t.workspaceId!==undefined)t.ws=t.workspaceId;
-    strip(t,['projectId','dueDate','workspaceId','subtaskProgress','lastReport']);
+    strip(t,['projectId','dueDate','workspaceId','subtaskProgress','lastReport','reminderAt']);
   });
   (state.blocks||[]).forEach(b=>{
     if(b.start===undefined&&b.startMin!==undefined)b.start=b.startMin;
@@ -742,7 +803,7 @@ const ui={
   taskId:null, prevView:'today', detailTab:'reports',
   closeWarnTaskId:null, editingSubtaskId:null,
   reportDraft:'', subtaskDraft:'',
-  settingsSection:null, settingsQuery:''
+  settingsSection:null, settingsQuery:'', inviteWs:''
 };
 /* Notification settings state (see production section for the logic):
    loading | unsupported | unconfigured | denied | permission | enabled | error */
@@ -752,7 +813,7 @@ const NOTIF={status:'loading',busy:false,refreshing:false,stale:true,serverConfi
 const GCAL={status:'loading',busy:false,stale:true,email:null,lastSyncAt:null,lastError:null,configError:null};
 /* Site-owner admin («دعوت به کارنامه»): only ever populated for the site
    owner; regular accounts never see the section or call the endpoints. */
-const SITE_ADMIN={invitations:null,users:null,loading:false,failed:false,stale:true};
+const SITE_ADMIN={invitations:null,users:null,backup:null,loading:false,failed:false,stale:true};
 /* Connected devices for the settings section (inline list + nav chip). */
 const DEVICES={list:null,loading:false,failed:false,stale:true};
 const personalWs=()=>DB.workspaces.find(w=>!w.shared)||DB.workspaces[0];
@@ -876,7 +937,8 @@ function wsTag(wsId){
   return '<span class="tag"><span class="dot" style="background:'+safeColor(w.color)+'"></span>'+esc(w.name)+(w.shared?'':' · خصوصی')+'</span>';
 }
 function checkBtn(t){
-  return '<button type="button" class="check'+(t.done?' done':'')+'" data-action="toggle-task" data-id="'+esc(t.id)+'" role="checkbox" aria-checked="'+Boolean(t.done)+'" aria-label="'+(t.done?'بازگرداندن کار «':'انجام‌شده علامت زدن کار «')+esc(t.title)+'»"><span class="ring">'+ic('check')+'</span></button>';
+  const can=canToggleTaskUI(t);
+  return '<button type="button" class="check'+(t.done?' done':'')+'" '+(can?'data-action="toggle-task" data-id="'+esc(t.id)+'"':'disabled title="فقط سازنده، مالک فضا یا مسئول می‌تواند وضعیت را تغییر دهد"')+' role="checkbox" aria-checked="'+Boolean(t.done)+'" aria-label="'+(t.done?'بازگرداندن کار «':'انجام‌شده علامت زدن کار «')+esc(t.title)+'»"><span class="ring">'+ic('check')+'</span></button>';
 }
 function taskMeta(t,opts){
   opts=opts||{};const bits=[];
@@ -929,8 +991,8 @@ function taskRow(t,opts){
   return '<div class="task-row'+(t.done?' is-done':'')+'">'+checkBtn(t)+
     '<button type="button" class="task-main" data-action="open-task" data-id="'+esc(t.id)+'" aria-label="جزئیات کار «'+esc(t.title)+'»">'+
     '<span class="task-title">'+esc(t.title)+'</span>'+taskMeta(t,opts)+repSnippet+'</button>'+
-    '<span class="row-actions">'+soonerBtn(t)+'<button type="button" data-action="edit-task" data-id="'+esc(t.id)+'" aria-label="ویرایش «'+esc(t.title)+'»" title="ویرایش">'+ic('edit','sm')+'</button>'+
-    '<button type="button" data-action="delete-task" data-id="'+esc(t.id)+'" aria-label="حذف «'+esc(t.title)+'»" title="حذف">'+ic('trash','sm')+'</button></span></div>';
+    '<span class="row-actions">'+soonerBtn(t)+(canToggleTaskUI(t)?'<button type="button" data-action="edit-task" data-id="'+esc(t.id)+'" aria-label="ویرایش «'+esc(t.title)+'»" title="ویرایش">'+ic('edit','sm')+'</button>':'')+
+    (isTaskCreatorOrOwner(t)?'<button type="button" data-action="delete-task" data-id="'+esc(t.id)+'" aria-label="حذف «'+esc(t.title)+'»" title="حذف">'+ic('trash','sm')+'</button>':'')+'</span></div>';
 }
 function emptyState(big,sub,btnLabel,btnAction){
   return '<div class="empty"><div class="big">'+big+'</div><div>'+sub+'</div>'+
@@ -1073,9 +1135,9 @@ function habitRow(h,full){
       const inner=h.type==='bool'
         ?'<span class="hdot'+(v?' on':'')+'"></span>'
         :'<span class="bar" title="'+faNum(v)+' '+esc(h.unit)+'"><i style="height:'+Math.min(100,Math.round(v/(h.target||1)*100))+'%"></i></span>';
-      return '<button type="button" class="d" data-action="habit-day" data-id="'+esc(h.id)+'" data-i="'+i+'" '
+      return '<button type="button" class="d" '+(off?'disabled title="روز برنامهٔ این عادت نیست؛ ثبت نمی‌شود"':'data-action="habit-day" data-id="'+esc(h.id)+'" data-i="'+i+'"')+' '
         +'aria-label="اصلاح '+esc(h.name)+' در روز '+labels[i]+(off?' (روز برنامه نیست)':'')+'" '
-        +'style="background:none;border:0;cursor:pointer;opacity:'+(off?'.35':'1')+'">'+inner+labels[i]+'</button>';
+        +'style="background:none;border:0;cursor:'+(off?'default':'pointer')+';opacity:'+(off?'.35':'1')+'">'+inner+labels[i]+'</button>';
     }).join('')+'</div>';
   }
   return '<div class="habit-row"><div class="habit-top">'+
@@ -1116,7 +1178,7 @@ function viewToday(){
   const shownIds=new Set([...todays,...overdue].map(t=>t.id));
   const nearDue=nearDeadlineTasks(DB.tasks,today,shownIds);
   const nearDueHTML=nearDue.length?'<section aria-label="سررسید نزدیک"><div class="sec-head"><h2 class="sec">'+ic('cal')+'سررسید نزدیک <span class="tag">'+faNum(nearDue.length)+'</span></h2>'+
-    '<button type="button" class="more" data-action="go-deadline">همهٔ فقط‌سررسیدها</button></div>'+
+    '<button type="button" class="more" data-action="go-deadline">همهٔ سررسیدها در کارها</button></div>'+
     '<div class="card" style="padding:8px 14px">'+nearDue.map(t=>taskRow(t,{countdown:true})).join('')+'</div></section>':'';
   const ifTime=ifTimeTasks(DB.tasks,today);
   const ifTimeHTML=ifTime.length?'<section aria-label="اگر وقت شد"><div class="sec-head"><h2 class="sec">'+ic('flag')+'اگر وقت شد</h2>'+
@@ -1415,11 +1477,11 @@ function projCard(p){
     '<h3>'+esc(p.name)+'</h3><span class="small muted">'+faNum(open)+' کار باز · '+faNum(done)+' انجام‌شده</span>'+
     '<span class="progress" role="progressbar" aria-valuenow="'+pct+'" aria-valuemin="0" aria-valuemax="100" aria-label="پیشرفت پروژهٔ '+esc(p.name)+'"><i style="width:'+pct+'%"></i></span>'+
 '</button>'+
-    '<div class="proj-actions">'+
+    (canManageProjectUI(p)?'<div class="proj-actions">'+
       '<button type="button" class="btn ghost sm" data-action="edit-project" data-id="'+esc(p.id)+'">'+ic('edit','sm')+'ویرایش</button>'+
       '<button type="button" class="btn ghost sm" data-action="archive-project" data-id="'+esc(p.id)+'">'+ic('archive','sm')+'آرشیو</button>'+
       '<button type="button" class="btn danger-ghost sm" data-action="delete-project" data-id="'+esc(p.id)+'">'+ic('trash','sm')+'حذف</button>'+
-    '</div></article>';
+    '</div>':'')+'</article>';
 }
 function archivedProjRow(p){
   const ts=DB.tasks.filter(t=>t.project===p.id);
@@ -1427,8 +1489,8 @@ function archivedProjRow(p){
   return '<div class="member"><span class="dot" style="background:'+safeColor(p.color,'#A8AFBB')+'"></span>'+
     '<span class="grow" style="flex:1;min-width:0"><b>'+esc(p.name)+'</b>'+
     '<br><span class="tiny muted">فضای «'+esc(wsById(p.ws).name)+'» · '+faNum(open)+' کار باز · '+faNum(done)+' انجام‌شده</span></span>'+
-    '<button type="button" class="btn ghost sm" data-action="unarchive-project" data-id="'+esc(p.id)+'">'+ic('habit','sm')+'بازگردانی</button>'+
-    '<button type="button" class="btn danger-ghost sm" data-action="delete-project" data-id="'+esc(p.id)+'">'+ic('trash','sm')+'حذف</button></div>';
+    (canManageProjectUI(p)?'<button type="button" class="btn ghost sm" data-action="unarchive-project" data-id="'+esc(p.id)+'">'+ic('habit','sm')+'بازگردانی</button>'+
+    '<button type="button" class="btn danger-ghost sm" data-action="delete-project" data-id="'+esc(p.id)+'">'+ic('trash','sm')+'حذف</button>':'')+'</div>';
 }
 function viewProjects(){
   const groups=DB.workspaces.map(w=>{
@@ -1557,10 +1619,10 @@ function viewWorkspace(){
     (roomTasks.length?roomTasks.map(t=>taskRow(t,{hideWs:true})).join(''):emptyState('هنوز کار شخصی‌ای نیست','اولین کارتان را ثبت کنید.','کار جدید','new-task-room'))+'</div></section>';
   }
   return head+
-    '<div class="room-bar">'+
+    (isWsOwnerUI(room)?'<div class="room-bar">'+
     '<button type="button" class="btn ghost sm" data-action="invite-room">دعوت عضو</button>'+
     '<button type="button" class="btn ghost sm" data-action="invite-list">دعوت‌های فعال</button>'+
-    '<button type="button" class="btn danger-ghost sm" data-action="delete-workspace">حذف این فضا</button></div>'+
+    '<button type="button" class="btn danger-ghost sm" data-action="delete-workspace">حذف این فضا</button></div>':'')+
     privacyNoteHTML()+
     '<section aria-label="تیم‌های این فضا"><div class="sec-head"><h2 class="sec">'+ic('users')+'تیم‌ها</h2><button type="button" class="btn ghost sm" data-action="new-team">'+ic('plus','sm')+'تیم جدید</button></div>'+
     '<div class="team-grid">'+(room.teams||[]).map(team=>{
@@ -1570,9 +1632,9 @@ function viewWorkspace(){
       return '<article class="team-card"><h3><span class="dot" style="background:'+safeColor(room.color)+'"></span>تیم '+esc(team.name)+'</h3>'+
         '<div class="small muted">'+(teamMemberNames.length?teamMemberNames.map(esc).join('، '):'هنوز عضوی ندارد')+'</div>'+
         '<div style="margin-top:8px"><span class="tag">'+faNum(open)+' کار باز</span></div>'+
-        (candidates.length?'<div class="team-add"><select data-team-add="'+esc(team.id)+'" aria-label="انتخاب عضو برای افزودن به تیم '+esc(team.name)+'">'+candidates.map(m=>'<option value="'+esc(m.id)+'">'+esc(memberDisplayName(m,room.members))+'</option>').join('')+'</select>'+
+        (candidates.length&&canManageTeamUI(room,team)?'<div class="team-add"><select data-team-add="'+esc(team.id)+'" aria-label="انتخاب عضو برای افزودن به تیم '+esc(team.name)+'">'+candidates.map(m=>'<option value="'+esc(m.id)+'">'+esc(memberDisplayName(m,room.members))+'</option>').join('')+'</select>'+
           '<button type="button" class="btn ghost sm" data-action="add-team-member" data-id="'+esc(team.id)+'">'+ic('plus','sm')+'افزودن عضو</button></div>'
-          :'<div class="tiny muted" style="margin-top:12px">همهٔ اعضای فضا در این تیم هستند.</div>')+
+          :(candidates.length?'<div class="tiny muted" style="margin-top:12px">افزودن عضو تیم با سازندهٔ تیم یا مالک فضاست.</div>':'<div class="tiny muted" style="margin-top:12px">همهٔ اعضای فضا در این تیم هستند.</div>'))+
         '</article>';
     }).join('')+'</div></section>'+
     projectsSec+
@@ -1644,7 +1706,7 @@ function settingsChipFor(id){
       if(NOTIF.status==='loading')return {t:'در حال بررسی…',c:''};
       return {t:'نیازمند توجه',c:'warn'};
     case 'devices':
-      return DEVICES.list?{t:faNum(DEVICES.list.length)+' دستگاه',c:''}:null;
+      return DEVICES.list?{t:faNum(DEVICES.list.filter(d=>d.status==='active').length)+' دستگاه فعال',c:''}:null;
     case 'data':
       return {t:'JSON',c:''};
     case 'google':
@@ -1803,23 +1865,37 @@ function settingsDevicesHTML(){
   }else if(!DEVICES.list.length){
     list='<p class="small muted set-loading">دستگاهی ثبت نشده است.</p>';
   }else{
-    list=DEVICES.list.map(d=>'<div class="set-row"><div class="grow"><b>'+esc(d.displayName)+'</b>'+
-      '<div class="small muted">'+esc(d.status)+'</div></div>'+
-      (d.isCurrent?'<span class="set-chip on">این دستگاه</span>':'<span class="set-chip">متصل</span>')+'</div>').join('');
+    list=DEVICES.list.map(d=>{
+      const active=d.status==='active';
+      const last=d.lastActiveAt?new Date(d.lastActiveAt):null;
+      const lastTxt=last&&!Number.isNaN(last.getTime())?' · آخرین فعالیت '+last.toLocaleDateString('fa-IR'):'';
+      return '<div class="set-row"><div class="grow"><b>'+esc(d.displayName)+'</b>'+
+      '<div class="small muted">'+(active?'فعال':'لغوشده')+esc(lastTxt)+'</div></div>'+
+      (d.isCurrent?'<span class="set-chip on">این دستگاه</span>'
+        :active?'<span class="set-chip on">فعال</span>':'<span class="set-chip warn">لغوشده</span>')+'</div>';
+    }).join('');
   }
   const shared=DB.workspaces.filter(w=>w.shared);
-  const inviteRow=shared.length
+  const ownedShared=shared.filter(w=>isWsOwnerUI(w));
+  const inviteWs=ownedShared.find(w=>w.id===ui.inviteWs)||ownedShared[0]||null;
+  const inviteRow=ownedShared.length
     ? setRow('دعوت عضو به فضای مشترک',
-        'لینک دعوت برای فضای کاری «'+esc(shared[0].name)+'»؛ دعوت‌شده فقط نامش را می‌دهد و وارد همان فضا می‌شود.',
-        '<div class="set-actions"><button type="button" class="btn ghost" data-action="invite">ساخت لینک دعوت عضو</button></div>',true)
+        'فضا را انتخاب کنید؛ دعوت‌شده فقط نامش را می‌دهد و وارد همان فضا می‌شود.',
+        '<div class="set-actions"><label class="f" for="inviteWsSel" style="margin:0">فضا</label>'+
+        '<select id="inviteWsSel" data-invite-ws>'+ownedShared.map(w=>'<option value="'+esc(w.id)+'"'+(inviteWs&&w.id===inviteWs.id?' selected':'')+'>'+esc(w.name)+'</option>').join('')+'</select>'+
+        '<button type="button" class="btn ghost" data-action="invite">ساخت لینک دعوت عضو</button></div>',true)
+    : shared.length
+    ? setRow('دعوت عضو به فضای مشترک',
+        'دعوت عضو با مالک هر فضاست؛ شما در فضاهای مشترک فعلی عضو هستید، نه مالک.',
+        '',true)
     : setRow('دعوت عضو به فضای مشترک',
         'هنوز فضای مشترکی ندارید؛ اول یک فضای کاری مشترک بسازید تا بتوانید عضو دعوت کنید.',
         '<div class="set-actions"><button type="button" class="btn ghost" data-action="settings-go-workspace">ساخت فضای مشترک</button></div>',true);
-  const others=(DEVICES.list||[]).filter(d=>!d.isCurrent);
+  const others=(DEVICES.list||[]).filter(d=>!d.isCurrent&&d.status==='active');
   const danger=others.length
     ? others.map(d=>setRow('لغو دسترسی «'+esc(d.displayName)+'»',
         'آن دستگاه بلافاصله بیرون می‌افتد و برای برگشت باید دوباره جفت شود.',
-        '<button type="button" class="btn danger-ghost" data-revoke-device="'+esc(d.id)+'">لغو دسترسی</button>')).join('')
+        '<button type="button" class="btn danger-ghost" data-revoke-device="'+esc(d.id)+'" data-name="'+esc(d.displayName)+'">لغو دسترسی</button>')).join('')
     : '<p class="small muted set-loading">دستگاه دیگری برای لغو دسترسی نیست.</p>';
   return setCard('دستگاه‌های متصل',list)+
     setCard('افزودن',
@@ -1887,10 +1963,12 @@ function siteAdminSectionHTML(){
       (u.status==='disabled'?'<span class="set-chip warn">غیرفعال</span>':'');
     const control=u.status==='disabled'
       ? '<button type="button" class="btn ghost sm" data-action="site-user-enable" data-id="'+esc(u.id)+'" data-name="'+esc(u.displayName)+'">فعال کردن حساب</button>'
-      : '<span class="set-chip on">فعال</span>';
+      : '<span class="set-chip on">فعال</span>'
+        +(u.isSiteOwner?'':'<button type="button" class="btn ghost sm" data-action="site-user-recovery" data-id="'+esc(u.id)+'" data-name="'+esc(u.displayName)+'">صدور کد بازیابی</button>');
     return '<div class="set-row"><span class="avatar" aria-hidden="true">'+esc(initial)+'</span>'+
       '<span class="grow"><b>'+esc(u.displayName)+'</b><br>'+
-      '<span class="small muted">عضویت: '+esc(joined)+' · '+faNum(u.workspaceCount||0)+' فضای کاری · وضعیت: '+(u.status==='disabled'?'غیرفعال':'فعال')+'</span>'+
+      '<span class="small muted">عضویت: '+esc(joined)+' · '+faNum(u.workspaceCount||0)+' فضای کاری · وضعیت: '+(u.status==='disabled'?'غیرفعال':'فعال')
+      +' · کد بازیابی: '+(u.hasRecoveryCode?'دارد':'ندارد')+'</span>'+
       (tags?'<span class="set-tags">'+tags+'</span>':'')+'</span>'+control+'</div>';
   }).join('');
   const disablable=users.filter(u=>!u.isSiteOwner&&u.status!=='disabled');
@@ -1899,7 +1977,20 @@ function siteAdminSectionHTML(){
         'وارد حسابش نمی‌شود، ولی داده‌ها و فضاهایش سر جایشان می‌مانند و هر وقت بخواهید برمی‌گردد.',
         '<button type="button" class="btn danger-ghost" data-action="site-user-disable" data-id="'+esc(u.id)+'" data-name="'+esc(u.displayName)+'">غیرفعال کردن</button>')).join('')
     : '<p class="small muted set-loading">حساب فعالی برای غیرفعال کردن نیست.</p>';
-  return setCard('دعوت به کارنامه',
+  const bak=SITE_ADMIN.backup;
+  const bakTxt=!bak?'وضعیت بکاپ معلوم نیست.'
+    :bak.ok===null?'هنوز بکاپ زمان‌بندی‌شده‌ای ثبت نشده یا فایل وضعیت در دسترس نیست.'
+    :bak.ok&&!bak.stale?'آخرین بکاپ موفق: '+new Date(bak.lastSuccessAt).toLocaleString('fa-IR')
+    :(bak.ok?'بکاپ کهنه است؛ آخرین موفق: ':'آخرین اجرای بکاپ ناموفق بود؛ آخرین موفق: ')
+      +(bak.lastSuccessAt?new Date(bak.lastSuccessAt).toLocaleString('fa-IR'):'هیچ‌وقت')
+      +(bak.error?' · '+bak.error:'');
+  const bakChip=bak&&bak.ok&&!bak.stale?'<span class="set-chip on">سالم</span>'
+    :bak&&bak.ok===null?'<span class="set-chip">نامعلوم</span>'
+    :'<span class="set-chip warn">نیازمند توجه</span>';
+  return setCard('بکاپ سرور',
+      '<div class="set-row"><div class="grow"><b>بکاپ روزانهٔ خودکار</b>'+
+      '<div class="small muted">'+esc(bakTxt)+'</div></div>'+bakChip+'</div>')+
+    setCard('دعوت به کارنامه',
       setRow('ساخت لینک دعوت',
         'لینک یک‌بارمصرف ۷روزه برای ساخت حساب مستقل، بدون دسترسی به فضاهای شما. دعوت‌شده فقط نامش را می‌دهد و حساب و فضای شخصی خودش را می‌گیرد.',
         '<div class="set-actions"><button type="button" class="btn primary" data-action="site-invite-create">ساخت لینک دعوت</button></div>',true))+
@@ -2184,6 +2275,42 @@ function taskFormHTML(t,isEdit){
     '<button type="submit" class="btn primary">'+(isEdit?'ذخیرهٔ تغییرات':'ثبت کار')+'</button>'+
   '</div></form>';
 }
+/* Assignee (not creator/owner) edit: the server applies only status,
+   sooner and the private plan for them, so the form shows exactly
+   those fields — never a full form whose shared-field edits would be
+   silently dropped behind a «ذخیره شد» toast. */
+function openAssigneeTaskForm(t){
+  const status=taskStatusOf(t);
+  openDialog(closeX+'<h2>ویرایش کار</h2>'+
+  '<p class="small muted">«'+esc(t.title)+'» — فیلدهای مشترک (عنوان، سررسید، مسئول) با سازنده یا مالک فضاست؛ شما وضعیت، پرچم و برنامهٔ خصوصی خودتان را تغییر می‌دهید.</p>'+
+  '<form id="assigneeTaskForm">'+
+  '<div class="field" style="margin-top:14px"><label class="f" for="at-status">وضعیت</label><select id="at-status">'+
+    ['open','in_progress','done'].map(x=>'<option value="'+x+'"'+(x===status?' selected':'')+'>'+TASK_STATUS_FA[x]+'</option>').join('')+'</select></div>'+
+  '<div class="field"><label class="check-row" for="at-sooner"><input type="checkbox" id="at-sooner"'+(t.sooner?' checked':'')+'> '+ic('flag','sm')+'بهتر است زودتر انجام شود</label></div>'+
+  '<div class="panel-sec private"><h3>'+ic('lock','sm')+'برنامه‌ریزی خصوصی من — فقط خودم می‌بینم</h3>'+
+    '<div class="field"><label class="f" for="at-planned">تاریخ برنامه‌ریزی من</label><select id="at-planned">'+dateOptions(t.planned)+'</select></div>'+
+    '<div class="field"><label class="f" for="at-reminder">ساعت یادآور (اختیاری)</label><input type="time" id="at-reminder" value="'+esc(t.reminder||'')+'"></div>'+
+    '<div class="field" style="margin-bottom:0"><label class="f" for="at-pnote">یادداشت خصوصی</label><textarea id="at-pnote" maxlength="5000" placeholder="فقط برای خودتان؛ هم‌تیمی‌ها هرگز نمی‌بینند.">'+esc(t.privateNote)+'</textarea></div>'+
+  '</div>'+
+  '<div class="form-actions"><button type="submit" class="btn primary">ذخیرهٔ تغییرات</button>'+
+  '<button type="button" class="btn ghost" data-action="close-dialog">انصراف</button></div></form>');
+  $('#assigneeTaskForm').addEventListener('submit',e=>{
+    e.preventDefault();
+    const newStatus=$('#at-status').value;
+    if(newStatus==='done'&&status!=='done'&&!confirmCloseWithOpenSubtasks(t))return;
+    setTaskStatus(t,newStatus);
+    t.sooner=$('#at-sooner').checked;
+    const planned=$('#at-planned').value||null;
+    const plannedChanged=planned!==(t.planned||null);
+    t.planned=planned;
+    const rem=$('#at-reminder').value||null;
+    t.reminder=planned||t.due?rem:null;
+    if(plannedChanged&&planned)moveTaskReminderTo(t,planned);
+    t.privateNote=$('#at-pnote').value;
+    syncTaskTwins(t);save();closeDialog();render();
+    toast('وضعیت و برنامهٔ خصوصی شما ذخیره شد.');
+  });
+}
 function openTaskForm(existing,prefillWs,opts){
   opts=opts||{};
   const t=existing||{id:'',title:'',notes:'',ws:prefillWs||personalWsId(),teamId:null,project:'',assignee:'me',due:dstr(0),planned:dstr(0),reminder:null,recurrence:'',sooner:false,blockId:null,privateNote:''};
@@ -2260,7 +2387,12 @@ function openTaskForm(existing,prefillWs,opts){
         if(data.blockId===b.id)b.tasks.push(taskId);
       });
     };
-    if(existing){Object.assign(existing,data);existing.delegated=assignee!=='me';syncTaskTwins(existing);syncBlockTaskLists(existing.id);save();closeDialog();render();toast('تغییرات کار ذخیره شد.');}
+    if(existing){
+      const remDate=data.planned||data.due;
+      Object.assign(existing,data);existing.delegated=assignee!=='me';
+      if(remDate)moveTaskReminderTo(existing,remDate);
+      syncTaskTwins(existing);syncBlockTaskLists(existing.id);save();closeDialog();render();toast('تغییرات کار ذخیره شد.');
+    }
     else{
       const nt=Object.assign({id:uid(),from:null,inbox:false,delegated:assignee!=='me',done:false,status:'open',createdAt:Date.now(),updatedAt:Date.now(),creatorId:CURRENT_USER?.id||null,creatorName:CURRENT_USER?.displayName||'من'},data);
       syncTaskTwins(nt);
@@ -2432,7 +2564,7 @@ function openTeamForm(wsId){
     if(!name){toast('نام تیم را بنویسید.');return;}
     if((room.teams||[]).some(t=>t.name===name)){toast('تیمی با این نام در این فضا وجود دارد.');return;}
     room.teams=room.teams||[];
-    room.teams.push({id:uid(),name:name,members:fd.getAll('members').map(String)});
+    room.teams.push({id:uid(),name:name,members:fd.getAll('members').map(String),creatorId:CURRENT_USER?.id||null});
     save();closeDialog();render();
     toast('تیم «'+name+'» در فضای «'+room.name+'» ساخته شد.');
   });
@@ -2472,7 +2604,7 @@ function openProjectForm(wsId,existing){
       save();closeDialog();render();
       toast('پروژهٔ «'+name+'» ویرایش شد.');
     }else{
-      DB.projects.push({id:uid(),name:name,ws:ws,color:String(fd.get('color')),archived:false});
+      DB.projects.push({id:uid(),name:name,ws:ws,color:String(fd.get('color')),archived:false,creatorId:CURRENT_USER?.id||null});
       save();closeDialog();render();
       toast('پروژهٔ «'+name+'» در فضای «'+wsById(ws).name+'» ساخته شد.');
     }
@@ -2537,7 +2669,7 @@ function blockFormHTML(b,isEdit){
     DOW.map((d,i)=>'<button type="button" data-day="'+i+'" aria-pressed="'+((b.weekdays||[]).includes(i))+'">'+d+'</button>').join('')+'</div></div>'+
   '<div class="small muted" id="bf-rec-note" '+(b.recurrence?'':'hidden')+' style="margin:-4px 0 12px">ویرایش روی همهٔ تکرارها اعمال می‌شود؛ یک تکرار جداگانه ویرایش یا حذف نمی‌شود.</div>'+
   '<div class="field"><label class="f">کارهای مرتبط</label><div class="link-list">'+
-    (DB.tasks.filter(t=>!t.done).map(t=>'<label><input type="checkbox" name="linked" value="'+esc(t.id)+'"'+(linked.has(t.id)||t.blockId===b.id?' checked':'')+'>'+esc(t.title)+' <span class="tag">'+esc(wsById(t.ws).name)+'</span></label>').join('')||'<span class="muted small">کار بازی وجود ندارد.</span>')+
+    (DB.tasks.filter(t=>!t.done||linked.has(t.id)||t.blockId===b.id).map(t=>'<label><input type="checkbox" name="linked" value="'+esc(t.id)+'"'+(linked.has(t.id)||t.blockId===b.id?' checked':'')+'>'+esc(t.title)+' <span class="tag">'+esc(wsById(t.ws).name)+'</span></label>').join('')||'<span class="muted small">کار بازی وجود ندارد.</span>')+
   '</div></div>'+
   '<div class="form-actions"><button type="submit" class="btn primary">'+(isEdit?'ذخیرهٔ تغییرات':'رزرو بلوک')+'</button>'+
   (isEdit?'<button type="button" class="btn danger-ghost" data-action="delete-block" data-id="'+esc(b.id)+'">'+ic('trash','sm')+'حذف بلوک</button>':'')+
@@ -2588,6 +2720,7 @@ function openBlockForm(existing,prefill){
     const start=parseT(fd.get('start')),end=parseT(fd.get('end'));
     if(end<=start){toast('زمان پایان باید بعد از شروع باشد.');return;}
     const days=[...document.querySelectorAll('#bf-days [aria-pressed=true]')].map(x=>+x.dataset.day);
+    if(String(fd.get('recurrence')||'')==='سفارشی'&&!days.length){toast('برای تکرار «روزهای مشخص هفته» دست‌کم یک روز را انتخاب کنید.');return;}
     const linked=fd.getAll('linked').map(String);
     const wsId=String(fd.get('ws'));
     const visibility=wsById(wsId).shared&&String(fd.get('visibility')||'')==='shared'?'shared':'personal';
@@ -2611,7 +2744,7 @@ function openBlockForm(existing,prefill){
     const conf=conflictsFor(blk.date).has(blk.id);
     toast(conf?'بلوک برای '+dateLabel(blk.date)+' رزرو شد، اما با بلوک دیگری تداخل دارد.'
       :'بلوک زمانی برای '+dateLabel(blk.date)+' رزرو شد.',
-      existing?null:()=>{DB.blocks=DB.blocks.filter(x=>x.id!==blk.id);trackDelete('blocks',blk.id);save();render();});
+      existing?null:()=>{DB.blocks=DB.blocks.filter(x=>x.id!==blk.id);DB.tasks.forEach(t=>{if(t.blockId===blk.id)t.blockId=null;});trackDelete('blocks',blk.id);save();render();});
   });
 }
 function openHabitForm(existing){
@@ -3142,6 +3275,7 @@ function confirmCloseWithOpenSubtasks(t){
 }
 function toggleTask(id){
   const t=taskById(id);if(!t)return;
+  if(!canToggleTaskUI(t)){toast('فقط سازنده، مالک فضا یا مسئول می‌تواند وضعیت این کار را تغییر دهد.');return;}
   if(t.done){
     setTaskDone(t,false);save();render();
     return;
@@ -3170,6 +3304,7 @@ function applyTaskStatus(t,status,force){
 }
 function deleteTask(id){
   const idx=DB.tasks.findIndex(t=>t.id===id);if(idx<0)return;
+  if(!isTaskCreatorOrOwner(DB.tasks[idx])){toast('حذف این کار با سازنده یا مالک فضاست.');return;}
   const removed=DB.tasks.splice(idx,1)[0];
   trackDelete('tasks',removed.id);
   save();
@@ -3255,7 +3390,12 @@ document.addEventListener('click',e=>{
       break;}
     case 'new-task':openTaskForm(null);break;
     case 'new-task-room':openTaskForm(null,ui.room);break;
-    case 'edit-task':openTaskForm(taskById(id));break;
+    case 'edit-task':{
+      const t=taskById(id);if(!t)break;
+      if(isTaskCreatorOrOwner(t))openTaskForm(t);
+      else if(isTaskAssignee(t))openAssigneeTaskForm(t);
+      else toast('ویرایش این کار با سازنده، مالک فضا یا مسئول آن است.');
+      break;}
     case 'open-task':openTaskDetail(id);break;
     case 'close-detail':closeDetail();break;
     case 'task-back':backFromTask();break;
@@ -3314,13 +3454,13 @@ document.addEventListener('click',e=>{
       break;}
     case 'plan-today':{
       const t=taskById(id);if(!t)break;
-      const old=t.planned;t.planned=dstr(0);save();render();
-      toast('«'+t.title+'» به‌صورت خصوصی برای امروز برنامه‌ریزی شد.',()=>{t.planned=old;save();render();});
+      const old=t.planned,oldRem=t.reminderAt;t.planned=dstr(0);moveTaskReminderTo(t,t.planned);save();render();
+      toast('«'+t.title+'» به‌صورت خصوصی برای امروز برنامه‌ریزی شد.',()=>{t.planned=old;t.reminderAt=oldRem;save();render();});
       break;}
     case 'plan-week':{
       const t=taskById(id);if(!t)break;
-      const old=t.planned,eow=endOfWeekIso(dstr(0));t.planned=eow;save();render();
-      toast('«'+t.title+'» به‌صورت خصوصی تا پایان این هفته (جمعه '+dateLabel(eow)+') برنامه‌ریزی شد.',()=>{t.planned=old;save();render();});
+      const old=t.planned,oldRem=t.reminderAt,eow=endOfWeekIso(dstr(0));t.planned=eow;moveTaskReminderTo(t,eow);save();render();
+      toast('«'+t.title+'» به‌صورت خصوصی تا پایان این هفته (جمعه '+dateLabel(eow)+') برنامه‌ریزی شد.',()=>{t.planned=old;t.reminderAt=oldRem;save();render();});
       break;}
     case 'set-deadline-open':ui.deadlineFor=id;render();{
       const inp=document.getElementById('dl-'+id);if(inp)inp.focus();}break;
@@ -3330,8 +3470,8 @@ document.addEventListener('click',e=>{
       const inp=document.getElementById('dl-'+id);
       const val=inp?inp.value:'';
       if(!/^\d{4}-\d{2}-\d{2}$/.test(val)){toast('تاریخ سررسید را انتخاب کنید.');break;}
-      const old=t.due;t.due=val;syncTaskTwins(t);ui.deadlineFor=null;save();render();
-      toast('سررسید «'+t.title+'» برای '+dateLabel(val)+' ثبت شد.',()=>{t.due=old;syncTaskTwins(t);save();render();});
+      const old=t.due,oldRem=t.reminderAt;t.due=val;if(!t.planned)moveTaskReminderTo(t,val);syncTaskTwins(t);ui.deadlineFor=null;save();render();
+      toast('سررسید «'+t.title+'» برای '+dateLabel(val)+' ثبت شد.',()=>{t.due=old;t.reminderAt=oldRem;syncTaskTwins(t);save();render();});
       break;}
     case 'open-filters':openFilters();break;
     case 'clear-filter':{
@@ -3376,6 +3516,7 @@ document.addEventListener('click',e=>{
     case 'habit-day':{
       const h=DB.habits.find(x=>x.id===id);if(!h)break;
       const i=Math.min(6,Math.max(0,+el.dataset.i||0));
+      if(!habitDueOn(h,isoAddDays(dstr(0),i-6))){toast('آن روز، روز برنامهٔ این عادت نیست و ثبت نمی‌شود.');break;}
       if(h.type==='bool'){
         h.history[i]=h.history[i]?0:1;
         if(i===6)h.value=h.history[6];
@@ -3424,10 +3565,13 @@ document.addEventListener('click',e=>{
     case 'privacy-note-dismiss':lsSet(CURRENT_USER?.id,'privacy-note-seen','1');render();break;
     case 'carry-over':{
       const t=taskById(id);if(!t)break;
-      const oldDue=t.due,oldPlanned=t.planned;
-      if(t.due)t.due=dstr(offOf(t.due)+7);
-      t.planned=dstr(7);syncTaskTwins(t);save();render();
-      toast('«'+t.title+'» به هفتهٔ بعد منتقل شد.',()=>{t.due=oldDue;t.planned=oldPlanned;syncTaskTwins(t);save();render();});
+      const oldDue=t.due,oldPlanned=t.planned,oldRem=t.reminderAt;
+      /* Next week means 7 days from today at the earliest: a task a
+         month overdue must actually leave the overdue list, not move
+         from -30 to -23. */
+      if(t.due)t.due=dstr(Math.max(offOf(t.due)+7,7));
+      t.planned=dstr(7);moveTaskReminderTo(t,t.planned);syncTaskTwins(t);save();render();
+      toast('«'+t.title+'» به هفتهٔ بعد منتقل شد.',()=>{t.due=oldDue;t.planned=oldPlanned;t.reminderAt=oldRem;syncTaskTwins(t);save();render();});
       break;}
     case 'close-task':{
       const t=taskById(id);if(!t)break;
@@ -3439,14 +3583,14 @@ document.addEventListener('click',e=>{
       break;}
     case 'plan-tomorrow':{
       const t=taskById(id);if(!t)break;
-      const old=t.planned;t.planned=dstr(1);save();render();
-      toast('«'+t.title+'» به‌صورت خصوصی برای فردا برنامه‌ریزی شد.',()=>{t.planned=old;save();render();});
+      const old=t.planned,oldRem=t.reminderAt;t.planned=dstr(1);moveTaskReminderTo(t,t.planned);save();render();
+      toast('«'+t.title+'» به‌صورت خصوصی برای فردا برنامه‌ریزی شد.',()=>{t.planned=old;t.reminderAt=oldRem;save();render();});
       break;}
     case 'notif-enable':enableNotifications();break;
     case 'notif-disable':disableNotifications();break;
     case 'notif-test':testNotification();break;
     case 'gcal-connect':connectGcal();break;
-    case 'gcal-disconnect':disconnectGcal();break;
+    case 'gcal-disconnect':{if(confirm('اتصال تقویم گوگل قطع شود؟ رویدادهای تقویم اختصاصی کارنامه در گوگل دست‌نخورده می‌مانند.'))disconnectGcal();break;}
     case 'gcal-sync':syncGcalNow();break;
     case 'gcal-refresh':GCAL.stale=true;refreshGcalStatus();break;
     case 'export':{exportDataFile();break;}
@@ -3455,11 +3599,12 @@ document.addEventListener('click',e=>{
     case 'trash-open':{showTrash();break;}
     case 'trash-restore':{trashAction('restore',el.dataset.kind,id);break;}
     case 'trash-purge':{trashAction('purge',el.dataset.kind,id,el.dataset.title||'این مورد');break;}
-    case 'invite':{createInvite();break;}
+    case 'invite':{createInvite(ui.inviteWs||undefined);break;}
     case 'site-invite-create':createSiteInvite();break;
     case 'site-invite-revoke':revokeSiteInvite(id);break;
     case 'site-user-disable':toggleSiteUser(id,true,el.dataset.name||'');break;
     case 'site-user-enable':toggleSiteUser(id,false,el.dataset.name||'');break;
+    case 'site-user-recovery':issueSiteUserRecovery(id,el.dataset.name||'');break;
     case 'site-admin-refresh':SITE_ADMIN.stale=true;refreshSiteAdmin();break;
     case 'shortcuts':showShortcuts();break;
     case 'settings-go':ui.settingsSection=id;ui.settingsQuery='';render();window.scrollTo({top:0});break;
@@ -3467,7 +3612,7 @@ document.addEventListener('click',e=>{
     case 'settings-search-clear':ui.settingsQuery='';render();{const ns=$('#settingsSearch');if(ns)ns.focus();}break;
     case 'settings-go-workspace':go('workspace');break;
     case 'devices-refresh':DEVICES.stale=true;refreshDevices();break;
-    case 'logout':{doLogout();break;}
+    case 'logout':{if(confirm('از حساب روی این دستگاه خارج می‌شوید؟ دستگاه‌های دیگر جفت‌شده می‌مانند.'))doLogout();break;}
   }
 });
 document.addEventListener('change',e=>{
@@ -3817,6 +3962,7 @@ function setSync(t,isError){
 let syncFailCount=0;
 let syncFailedSeq=-1;
 let syncErrorToastAt=0;
+let conflictWarnedVersion=0;
 function noteSyncFailure(message,seq){
   syncFailCount+=1;
   syncFailedSeq=typeof seq==='number'?seq:localChangeSeq;
@@ -3858,7 +4004,7 @@ function scheduleSync(){
     setSync('همگام‌سازی ناموفق — با تغییر بعدی دوباره تلاش می‌شود',true);
     return;
   }
-  setSync('ذخیرهٔ محلی — در انتظار همگام‌سازی');
+  if(!LOCAL_SAVE_FAILED)setSync('ذخیرهٔ محلی — در انتظار همگام‌سازی');
   clearTimeout(syncTimer);
   syncTimer=setTimeout(syncNow,700);
 }
@@ -3868,7 +4014,25 @@ async function syncNow(force){
   else if(syncFailCount>=2&&localChangeSeq===syncFailedSeq)return;
   if(syncing){clearTimeout(syncTimer);syncTimer=setTimeout(syncNow,350);return;}
   syncing=true;
-  setSync('در حال همگام‌سازی…');
+  if(!LOCAL_SAVE_FAILED)setSync('در حال همگام‌سازی…');
+  /* Conflict pre-check (no protocol change): if the server already has
+     a newer version than this device's base, warn BEFORE overwriting
+     instead of only reporting the loss afterwards. The sync still
+     proceeds — offline edits must land — and the server's stale
+     warning afterwards names what was overwritten. */
+  if(SYNC_VERSION>0){
+    try{
+      const chk=await api('/api/v5/state?since='+encodeURIComponent(SYNC_VERSION));
+      if(chk.status===200&&chk.data&&!chk.data.unchanged
+        &&Number(chk.data.version)>SYNC_VERSION
+        &&conflictWarnedVersion!==Number(chk.data.version)){
+        conflictWarnedVersion=Number(chk.data.version);
+        const msg='تغییر تازه‌تری روی سرور هست؛ تغییرات این دستگاه روی آن اعمال می‌شود و ممکن است بعضی موردها بازنویسی شوند.';
+        setSync(msg,true);
+        toast(msg);
+      }
+    }catch(e){/* offline: the sync attempt itself reports it */}
+  }
   const sentEpoch=authEpoch;
   const sentUserId=CURRENT_USER.id;
   const sentSeq=localChangeSeq;
@@ -4017,6 +4181,18 @@ function stopLiveUpdates(){
 }
 setInterval(pullState,60000);
 setInterval(rolloverCheck,30000);
+/* Now/next bar must age with the clock, not only at midnight: re-render
+   once a minute while Today is open and no dialog/typing would be lost. */
+setInterval(()=>{
+  const before=NOW_MIN;
+  if(syncClock()){render();pullState();return;}
+  if(NOW_MIN===before||ui.view!=='today')return;
+  const dlg=document.getElementById('dialogWrap');
+  if(dlg&&dlg.classList.contains('open'))return;
+  const ae=document.activeElement;
+  if(ae&&/INPUT|TEXTAREA|SELECT/.test(ae.tagName))return;
+  render();
+},20000);
 document.addEventListener('visibilitychange',()=>{
   if(document.visibilityState==='visible'){rolloverCheck();pullState();}
 });
@@ -4076,14 +4252,14 @@ async function refreshDevices(){
 async function showDevices(){
   const {status,data}=await api('/workspace/devices');
   if(status!==200){toast('دریافت دستگاه‌ها ناموفق بود.');return;}
-  openDialog('<h2>دستگاه‌های متصل</h2>'+(data.devices||[]).map(d=>'<div class="set-row"><span class="grow"><b>'+esc(d.displayName)+'</b><br><span class="small muted">'+esc(d.status)+(d.isCurrent?' · دستگاه فعلی':'')+'</span></span>'+(d.isCurrent?'':'<button type="button" class="btn danger-ghost sm" data-revoke-device="'+esc(d.id)+'">لغو دسترسی</button>')+'</div>').join('')+'<div class="dialog-actions"><button type="button" class="btn ghost" data-action="pair-device">جفت‌سازی دستگاه جدید</button><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>','dialog-wide');
+  openDialog('<h2>دستگاه‌های متصل</h2>'+(data.devices||[]).map(d=>'<div class="set-row"><span class="grow"><b>'+esc(d.displayName)+'</b><br><span class="small muted">'+(d.status==='active'?'فعال':'لغوشده')+(d.isCurrent?' · دستگاه فعلی':'')+'</span></span>'+(d.isCurrent||d.status!=='active'?'':'<button type="button" class="btn danger-ghost sm" data-revoke-device="'+esc(d.id)+'" data-name="'+esc(d.displayName)+'">لغو دسترسی</button>')+'</div>').join('')+'<div class="dialog-actions"><button type="button" class="btn ghost" data-action="pair-device">جفت‌سازی دستگاه جدید</button><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>','dialog-wide');
 }
 async function createInvite(wsId){
   const shared=DB.workspaces.filter(w=>w.shared);
   const target=shared.find(w=>w.id===wsId)||shared[0];
   if(!target){toast('اول یک فضای کاری مشترک بسازید؛ دعوت عضو داخل همان فضا انجام می‌شود.');ui.view='workspace';render();return;}
   const {status,data}=await api('/workspace/invitations',{method:'POST',body:JSON.stringify({workspaceId:target.id})});
-  if(status>=300){toast('ساخت دعوت ناموفق بود؛ شاید مدیر این فضای کاری نیستید.');return;}
+  if(status>=300){toast(status===403?'ساخت دعوت با مالک این فضاست.':'ساخت دعوت ناموفق بود؛ دوباره تلاش کنید.');return;}
   const link=inviteLink(data.token||'');
   openDialog('<h2>دعوت عضو به «'+esc(target.name)+'»</h2>'+
   '<p class="small muted">لینک دعوت را برای عضو بفرستید؛ با باز کردن آن مستقیم به فرم ورود می‌رسد و فقط نامش را وارد می‌کند. لینک و کد را فقط به عضو مورد اعتماد بدهید.</p>'+
@@ -4111,13 +4287,14 @@ async function refreshSiteAdmin(){
   const myId=CURRENT_USER.id,myEpoch=authEpoch;
   SITE_ADMIN.loading=true;
   try{
-    const [inv,usr]=await Promise.all([api('/site/invitations'),api('/site/users')]);
+    const [inv,usr,bak]=await Promise.all([api('/site/invitations'),api('/site/users'),api('/site/backup-status')]);
     // Account switched mid-fetch: resetInMemorySession already cleared
     // SITE_ADMIN (stale=true); do not touch its flags from here.
     if(myEpoch!==authEpoch||CURRENT_USER?.id!==myId)return;
     if(inv.status===200&&usr.status===200){
       SITE_ADMIN.invitations=inv.data.invitations||[];
       SITE_ADMIN.users=usr.data.users||[];
+      SITE_ADMIN.backup=bak.status===200?(bak.data.backup||null):null;
       SITE_ADMIN.failed=false;
     }else SITE_ADMIN.failed=true;
   }catch(e){
@@ -4146,8 +4323,20 @@ async function revokeSiteInvite(id){
   if(status===200){toast('دعوت لغو شد.');SITE_ADMIN.stale=true;refreshSiteAdmin();}
   else toast('لغو دعوت ناموفق بود.');
 }
+async function issueSiteUserRecovery(id,name){
+  if(!confirm('برای «'+name+'» کد بازیابی تازه صادر شود؟ کد قبلی‌اش (اگر داشته باشد) باطل می‌شود و کد تازه فقط یک بار اینجا نشان داده می‌شود تا خودتان به او برسانید.'))return;
+  const {status,data}=await api('/site/users/'+encodeURIComponent(id)+'/recovery-code',{method:'POST',body:'{}'});
+  if(status!==200||!data.recoveryCode){toast('صدور کد بازیابی ناموفق بود.');return;}
+  openDialog('<h2>کد بازیابی «'+esc(name)+'»</h2>'+
+    '<p class="small muted">این کد فقط همین یک بار نمایش داده می‌شود؛ آن را از راهی امن به خود کاربر برسانید. با این کد در صفحهٔ ورود، «بازیابی حساب» را می‌زند و دوباره وارد می‌شود.</p>'+
+    '<div class="field" style="margin-top:14px"><label class="f" for="siteRecoveryOut">کد بازیابی</label>'+
+    '<input type="text" id="siteRecoveryOut" readonly dir="ltr" value="'+esc(data.recoveryCode)+'" onclick="this.select()" style="text-align:center;font-size:19px;letter-spacing:2px;font-weight:800"></div>'+
+    '<div class="dialog-actions"><button type="button" class="btn primary" data-copy="'+esc(data.recoveryCode)+'">کپی کد</button>'+
+    '<button type="button" class="btn ghost" data-action="close-dialog">بستن</button></div>');
+  SITE_ADMIN.stale=true;refreshSiteAdmin();
+}
 async function toggleSiteUser(id,disabled,name){
-  if(disabled&&!confirm('حساب «'+name+'» غیرفعال شود؟ نشست‌های فعلی‌اش همان لحظه قطع می‌شود و تا وقتی دوباره فعالش نکنید نمی‌تواند وارد شود؛ داده‌هایش حذف نمی‌شود.'))return;
+  if(disabled&&!confirm('حساب «'+name+'» غیرفعال شود؟ نشست‌ها و دستگاه‌هایش همان لحظه قطع می‌شوند و تا وقتی دوباره فعالش نکنید نمی‌تواند وارد شود؛ داده‌هایش حذف نمی‌شود. بعد از فعال‌سازی، برگشتش با کد بازیابی خودش است یا کدی که شما از همین بخش برایش صادر می‌کنید.'))return;
   const {status}=await api('/site/users/'+encodeURIComponent(id)+'/'+(disabled?'disable':'enable'),{method:'POST',body:'{}'});
   if(status===200){
     toast(disabled?'حساب «'+name+'» غیرفعال شد.':'حساب «'+name+'» فعال شد.');
@@ -4356,9 +4545,9 @@ function authRecoveryHTML(){
   '<p class="lede">کد بازیابی‌ای را که قبلاً از تنظیمات ساخته‌اید وارد کنید تا این دستگاه به حساب شما وصل شود.</p>'+
   '<form id="recoveryForm" data-auth-kind="recovery" novalidate>'+
     '<div class="field"><label for="authRecoveryCode">کد بازیابی</label>'+
-    '<div class="auth-input-wrap has-eye"><input class="auth-code" id="authRecoveryCode" name="code" type="password" dir="ltr" placeholder="KRN-XXXX-XXXX" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" aria-describedby="authRecoveryHint authRecoveryErr">'+
+    '<div class="auth-input-wrap has-eye"><input class="auth-code" id="authRecoveryCode" name="code" type="password" dir="ltr" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" aria-describedby="authRecoveryHint authRecoveryErr">'+
     authEyeHTML('authRecoveryCode','کد بازیابی')+'</div>'+
-    '<p class="auth-hint" id="authRecoveryHint">کد با <span dir="ltr">KRN-</span> شروع می‌شود. خط تیره‌ها مهم نیستند؛ همان‌طور که ذخیره‌اش کرده‌اید بچسبانید.</p>'+
+    '<p class="auth-hint" id="authRecoveryHint">کد ۲۰ نویسه است و در پنج گروه چهارتایی نوشته می‌شود. خط تیره‌ها مهم نیستند؛ همان‌طور که ذخیره‌اش کرده‌اید بچسبانید.</p>'+
     authErrHTML('authRecoveryErr')+'</div>'+
     '<button class="auth-btn-primary" type="submit" data-loading="در حال بررسی کد…">بازیابی و ورود</button>'+
   '</form>'+
@@ -4865,6 +5054,13 @@ async function loadState(){
   // Invite link opened while logged in: join with this account instead
   // of silently ignoring the link (or forcing a second account).
   if(landingParams().invite)showJoinExisting(landingParams().invite);
+  else if(landingParams().join){
+    clearLandingParams();
+    queueMicrotask(()=>toast('شما وارد حساب‌تان هستید؛ لینک دعوت به کارنامه برای ساخت حساب تازه است و مصرف نشد.'));
+  }else if(landingParams().pair){
+    clearLandingParams();
+    queueMicrotask(()=>toast('شما وارد حساب‌تان هستید؛ لینک جفت‌سازی برای دستگاه تازه است و مصرف نشد. برای افزودن دستگاه از تنظیمات ← دستگاه‌ها اقدام کنید.'));
+  }
   syncPushSubscription();
   loadUserCache(CURRENT_USER.id);
   const ai=document.getElementById('accountInfo');
@@ -4892,6 +5088,7 @@ async function loadState(){
   render();
 }
 document.addEventListener('change',e=>{
+  if(e.target.matches&&e.target.matches('[data-invite-ws]')){ui.inviteWs=e.target.value;return;}
   if(e.target.id==='importFile'&&e.target.files[0]){
     const file=e.target.files[0];
     e.target.value='';
@@ -4901,6 +5098,7 @@ document.addEventListener('change',e=>{
 document.addEventListener('click',async e=>{
   const rev=e.target.closest('[data-revoke-device]');
   if(rev){
+    if(!confirm('دسترسی «'+(rev.dataset.name||'این دستگاه')+'» لغو شود؟ آن دستگاه بلافاصله بیرون می‌افتد و برای برگشت باید دوباره جفت شود.'))return;
     await api('/workspace/devices/'+encodeURIComponent(rev.dataset.revokeDevice),{method:'DELETE'});
     DEVICES.stale=true;
     if(ui.view==='settings')refreshDevices();else showDevices();
@@ -4908,6 +5106,7 @@ document.addEventListener('click',async e=>{
   }
   const revInv=e.target.closest('[data-revoke-invite]');
   if(revInv){
+    if(!confirm('این لینک دعوت لغو شود؟ دیگر کسی با آن وارد نمی‌شود.'))return;
     const {status}=await api('/workspace/invitations/'+encodeURIComponent(revInv.dataset.revokeInvite),{method:'DELETE'});
     if(status===200){toast('دعوت لغو شد.');showInvitations(revInv.dataset.ws);}
     else toast('لغو دعوت ناموفق بود.');

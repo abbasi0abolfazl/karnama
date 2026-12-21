@@ -1211,6 +1211,7 @@ export function listSiteUsers(db, { actorUserId }) {
   const rows = db.prepare(
     `SELECT u.id, u.display_name AS displayName, u.created_at AS createdAt,
             u.is_site_owner AS isSiteOwner, u.disabled_at AS disabledAt,
+            (u.recovery_code_hash IS NOT NULL) AS hasRecoveryCode,
             (SELECT COUNT(*) FROM (
                SELECT id FROM workspaces WHERE owner_user_id = u.id
                UNION
@@ -1228,6 +1229,7 @@ export function listSiteUsers(db, { actorUserId }) {
       joinedAt: joinedAtMs(r.createdAt),
       workspaceCount: r.workspaceCount,
       isSiteOwner: Boolean(r.isSiteOwner),
+      hasRecoveryCode: Boolean(r.hasRecoveryCode),
       disabledAt: r.disabledAt ?? null,
       status: r.disabledAt ? 'disabled' : 'active',
     })),
@@ -1291,4 +1293,28 @@ export function setSiteUserDisabled(db, { actorUserId, targetUserId, disabled })
     try { db.exec('ROLLBACK'); } catch {}
     throw err;
   }
+}
+
+// Return path for a re-enabled account whose owner never created a
+// recovery code (disable revoked every session/device, so without a
+// code the account is locked forever): the site owner issues a fresh
+// recovery code for the target user and hands it over out of band.
+// Shown once, hash-only storage, audited; replaces any previous code.
+export function issueRecoveryCodeForUser(db, { actorUserId, targetUserId }) {
+  if (!isSiteOwner(db, actorUserId)) return { status: 403, error: 'site_owner_required' };
+  const target = db.prepare(
+    'SELECT id, display_name, disabled_at FROM users WHERE id = ?'
+  ).get(targetUserId);
+  if (!target) return { status: 404, error: 'user_not_found' };
+  if (target.disabled_at) return { status: 409, error: 'account_disabled' };
+  const res = generateRecoveryCode(db, { userId: targetUserId });
+  if (res.error) return res;
+  const now = Date.now();
+  audit(db, { actorUserId, eventType: 'recovery_code_issued_by_site_owner', targetId: targetUserId, now });
+  return {
+    status: 200,
+    recoveryCode: res.recoveryCode,
+    user: { id: target.id, displayName: target.display_name },
+    notifyUserIds: res.notifyUserIds,
+  };
 }

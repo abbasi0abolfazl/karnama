@@ -30,12 +30,13 @@ function renderer({user, section = null, query = '', devices = null,
     },
     DB: {workspaces: [
       {id: 'personal', name: 'شخصی', shared: false},
-      {id: 'af', name: 'AF', shared: true},
+      {id: 'af', name: 'AF', shared: true, ownerId: 'u-owner', members: [{id: 'u-owner', role: 'owner'}]},
     ]},
     NOTIF: {status: notif, busy: false},
     GCAL: {status: gcal, busy: false},
     DEVICES: {list: devices, loading: false, failed: false, stale: false},
-    ui: {settingsSection: section, settingsQuery: query},
+    ui: {settingsSection: section, settingsQuery: query, inviteWs: ''},
+    isWsOwnerUI: w => !w.shared || w.ownerId === user.id,
     esc: s => String(s ?? '').replace(/[&<>"']/g,
       c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c])),
     faNum: n => String(n).replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[d]),
@@ -54,8 +55,9 @@ function renderer({user, section = null, query = '', devices = null,
 const OWNER = {id: 'u-owner', displayName: 'ابوالفضل عباسی', role: 'owner', isSiteOwner: true};
 const REGULAR = {id: 'u-sara', displayName: 'سارا محمدی', role: 'member', isSiteOwner: false};
 const DEVICES = [
-  {id: 'd1', displayName: 'گوشی', status: 'فعال', isCurrent: true},
-  {id: 'd2', displayName: 'لپ‌تاپ', status: 'فعال', isCurrent: false},
+  {id: 'd1', displayName: 'گوشی', status: 'active', isCurrent: true},
+  {id: 'd2', displayName: 'لپ‌تاپ', status: 'active', isCurrent: false},
+  {id: 'd3', displayName: 'تبلت قدیمی', status: 'revoked', isCurrent: false},
 ];
 
 test('settings: seven sections for site owner, six for regular user', () => {
@@ -82,7 +84,7 @@ test('settings: account card on top, group labels, status chips', () => {
   }
   assert.match(out, /data-set-chip="notif"[^>]*>اعلان فعال</);
   assert.match(out, /data-set-chip="google"[^>]*>متصل</);
-  assert.match(out, /data-set-chip="devices"[^>]*>۲ دستگاه</);
+  assert.match(out, /data-set-chip="devices"[^>]*>۲ دستگاه فعال</);
   assert.match(out, /data-set-chip="owner"[^>]*>۳ کاربر</);
   assert.match(out, /id="settingsSearch"/);
   // Mobile list state: no section open yet.
@@ -164,7 +166,7 @@ test('settings wiring: nav actions, search listener, refresh, reset', () => {
     'devices state cleared on session reset');
   assert.match(source, /ui\.settingsSection='google'/, 'Google return lands on Google section');
   assert.match(source, /if\(view==='settings'\)\{ui\.settingsSection=null;ui\.settingsQuery='';\}/);
-  assert.match(sw, /karnama-v133-private/);
+  assert.match(sw, /karnama-v134-private/);
 });
 
 test('settings CSS: desktop two-pane, mobile list/page, no overflow', () => {

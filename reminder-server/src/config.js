@@ -61,5 +61,9 @@ export function loadConfig(env = process.env) {
     scheduleRateLimit: Number(env.SCHEDULE_RATE_LIMIT || 120),
     scheduleMaxRows: Number(env.SCHEDULE_MAX_ROWS || 10000),
     sseHeartbeatMs: Number(env.SSE_HEARTBEAT_MS || 20000),
+    // Scheduled-backup status file written by scripts/backup-scheduled.sh
+    // (host copy + a copy inside the data volume). Read-only here; a
+    // missing file means "unknown", never a readiness failure.
+    backupStatusPath: (env.BACKUP_STATUS_PATH || '/data/backup-status.json').trim(),
   };
 }

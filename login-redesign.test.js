@@ -84,7 +84,7 @@ test('recovery: masked grouped code, eye toggle, back link', () => {
   const recovery = builders().authRecoveryHTML();
   assert.match(recovery, /بازیابی حساب/);
   assert.match(recovery, /id="authRecoveryCode" name="code" type="password"/);
-  assert.match(recovery, /placeholder="KRN-XXXX-XXXX"/);
+  assert.match(recovery, /placeholder="XXXX-XXXX-XXXX-XXXX-XXXX"/);
   assert.match(recovery, /data-auth-eye="authRecoveryCode"/);
   assert.match(recovery, /data-action="auth-back"/);
 });
@@ -115,5 +115,5 @@ test('wiring: full-page mount, inert app, method/eye/code handlers', () => {
     '/site/invitations/info']) {
     assert.ok(source.includes(ep), ep + ' still called');
   }
-  assert.match(sw, /karnama-v133-private/);
+  assert.match(sw, /karnama-v134-private/);
 });

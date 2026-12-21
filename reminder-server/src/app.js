@@ -1,4 +1,5 @@
 import {createHash, randomBytes, randomUUID} from 'node:crypto';
+import {readFileSync} from 'node:fs';
 import {createTeamPush} from './reminders/team-push.js';
 import {createCalendarService} from './calendar.js';
 import {formatDelegation, DELEGATION_SELECT, parseValidDate, parseValidTime, parseValidSlot, resolveTeamProject, validateSenderPatchFields, RECIPIENT_FORBIDDEN_FIELDS} from './team-contract.js';
@@ -38,6 +39,8 @@ import {
   redeemSiteInvitation,
   listSiteUsers,
   setSiteUserDisabled,
+  issueRecoveryCodeForUser,
+  isSiteOwner,
 } from './auth.js';
 
 function sha256Hex(input) {
@@ -95,6 +98,29 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
   // changes live instead of on the 60s safety pull.
   const notifyAuthChange = res => {
     if (res?.notifyUserIds?.length) v5Handler.notifyUsers(res.notifyUserIds);
+  };
+  // Scheduled-backup status (written by scripts/backup-scheduled.sh):
+  // {ok, lastRunAt, lastSuccessAt, error}. Missing/unreadable file is
+  // "unknown" — surfaced in /ready and site-owner settings, never an
+  // error by itself. Stale = no success in over 48h (daily schedule).
+  const backupStatus = () => {
+    const path = config.backupStatusPath;
+    if (!path) return {configured: false, ok: null, stale: null};
+    try {
+      const raw = JSON.parse(readFileSync(path, 'utf8'));
+      const lastSuccessAt = Number(raw.lastSuccessAt) || null;
+      const ageMs = lastSuccessAt ? Date.now() - lastSuccessAt : null;
+      return {
+        configured: true,
+        ok: raw.ok === true,
+        lastRunAt: Number(raw.lastRunAt) || null,
+        lastSuccessAt,
+        error: typeof raw.error === 'string' ? raw.error.slice(0, 300) : null,
+        stale: ageMs === null ? true : ageMs > 48 * 60 * 60 * 1000,
+      };
+    } catch {
+      return {configured: true, ok: null, lastRunAt: null, lastSuccessAt: null, error: null, stale: null};
+    }
   };
   const aiRateLimits = new Map();
   const authRateLimits = new Map();
@@ -190,7 +216,12 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
 
     if (path === '/health' && request.method === 'GET') return reply(200, {ok: true});
     if (path === '/ready' && request.method === 'GET') {
-      try { db.prepare('SELECT 1').get(); return reply(200, {ok: true}); } catch { return reply(503, {ok: false}); }
+      try {
+        db.prepare('SELECT 1').get();
+        // Backup health rides along for monitoring; a stale/failed
+        // backup is visible here but never fails readiness by itself.
+        return reply(200, {ok: true, backup: backupStatus()});
+      } catch { return reply(503, {ok: false}); }
     }
 
     const origin = request.headers.origin;
@@ -549,6 +580,22 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       if (path === '/site/users' && request.method === 'GET') {
         const res = listSiteUsers(db, { actorUserId: user.id });
         return reply(res.status, res.error ? { error: res.error } : { users: res.users });
+      }
+      if (path === '/site/backup-status' && request.method === 'GET') {
+        if (!isSiteOwner(db, user.id)) return reply(403, { error: 'site_owner_required' });
+        return reply(200, { backup: backupStatus() });
+      }
+      const siteUserRecovery = /^\/site\/users\/([^/]+)\/recovery-code$/.exec(path);
+      if (siteUserRecovery && request.method === 'POST') {
+        const parsed = await readJsonBody(request, 4096);
+        if (!parsed.ok) return reply(parsed.status, { error: parsed.error });
+        const res = issueRecoveryCodeForUser(db, {
+          actorUserId: user.id,
+          targetUserId: decodeURIComponent(siteUserRecovery[1]),
+        });
+        if (!res.error) notifyAuthChange(res);
+        return reply(res.status, res.error ? { error: res.error }
+          : { ok: true, recoveryCode: res.recoveryCode, user: res.user });
       }
       const siteUserToggle = /^\/site\/users\/([^/]+)\/(disable|enable)$/.exec(path);
       if (siteUserToggle && request.method === 'POST') {

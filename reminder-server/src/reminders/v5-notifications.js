@@ -221,7 +221,7 @@ async function dispatchReminders(db, sender, now, logger) {
     }
   }
   const habits = db.prepare(
-    `SELECT id, user_id, name, reminder_at, target, start_date, end_date, created_at
+    `SELECT id, user_id, name, reminder_at, target, weekdays_json, start_date, end_date, created_at
      FROM habits WHERE reminder_at IS NOT NULL AND deleted_at IS NULL AND archived = 0`,
   ).all();
   for (const habit of habits) {

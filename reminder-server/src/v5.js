@@ -832,6 +832,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       return {
         id: team.id,
         name: team.name,
+        creatorId: team.created_by ?? null,
         members: memberIds,
         memberNames: memberIds.map(id => memberNames.get(id)),
       };
@@ -898,6 +899,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       projects: projectRows.map(p => ({
         id: p.id, name: p.name, ws: p.workspace_id, workspaceId: p.workspace_id,
         color: safeColor(p.color), archived: Boolean(p.archived),
+        creatorId: p.created_by ?? null,
       })),
       tasks: taskRows.map(row => taskProjection(
         row, user.id, plans.get(row.id), projectNames, viewerTeamIds, uNames, detail.extras.get(row.id))),
@@ -1119,7 +1121,11 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     if (time) {
       // Time-only input whose date context (planned) was edited in the
       // same payload, with no full reminderAt twin: follow the new date.
-      if (plannedChanged && planned && !hasLong && reminderDatePart(stored) !== planned) {
+      if (plannedChanged && planned && reminderDatePart(stored) !== planned
+        && (!hasLong || !input.reminderAt || sameReminder(input.reminderAt, stored))) {
+        // Planned date moved and the reminder time is untouched (the
+        // reminderAt twin, if present, is just the stale stored value):
+        // the reminder follows the task to its new day.
         return `${planned}T${time}:00+03:30`;
       }
       if (stored && reminderTimeOfDay(stored) === time

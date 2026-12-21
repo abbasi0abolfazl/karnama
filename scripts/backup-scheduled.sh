@@ -23,6 +23,9 @@
 #   KARNAMA_LOG_FILE        log file (default $KARNAMA_BACKUP_ROOT/backup.log;
 #                           set empty to log to stdout/stderr only)
 #   KARNAMA_BACKUP_STAMP    timestamp override (testing only)
+#   KARNAMA_BACKUP_STATUS   status JSON path ($KARNAMA_BACKUP_ROOT/status.json);
+#                           read by the backend (/ready + site-owner settings)
+#                           via a copy in the data volume. Set empty to skip.
 #
 # Exit status: 0 on success (including "another run is in progress"),
 # nonzero on any backup/verification failure.
@@ -37,6 +40,8 @@ DB_PATH="${KARNAMA_DB_PATH:-}"
 CONTAINER="${KARNAMA_CONTAINER:-}"
 COMPOSE_SERVICE="${KARNAMA_COMPOSE_SERVICE:-backend}"
 LOG_FILE="${KARNAMA_LOG_FILE-$BACKUP_ROOT/backup.log}"
+STATUS_FILE="${KARNAMA_BACKUP_STATUS-$BACKUP_ROOT/status.json}"
+BACKUP_MODE=0
 
 TMP_DIR=""
 CONTAINER_TMP_DB=""
@@ -54,6 +59,39 @@ die() {
   exit 1
 }
 
+# Machine-readable outcome for alerting/settings: {ok,lastRunAt,
+# lastSuccessAt,error}. A failed run preserves the previous
+# lastSuccessAt so staleness stays visible. Best-effort: writing the
+# status must never mask the backup result itself.
+write_status() {
+  local ok="$1" err="${2:-}"
+  [[ -n "$STATUS_FILE" ]] || return 0
+  local now_ms prev_success=""
+  now_ms="$(date +%s)000"
+  if [[ -f "$STATUS_FILE" ]]; then
+    prev_success="$(sed -n 's/.*"lastSuccessAt": *\([0-9][0-9]*\).*/\1/p' "$STATUS_FILE" | head -n 1)"
+  fi
+  local success="$prev_success"
+  [[ "$ok" == "true" ]] && success="$now_ms"
+  local err_json="null"
+  if [[ -n "$err" ]]; then
+    err_json="\"$(printf '%s' "$err" | tr -d '"\\' | cut -c1-200)\""
+  fi
+  local tmp="${STATUS_FILE}.tmp.$$"
+  if printf '{"ok":%s,"lastRunAt":%s,"lastSuccessAt":%s,"error":%s}\n' \
+      "$ok" "$now_ms" "${success:-null}" "$err_json" >"$tmp" 2>/dev/null; then
+    chmod 600 "$tmp" 2>/dev/null || true
+    mv -- "$tmp" "$STATUS_FILE" 2>/dev/null || rm -f -- "$tmp"
+    # Copy into the backend data volume so /ready and the site-owner
+    # settings indicator can read it (host path is invisible inside).
+    if [[ -z "$DB_PATH" ]] && resolve_container 2>/dev/null; then
+      docker cp "$STATUS_FILE" "$CONTAINER:/data/backup-status.json" >/dev/null 2>&1 || true
+    fi
+  else
+    rm -f -- "$tmp" 2>/dev/null || true
+  fi
+}
+
 cleanup() {
   local rc=$?
   if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
@@ -64,6 +102,9 @@ cleanup() {
   fi
   if [[ $rc -ne 0 && $rc -ne 2 ]]; then # 2 = usage error, already reported
     log "FAILED (exit $rc)"
+    if [[ "$BACKUP_MODE" == "1" ]]; then
+      write_status false "backup failed (exit $rc); see backup.log"
+    fi
   fi
   exit "$rc"
 }
@@ -237,6 +278,7 @@ rotate() {
 }
 
 do_backup() {
+  BACKUP_MODE=1
   [[ "$KEEP" =~ ^[0-9]+$ && "$KEEP" -ge 1 ]] || die "KARNAMA_BACKUP_KEEP must be a positive integer (got: $KEEP)"
   mkdir -p -- "$BACKUP_ROOT" || die "cannot create backup root $BACKUP_ROOT"
   chmod 700 "$BACKUP_ROOT" || die "cannot chmod 700 $BACKUP_ROOT"
@@ -323,6 +365,7 @@ do_backup() {
   chmod 700 "$dest"
 
   rotate "$dest"
+  write_status true
   log "OK backup complete: $dest (keeping newest $KEEP)"
 }
 
