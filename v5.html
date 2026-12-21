@@ -689,6 +689,10 @@ select.td-status:disabled{opacity:.55;cursor:not-allowed}
 .side-quick .side-mic{flex:none;padding-inline:13px}
 .nav-item.side-ws{padding-inline-start:16px}
 .nav-item.side-ws .ws-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nav-sec-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 4px 2px;padding-inline-start:12px}
+.nav-sec-row .nav-sec{padding:0}
+.nav-sec-add{display:inline-flex;align-items:center;gap:4px;min-height:44px;padding:6px 8px;border-radius:var(--r-ctl);color:var(--muted);font-size:12.5px;font-weight:700;white-space:nowrap}
+.nav-sec-add:hover{background:var(--surface);color:var(--lime)}
 .side-foot{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px}
 .side-foot .sync-dot{width:9px;height:9px;border-radius:50%;background:var(--lime);flex:none}
 .dialog.dialog-wide{width:min(780px,100%)}
@@ -709,6 +713,9 @@ kbd{font-family:ui-monospace,Consolas,monospace;background:var(--surface2);borde
   .side-quick .side-add,.side-quick .side-mic{justify-content:center;padding-inline:0}
   .nav-item.side-ws{justify-content:center;padding-inline:2px}
   .nav-item.side-ws .ws-name,.nav-item.side-ws .badge{display:none}
+  .nav-sec-row{justify-content:center;padding:8px 0 2px}
+  .nav-sec-add{width:44px;justify-content:center;padding:0}
+  .nav-sec-add span{display:none}
   .brand{justify-content:center}
   .brand b{display:none}
 }

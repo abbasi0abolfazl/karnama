@@ -847,14 +847,19 @@ function renderNav(){
       '<span class="dot" style="background:'+safeColor(w.color)+'"></span><span class="ws-name">'+esc(w.name)+'</span>'+
       (open?'<span class="badge" aria-label="'+faNum(open)+' کار باز">'+faNum(open)+'</span>':'')+'</button>';
   }).join('');
+  /* Sidebar: the one-click workspace list replaces the «فضای کاری» nav
+     entry, so the workspace view highlights exactly one row (the room
+     itself). NAV still carries 'workspace' for the mobile «بیشتر» sheet
+     (no sidebar list there) and the 1–8 shortcuts. */
   $('#sideNav').innerHTML=
     '<div class="side-quick">'+
       '<button type="button" class="btn primary side-add" data-action="new-task" title="افزودن کار (n)">'+ic('plus','sm')+'<span>افزودن کار</span></button>'+
       '<button type="button" class="btn mic-btn side-mic" data-action="voice-new" aria-label="ضبط صدا و افزودن کار با گفتار" title="ضبط صدا">'+ic('mic','sm')+'</button>'+
     '</div>'+
     NAV.slice(0,5).map(item).join('')+
-    '<div class="nav-sec">فضاهای کاری</div>'+wsItems+
-    NAV.slice(5).map(item).join('');
+    '<div class="nav-sec-row"><span class="nav-sec">فضاهای کاری</span>'+
+      '<button type="button" class="nav-sec-add" data-action="new-workspace" aria-label="فضای جدید" title="فضای جدید">'+ic('plus','sm')+'<span>فضای جدید</span></button></div>'+wsItems+
+    NAV.filter(n=>['review','settings'].includes(n.id)).map(item).join('');
   const main=[NAV[0],NAV[1],NAV[2],NAV[3]];
   const moreActive=['projects','workspace','review','settings'].includes(activeView);
   $('#bottomNav').innerHTML=main.map(n=>
