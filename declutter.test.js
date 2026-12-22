@@ -38,7 +38,7 @@ test('declutter: touch targets and mobile density', () => {
 test('declutter desktop: functional sidebar, breakpoint, hover actions, shortcuts', () => {
   assert.match(app, /side-quick/);
   assert.match(app, /data-action="room-go"/);
-  assert.match(app, /<span class="nav-sec">فضاهای کاری<\/span>/);
+  assert.match(app, /id:'workspaces',label:'فضاها'/);
   assert.ok(!app.includes("sec:'فضاها'"), 'misleading nav grouping removed');
   assert.match(html, /@media \(max-width:1023px\)\{\.today-grid\{grid-template-columns:1fr\}\}/);
   assert.match(html, /@media \(hover:hover\) and \(min-width:701px\)/);
@@ -47,24 +47,18 @@ test('declutter desktop: functional sidebar, breakpoint, hover actions, shortcut
   assert.match(app, /showShortcuts/);
   assert.match(app, /title="ویرایش"/);
   assert.ok(!html.includes('نمای شخصی، خانهٔ شماست'), 'sidebar slogan removed');
-  assert.match(sw, /karnama-v134-private/);
+  assert.match(sw, /karnama-v135-workspaces-jalali/);
 });
 
-test('sidebar: workspace list replaces the redundant فضای کاری nav entry', () => {
-  const side = app.slice(app.indexOf("$('#sideNav')"), app.indexOf("$('#bottomNav')"));
-  // No second «فضای کاری» row under the list: only review/settings follow it,
-  // so the workspace view highlights exactly one row (the room itself).
-  assert.ok(!side.includes('NAV.slice(5)'), 'workspace nav entry not rendered in sidebar');
-  assert.match(side, /NAV\.filter\(n=>\['review','settings'\]\.includes\(n\.id\)\)/);
-  assert.match(app, /const active=activeView==='workspace'&&ui\.room===w\.id;/);
-  // Workspace creation stays reachable from the list header.
-  assert.match(side, /class="nav-sec-add" data-action="new-workspace" aria-label="فضای جدید"/);
-  assert.match(side, /<span>فضای جدید<\/span>/);
-  // Tablet rail: label hidden, icon-only 44px add button.
-  assert.match(html, /\.nav-sec-add\{width:44px;justify-content:center;padding:0\}/);
-  assert.match(html, /\.nav-sec-add span\{display:none\}/);
-  // Mobile has no sidebar list, so «بیشتر» keeps the فضای کاری entry.
-  assert.match(app, /\['workspace','فضای کاری','room'\]/);
+test('single workspace directory with preserved mobile destinations', () => {
+  assert.match(app, /function viewWorkspaceList\(\)/);
+  assert.match(app, /workspaces:viewWorkspaceList,workspace:viewWorkspace/);
+  assert.match(app, /const main=\[NAV\[0\],NAV\[1\],NAV\[2\],NAV\[3\],NAV\[5\]\]/);
+  assert.match(app, /data-action="new-workspace"/);
+  assert.match(app, /data-action="new-task-room"/);
+  assert.match(app, /data-action="new-block-room"/);
+  assert.match(app, /data-action="new-team"/);
+  assert.match(app, /membersListHTML\(room\)/);
 });
 
 test('overflow: habit strip and meta cannot expand/clip the page', () => {

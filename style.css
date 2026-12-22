@@ -510,3 +510,8 @@ body.advisor-mode main{padding-bottom:38px}
 .assignee-picker-actions{display:flex;gap:8px;padding-top:6px;position:sticky;bottom:0;background:#16171b}
 .assignee-picker-actions .op{flex:1;justify-content:center;text-align:center;font-weight:700}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:.001ms!important;animation-duration:.001ms!important}}
+
+/* Persian date selection for delegated edits in the legacy view. */
+.jalali-pick{display:inline-grid;grid-template-columns:auto auto auto;gap:5px;max-width:100%;vertical-align:middle}
+.jalali-pick select{min-width:0;min-height:44px;font:inherit;color:inherit;background:var(--surface,#202228);border:1px solid var(--border,#353942);border-radius:7px}
+.jalali-picked{grid-column:1/-1}

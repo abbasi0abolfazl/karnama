@@ -381,3 +381,74 @@ test('status transitions: in_progress via PATCH/sync, stale done-only compat', a
     db.close();
   }
 });
+
+test('workspace management reports blockers, preserves data and distinguishes base workspaces', async () => {
+  const db=openDatabase(':memory:');
+  const srv=await startTestServer(db);
+  try {
+    const owner=await bootstrapOwner(srv);
+    const reqAs=(user,url,method='GET',body)=>req(srv.baseUrl,url,{method,body,cookie:user.cookie,csrfToken:user.csrf});
+    const result=await reqAs(owner,'/api/v5/workspaces','POST',{name:'فضای بررسی',color:'#B79CFF'});
+    assert.equal(result.status,201);
+    const id=result.data.workspace.id, url='/api/v5/workspaces/'+id;
+    assert.deepEqual((await reqAs(owner,url)).data,{protectedReason:null,blockers:[]});
+    const patch=await reqAs(owner,url,'PATCH',{name:'تیم محصول',color:'#7CC7F2'});
+    assert.equal(patch.status,200);assert.equal(patch.data.workspace.name,'تیم محصول');
+    assert.equal(patch.data.workspace.color,'#7CC7F2');
+    assert.equal((await reqAs(owner,url,'PATCH',{name:'تیم محصول',color:'#7CC7F2'})).data.version,patch.data.version);
+    assert.equal((await reqAs(owner,'/api/v5/workspaces/'+owner.workspaceId)).data.protectedReason,'personal');
+    const base=(await reqAs(owner,'/api/v5/workspaces','POST',{name:'فضای پایهٔ قدیمی'})).data.workspace.id;
+    db.prepare('UPDATE workspaces SET bootstrap_completed = 1 WHERE id = ?').run(base);
+    assert.equal((await reqAs(owner,'/api/v5/workspaces/'+base)).data.protectedReason,'base');
+    assert.equal((await reqAs(owner,'/api/v5/workspaces/'+base,'DELETE')).status,409);
+    const member=await inviteMember(srv,owner,id,'عضو آزمایشی');
+    assert.equal((await reqAs(member,url,'PATCH',{name:'نام عضو'})).status,403);
+    assert.equal((await reqAs(member,url)).status,403);
+    const task=await reqAs(owner,'/api/v5/tasks','POST',{title:'کار محفوظ',ws:id});
+    assert.equal(task.status,201);
+    assert.deepEqual((await reqAs(owner,url)).data.blockers,['tasks','members']);
+    assert.equal((await reqAs(owner,url,'DELETE')).status,409);
+    assert.equal((await reqAs(owner,'/api/v5/tasks/'+task.data.task.id)).data.task.title,'کار محفوظ');
+    const empty=(await reqAs(owner,'/api/v5/workspaces','POST',{name:'فضای خالی'})).data.workspace.id;
+    assert.equal((await reqAs(owner,'/api/v5/workspaces/'+empty,'DELETE')).status,200);
+    assert.ok((await getState(srv,owner)).workspaces.some(w=>w.id===id&&w.name==='تیم محصول'));
+  } finally {await srv.close();db.close();}
+});
+test('task edit history records real changes on PATCH and sync, excludes private details and respects workspace moves',async()=>{
+  const db=openDatabase(':memory:');
+  const srv=await startTestServer(db);
+  try{
+    const owner=await bootstrapOwner(srv);
+    const reqAs=(user,url,method='GET',body)=>req(srv.baseUrl,url,{method,body,cookie:user.cookie,csrfToken:user.csrf});
+    async function room(name){return (await reqAs(owner,'/api/v5/workspaces','POST',{name})).data.workspace.id;}
+    const original=await room('فضای اول'), later=await room('فضای دوم');
+    const member=await inviteMember(srv,owner,original,'عضو اول');
+    const newMember=await inviteMember(srv,owner,later,'عضو دوم');
+    const created=await reqAs(owner,'/api/v5/tasks','POST',{ws:original,title:'عنوان اصلی',notes:'متن قبلی'});
+    assert.equal(created.status,201);
+    const id=created.data.task.id,url='/api/v5/tasks/'+id;
+    const read=async user=>(await reqAs(user,url)).data.taskHistory;
+    assert.equal((await reqAs(owner,url,'PATCH',{title:'عنوان دوم',due:'2027-01-28',notes:'توضیحات تازه',privateNote:'یادداشت خصوصی'})).status,200);
+    assert.equal((await reqAs(owner,url,'PATCH',{title:'عنوان دوم',due:'2027-01-28',notes:'توضیحات تازه',privateNote:'یادداشت خصوصی'})).status,200);
+    const own=await read(owner);
+    assert.equal(own.filter(x=>x.event==='edited').length,1);
+    assert.equal(own.filter(x=>x.event==='private_edited').length,1);
+    const ownEdit=own.find(x=>x.event==='edited');
+    assert.equal(ownEdit.actorId,owner.id);assert.ok(ownEdit.createdAt>0);
+    assert.ok(JSON.parse(ownEdit.detail).changes.some(x=>x.field==='title'&&x.before==='عنوان اصلی'&&x.after==='عنوان دوم'));
+    const shared=await read(member);
+    assert.ok(shared.some(x=>x.event==='edited'));assert.ok(!shared.some(x=>x.event==='private_edited'));
+    assert.ok(!JSON.stringify(shared).includes('یادداشت خصوصی'));
+    let state=await getState(srv,owner);
+    state.tasks.find(x=>x.id===id).title='عنوان همگام‌شده';
+    const synced=await sync(srv,owner,state);
+    assert.equal(synced.state.taskHistory.filter(x=>x.event==='edited'&&x.taskId===id).length,2);
+    const moved=await reqAs(owner,url,'PATCH',{ws:later,title:'کار تازه در فضای دیگر',notes:''});
+    assert.equal(moved.status,200);
+    const after=await read(newMember);
+    assert.equal(after.filter(x=>x.event==='edited').length,1);
+    assert.deepEqual(JSON.parse(after.find(x=>x.event==='edited').detail).changes,[{field:'workspace'}]);
+    assert.ok(!JSON.stringify(after).includes('توضیحات تازه'));
+    assert.equal((await reqAs(member,url)).status,404);
+  }finally{await srv.close();db.close();}
+});

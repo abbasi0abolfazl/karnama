@@ -808,6 +808,19 @@ kbd{font-family:ui-monospace,Consolas,monospace;background:var(--surface2);borde
   .set-pane .set-row{flex-wrap:wrap}
   .set-pane .set-row .grow{flex:1 1 180px}
 }
+
+/* Workspace directory and Jalali selectors: existing panels and flows stay intact. */
+.room-directory .space-entry{align-items:center;min-width:0}
+.room-directory .space-entry .grow{min-width:0;flex:1;overflow-wrap:anywhere}
+.room-directory .space-entry+.space-entry{border-block-start:1px solid var(--border)}
+.room-actions button[aria-pressed=true]{background:var(--lime-dim);color:var(--lime)}
+.jalali-pick{display:inline-grid;grid-template-columns:minmax(42px,auto) minmax(70px,auto) minmax(56px,auto);gap:5px;max-width:100%;vertical-align:middle}
+.jalali-pick select{min-width:0;min-height:44px;padding-inline:4px;background:var(--surface2);border:1px solid var(--border);border-radius:8px}
+.jalali-picked{grid-column:1/-1;color:var(--muted)}
+.td-tabs{flex-wrap:wrap}.td-hist{overflow-wrap:anywhere}
+.toast-zone{pointer-events:none}.toast-zone .toast{pointer-events:none}.toast-zone .toast button{pointer-events:auto}
+#dialogWrap.open~.toast-zone button{pointer-events:none}
+@media(max-width:420px){.bottomnav button{min-width:44px;font-size:11px}.bottomnav .badge{inset-inline-end:0}.exact-row{flex-wrap:wrap}}
 </style>
 </head>
 <body>

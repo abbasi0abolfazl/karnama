@@ -221,8 +221,8 @@ test('wave2 calendar: day/week navigation, today reset, midnight rollover hooks'
   assert.match(source, /function rolloverCheck\(\)/);
   assert.match(source, /setInterval\(rolloverCheck,30000\)/);
   assert.match(source, /rolloverCheck\(\);pullState\(\)/);
-  // Block form: arbitrary native date input with a Jalali label.
-  assert.match(source, /<input type="date" id="bf-date"/);
+  // Block form: Jalali selection, retaining the same ISO form field.
+  assert.match(source, /kDatePicker\('bf-date',b.date\|\|dstr\(0\),'date'\)/);
   assert.match(source, /id="bf-date-label"/);
 });
 

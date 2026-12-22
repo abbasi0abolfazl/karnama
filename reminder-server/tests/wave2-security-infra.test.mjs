@@ -637,13 +637,10 @@ test('W2.6-WS-DELETE: dirty-at-delete stale sync cannot resurrect the workspace'
   }
 });
 
-test('W2.6-WS-DELETE: client clears the real per-user dirty key on create/delete', () => {
-  const app = fs.readFileSync(
-    path.resolve(import.meta.dirname, '../../v5-app.js'), 'utf8');
-  assert.match(app, /function clearDirty\(\)\{\s*lsDel\(CURRENT_USER\?\.id,'dirty'\);/);
-  assert.ok((app.match(/clearDirty\(\);/g) || []).length >= 2,
-    'workspace create and delete both clear dirty');
-  // The legacy unscoped key is only removed inside clearDirty, never
-  // mistaken for the real per-user flag elsewhere.
-  assert.equal((app.match(/removeItem\('karnama-v5-dirty'\)/g) || []).length, 1);
+test('W2.6-WS-DELETE: workspace management waits for dirty task writes instead of discarding them', () => {
+  const app = fs.readFileSync(path.resolve(import.meta.dirname, '../../v5-app.js'), 'utf8');
+  assert.match(app, /async function workspaceSaveBarrier\(\)/);
+  assert.match(app, /!lsGet\(actor,'dirty'\)&&!hasPendingDeleted\(\)/);
+  assert.match(app, /method:'DELETE'/);
+  assert.doesNotMatch(app, /clearDirty\(\);/);
 });

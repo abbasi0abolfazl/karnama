@@ -2396,8 +2396,8 @@ function openOutboxEditModal({heading,sample,onSave,successMsg}){
     <div class="decision-custom" style="border-top:0;padding-top:0;margin-top:0">
       <label for="outbox-edit-title">عنوان</label>
       <input id="outbox-edit-title" class="team-input" value="${esc(sample.title||'')}">
-      <label for="outbox-edit-date">تاریخ</label>
-      <input id="outbox-edit-date" class="team-input" type="date" value="${esc(sample.date||TODAY())}">
+      <label for="outbox-edit-date-day">تاریخ شمسی</label>
+      ${kDatePicker("outbox-edit-date",sample.date||TODAY())}
       <label for="outbox-edit-time">ساعت (اختیاری)</label>
       <input id="outbox-edit-time" class="team-input" type="time" step="60" value="${esc(sample.time||'')}">
       <label for="outbox-edit-priority">اولویت</label>

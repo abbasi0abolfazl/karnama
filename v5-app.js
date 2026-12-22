@@ -73,9 +73,9 @@ function dstr(off){const d=new Date(BASE);d.setDate(d.getDate()+off);
   return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');}
 function offOf(iso){if(!iso)return null;const p=iso.split('-').map(Number);
   return Math.round((Date.UTC(p[0],p[1]-1,p[2])-Date.UTC(BASE.getFullYear(),BASE.getMonth(),BASE.getDate()))/86400000);}
-const fmtDay=new Intl.DateTimeFormat('fa-IR',{day:'numeric',month:'long'});
+const fmtDay=new Intl.DateTimeFormat('fa-IR-u-ca-persian',{day:'numeric',month:'long'});
 function fullLabel(d){
-  const parts=new Intl.DateTimeFormat('fa-IR',{weekday:'long',day:'numeric',month:'long'}).formatToParts(d);
+  const parts=new Intl.DateTimeFormat('fa-IR-u-ca-persian',{weekday:'long',day:'numeric',month:'long'}).formatToParts(d);
   const g=t=>{const x=parts.find(p=>p.type===t);return x?x.value:'';};
   return g('weekday')+' '+g('day')+' '+g('month');
 }
@@ -588,14 +588,6 @@ function clearSessionHint(){
   }catch(e){}
   OFFLINE_BOOT=false;
 }
-/* Clear the real per-user dirty flag (and the legacy unscoped key).
-   Used after server-side workspace create/delete: the following
-   loadState() must pull fresh state, never sync the stale local copy
-   back (which would resurrect a deleted workspace). */
-function clearDirty(){
-  lsDel(CURRENT_USER?.id,'dirty');
-  try{localStorage.removeItem('karnama-v5-dirty');}catch(e){}
-}
 function persistDeleted(){
   if(!CURRENT_USER?.id)return;
   if(hasPendingDeleted())lsSet(CURRENT_USER.id,'deleted',JSON.stringify(PENDING_DELETED));
@@ -795,7 +787,7 @@ function normalizeSyncState(state){
 }
 const ui={
   view:'today', taskTab:'mine', calTab:'day', calMonthOffset:0,
-  calDayOffset:0, calWeekOffset:0, room:null,
+  calDayOffset:0, calWeekOffset:0, room:null, roomDetail:null, roomQuery:'', roomFilter:'all',
   query:'', filters:{ws:'',project:'',status:'',date:'',reminder:'',sort:'due'},
   timeFilter:'all', deadlineFor:null,
   calVisible:{},
@@ -832,7 +824,7 @@ function memberDisplayName(member,members){
   if(!dup)return member.name;
   if(member.joinedAt){
     const d=new Date(member.joinedAt);
-    if(!Number.isNaN(d.getTime()))return member.name+' (عضو از '+d.toLocaleDateString('fa-IR')+')';
+    if(!Number.isNaN(d.getTime()))return member.name+' (عضو از '+d.toLocaleDateString('fa-IR-u-ca-persian')+')';
   }
   return member.name+' (…'+String(member.id||'').slice(-4)+')';
 }
@@ -896,37 +888,25 @@ const NAV=[
   {id:'calendar',label:'تقویم',icon:'cal'},
   {id:'habits',label:'عادت‌ها',icon:'habit'},
   {id:'projects',label:'پروژه‌ها',icon:'proj'},
-  {id:'workspace',label:'فضای کاری',icon:'room'},
+  {id:'workspaces',label:'فضاها',icon:'room'},
   {id:'review',label:'مرور هفتگی',icon:'review'},
   {id:'settings',label:'تنظیمات',icon:'settings'}
 ];
 function renderNav(){
   const inbox=inboxTasks().length;
-  const activeView=ui.view==='task'?(ui.prevView||'today'):ui.view;
+  const current=ui.view==='task'?(ui.prevView||'today'):ui.view;
+  const activeView=current==='workspace'?'workspaces':current;
   const item=n=>'<button type="button" class="nav-item'+(activeView===n.id?' active':'')+'" data-nav="'+n.id+'" '+(activeView===n.id?'aria-current="page"':'')+' title="'+n.label+'">'+ic(n.icon)+'<span>'+n.label+'</span>'+
     (n.badge&&n.badge()?'<span class="badge" aria-label="'+faNum(n.badge())+' کار دریافتی">'+faNum(n.badge())+'</span>':'')+'</button>';
-  const wsItems=DB.workspaces.map(w=>{
-    const open=DB.tasks.filter(t=>t.ws===w.id&&!t.done).length;
-    const active=activeView==='workspace'&&ui.room===w.id;
-    return '<button type="button" class="nav-item side-ws'+(active?' active':'')+'" data-action="room-go" data-id="'+esc(w.id)+'" '+(active?'aria-current="page"':'')+' title="'+esc(w.name)+'">'+
-      '<span class="dot" style="background:'+safeColor(w.color)+'"></span><span class="ws-name">'+esc(w.name)+'</span>'+
-      (open?'<span class="badge" aria-label="'+faNum(open)+' کار باز">'+faNum(open)+'</span>':'')+'</button>';
-  }).join('');
-  /* Sidebar: the one-click workspace list replaces the «فضای کاری» nav
-     entry, so the workspace view highlights exactly one row (the room
-     itself). NAV still carries 'workspace' for the mobile «بیشتر» sheet
-     (no sidebar list there) and the 1–8 shortcuts. */
   $('#sideNav').innerHTML=
     '<div class="side-quick">'+
       '<button type="button" class="btn primary side-add" data-action="new-task" title="افزودن کار (n)">'+ic('plus','sm')+'<span>افزودن کار</span></button>'+
       '<button type="button" class="btn mic-btn side-mic" data-action="voice-new" aria-label="ضبط صدا و افزودن کار با گفتار" title="ضبط صدا">'+ic('mic','sm')+'</button>'+
     '</div>'+
-    NAV.slice(0,5).map(item).join('')+
-    '<div class="nav-sec-row"><span class="nav-sec">فضاهای کاری</span>'+
-      '<button type="button" class="nav-sec-add" data-action="new-workspace" aria-label="فضای جدید" title="فضای جدید">'+ic('plus','sm')+'<span>فضای جدید</span></button></div>'+wsItems+
-    NAV.filter(n=>['review','settings'].includes(n.id)).map(item).join('');
-  const main=[NAV[0],NAV[1],NAV[2],NAV[3]];
-  const moreActive=['projects','workspace','review','settings'].includes(activeView);
+    NAV.map(item).join('');
+  // Keep every existing mobile destination, notably Habits, in its original place.
+  const main=[NAV[0],NAV[1],NAV[2],NAV[3],NAV[5]];
+  const moreActive=['projects','review','settings'].includes(activeView);
   $('#bottomNav').innerHTML=main.map(n=>
     '<button type="button" class="'+(activeView===n.id?'active':'')+'" data-nav="'+n.id+'" '+(activeView===n.id?'aria-current="page"':'')+'>'+ic(n.icon)+'<span>'+n.label+'</span>'+
     (n.id==='tasks'&&inbox?'<span class="badge">'+faNum(inbox)+'</span>':'')+'</button>'
@@ -1264,8 +1244,8 @@ function timelessActionsHTML(t){
     '<button type="button" class="btn ghost sm" data-action="plan-week" data-id="'+esc(t.id)+'" aria-label="برنامه‌ریزی خصوصی تا پایان این هفته، جمعه '+esc(dateLabel(eow))+'">این هفته (تا جمعه)</button>';
   if(isTaskCreatorOrOwner(t)){
     h+=ui.deadlineFor===t.id
-      ?'<span class="deadline-inline"><label class="f" for="dl-'+esc(t.id)+'" style="margin:0">سررسید</label>'+
-        '<input type="date" id="dl-'+esc(t.id)+'" value="'+esc(dstr(7))+'" aria-label="تاریخ سررسید «'+esc(t.title)+'»">'+
+      ?'<span class="deadline-inline"><label class="f" for="dl-'+esc(t.id)+'-day" style="margin:0">سررسید</label>'+
+        kDatePicker('dl-'+esc(t.id),dstr(7))+
         '<button type="button" class="btn primary sm" data-action="set-deadline" data-id="'+esc(t.id)+'">ثبت سررسید</button>'+
         '<button type="button" class="btn ghost sm" data-action="set-deadline-cancel">انصراف</button></span>'
       :'<button type="button" class="btn ghost sm" data-action="set-deadline-open" data-id="'+esc(t.id)+'">سررسید بگذار</button>';
@@ -1398,9 +1378,9 @@ function viewCalendar(){
       const conf=conflictsFor(date);
       const bs=blocksOn(date);
       const ts=tasksForDate(DB.tasks,date,ui.calVisible);
-      cols+='<div class="day-col'+(off===0?' today':'')+(!bs.length&&!ts.length?' is-empty':'')+'"><div class="dh"><div class="dn">'+DOW[i]+'</div><div class="dd">'+faNum(new Intl.DateTimeFormat('fa-IR',{day:'numeric'}).format(d))+'</div></div>'+
+      cols+='<div class="day-col'+(off===0?' today':'')+(!bs.length&&!ts.length?' is-empty':'')+'"><div class="dh"><div class="dn">'+DOW[i]+'</div><div class="dd">'+faNum(new Intl.DateTimeFormat('fa-IR-u-ca-persian',{day:'numeric'}).format(d))+'</div></div>'+
         bs.map(b=>{
-          const inner='<span class="ct">'+esc(b.title)+(conf.has(b.id)?' <span class="conflict-tag">'+ic('alert','sm')+'تداخل</span>':'')+'</span><br><span class="cm">'+timeLabel(b.start)+' – '+timeLabel(b.end)+(b.visibility==='shared'?' · مشترک':'')+'</span>';
+          const inner='<span class="ct">'+esc(b.title)+(conf.has(b.id)?' <span class="conflict-tag">'+ic('alert','sm')+'تداخل</span>':'')+'</span><br><span class="cm">'+timeLabel(b.start)+' – '+timeLabel(b.end)+' · '+esc(wsById(b.ws).name)+(b.visibility==='shared'?' · مشترک':' · خصوصی')+'</span>';
           const style='border-inline-start-color:'+safeColor(wsById(b.ws).color);
           return canEditBlock(b,CURRENT_USER?.id)
             ?'<button type="button" class="cal-block'+(conf.has(b.id)?' conf':'')+'" style="'+style+'" data-action="edit-block" data-id="'+esc(b.id)+'" aria-label="بلوک '+esc(b.title)+' ساعت '+timeLabel(b.start)+(conf.has(b.id)?'، دارای تداخل':'')+'">'+inner+'</button>'
@@ -1553,7 +1533,7 @@ function membersListHTML(room){
     const name=m.displayName||'';
     const mts=(room.teams||[]).filter(t=>m.userId&&t.members.includes(m.userId));
     const joined=m.joinedAt?new Date(m.joinedAt):null;
-    const joinedLabel=joined&&!Number.isNaN(joined.getTime())?'عضو از '+joined.toLocaleDateString('fa-IR'):'';
+    const joinedLabel=joined&&!Number.isNaN(joined.getTime())?'عضو از '+joined.toLocaleDateString('fa-IR-u-ca-persian'):'';
     const sub=[mts.length?'تیم: '+mts.map(t=>esc(t.name)).join('، '):'',joinedLabel].filter(Boolean).join(' · ');
     const canRemove=iAmOwner&&!m.isOwner&&m.userId&&m.userId!==CURRENT_USER?.id;
     return '<div class="member"><span class="avatar" aria-hidden="true">'+esc(name.trim()[0]||'؟')+'</span>'+
@@ -1592,6 +1572,25 @@ function privacyNoteHTML(){
     '<span>اعضا فقط کارها و بلوک‌های مشترک همین فضا را می‌بینند؛ برنامه‌ریزی خصوصی، یادآور و یادداشت شخصی شما هرگز نمایش داده نمی‌شود.</span>'+
     '<button type="button" class="btn ghost sm" data-action="privacy-note-dismiss">متوجه شدم</button></div>';
 }
+function workspaceDirectoryRows(){
+  const q=ui.roomQuery.trim().toLocaleLowerCase('fa');
+  const rooms=DB.workspaces.filter(w=>(!q||w.name.toLocaleLowerCase('fa').includes(q))&&
+    (ui.roomFilter==='all'||(ui.roomFilter==='personal'&&!w.shared)||
+    (ui.roomFilter==='owner'&&w.shared&&isWsOwnerUI(w))||
+    (ui.roomFilter==='member'&&w.shared&&!isWsOwnerUI(w))));
+  return rooms.map(w=>'<button type="button" class="nav-item space-entry" data-action="room-go" data-id="'+esc(w.id)+'">'+
+    '<span class="dot" style="background:'+safeColor(w.color)+'"></span><span class="grow"><b dir="auto">'+esc(w.name)+'</b><br><span class="small muted">'+
+    (!w.shared?'شخصی':isWsOwnerUI(w)?(w.isBase?'مالک · فضای پایه':'مالک فضا'):'عضو')+
+    ' · '+faNum(DB.tasks.filter(t=>t.ws===w.id&&!t.done).length)+' کار باز</span></span>'+ic('chevL','sm')+'</button>').join('')
+    || '<div class="empty">فضایی با این فیلتر پیدا نشد.</div>';
+}
+function viewWorkspaceList(){
+  return '<div class="page-head"><div><h1>فضاها</h1><p class="sub">فضاهای شخصی و مشترک شما</p></div><button type="button" class="btn primary" data-action="new-workspace">'+ic('plus','sm')+'فضای کاری جدید</button></div>'+
+    '<div class="grid2"><div class="field"><label class="f" for="room-search">جست‌وجوی فضا</label><input type="search" id="room-search" value="'+esc(ui.roomQuery)+'"></div>'+
+    '<div class="field"><label class="f" for="room-filter">نقش من</label><select id="room-filter">'+
+    [['all','همهٔ فضاها'],['personal','شخصی'],['owner','مالک'],['member','عضو']].map(([v,l])=>'<option value="'+v+'"'+(ui.roomFilter===v?' selected':'')+'>'+l+'</option>').join('')+
+    '</select></div></div><div class="card room-directory" id="room-directory">'+workspaceDirectoryRows()+'</div>';
+}
 function viewWorkspace(){
   const room=wsById(ui.room);
   const roomTasks=DB.tasks.filter(t=>t.ws===room.id);
@@ -1603,11 +1602,19 @@ function viewWorkspace(){
     .sort((a,b)=>a.date.localeCompare(b.date)||a.start-b.start)
     .slice(0,20);
   const confToday=conflictsFor(dstr(0));
-  const head='<div class="page-head"><div><h1>فضاهای کاری</h1></div></div>'+
-    '<div class="toolbar"><div class="segmented" role="tablist" aria-label="انتخاب فضای کاری">'+DB.workspaces.map(w=>
-      '<button type="button" role="tab" aria-selected="'+(ui.room===w.id)+'" class="'+(ui.room===w.id?'active':'')+'" data-action="room" data-id="'+esc(w.id)+'"><span class="dot" style="background:'+safeColor(w.color)+'"></span>'+esc(w.name)+(w.shared?' · مشترک':' · خصوصی')+'</button>').join('')+'</div>'+
-    '<button type="button" class="btn primary" data-action="new-task-room">'+ic('plus','sm')+'کار جدید در این فضا</button>'+
-    '<button type="button" class="btn ghost" data-action="new-workspace">'+ic('plus','sm')+'فضای کاری جدید</button></div>';
+  const owned=room.shared&&isWsOwnerUI(room);
+  const head='<button type="button" class="btn ghost sm" data-nav="workspaces">'+ic('chevR','sm')+'همهٔ فضاها</button>'+
+    '<div class="page-head" style="margin-top:12px"><div><h1 dir="auto">'+esc(room.name)+'</h1></div>'+
+    '<button type="button" class="btn primary" data-action="new-task-room">'+ic('plus','sm')+'کار جدید در این فضا</button></div>'+
+    '<nav class="toolbar room-actions" id="room-actions" aria-label="بخش‌های فضا">'+
+    [['overview','نمای کلی'],...(room.shared?[['members','اعضا و دعوت‌ها']]:[]),['manage','تنظیمات فضا']].map(([v,l])=>
+    '<button type="button" class="btn ghost" data-action="room-detail" data-id="'+v+'" aria-pressed="'+((ui.roomDetail||'overview')===v)+'">'+l+'</button>').join('')+'</nav>';
+  if(ui.roomDetail==='manage')return head+'<div class="card"><h2 class="sec">نام و رنگ فضا</h2>'+
+    (owned?'<button type="button" class="btn ghost" data-action="edit-workspace">ویرایش نام و رنگ</button>':
+      '<p class="muted">'+(room.shared?'فقط مالک می‌تواند نام و رنگ فضا را تغییر دهد.':'این فضای شخصی است.')+'</p>')+
+    '</div><div class="card" style="margin-top:12px"><h2 class="sec">حذف فضا</h2>'+
+    (owned&&!room.isBase?'<p class="muted">فقط فضای خالی حذف می‌شود.</p><button type="button" class="btn danger-ghost" data-action="delete-workspace">بررسی و حذف فضا</button>':
+      '<p class="muted">'+(!room.shared?'فضای شخصی قابل حذف نیست.':room.isBase?'فضای پایهٔ حساب قابل حذف نیست.':'حذف فضا در اختیار مالک آن است.')+'</p>')+'</div>';
   const projectsSec='<section aria-label="پروژه‌های این فضا"><div class="sec-head"><h2 class="sec">'+ic('folder')+'پروژه‌های این فضا</h2>'+
     '<button type="button" class="btn ghost sm" data-action="new-project" data-id="'+esc(room.id)+'">'+ic('plus','sm')+'پروژهٔ جدید</button></div>'+
     (roomProjects.length?'<div class="proj-grid">'+roomProjects.map(projCard).join('')+'</div>'
@@ -1618,13 +1625,7 @@ function viewWorkspace(){
     '<section aria-label="کارهای شخصی" style="margin-top:22px"><div class="sec-head"><h2 class="sec">کارهای این فضا</h2></div><div class="card" style="padding:8px 14px">'+
     (roomTasks.length?roomTasks.map(t=>taskRow(t,{hideWs:true})).join(''):emptyState('هنوز کار شخصی‌ای نیست','اولین کارتان را ثبت کنید.','کار جدید','new-task-room'))+'</div></section>';
   }
-  return head+
-    (isWsOwnerUI(room)?'<div class="room-bar">'+
-    '<button type="button" class="btn ghost sm" data-action="invite-room">دعوت عضو</button>'+
-    '<button type="button" class="btn ghost sm" data-action="invite-list">دعوت‌های فعال</button>'+
-    '<button type="button" class="btn danger-ghost sm" data-action="delete-workspace">حذف این فضا</button></div>':'')+
-    privacyNoteHTML()+
-    '<section aria-label="تیم‌های این فضا"><div class="sec-head"><h2 class="sec">'+ic('users')+'تیم‌ها</h2><button type="button" class="btn ghost sm" data-action="new-team">'+ic('plus','sm')+'تیم جدید</button></div>'+
+  const sharedTeamSection=    '<section aria-label="تیم‌های این فضا"><div class="sec-head"><h2 class="sec">'+ic('users')+'تیم‌ها</h2><button type="button" class="btn ghost sm" data-action="new-team">'+ic('plus','sm')+'تیم جدید</button></div>'+
     '<div class="team-grid">'+(room.teams||[]).map(team=>{
       const open=DB.tasks.filter(t=>t.ws===room.id&&t.teamId===team.id&&!t.done).length;
       const candidates=room.members.filter(m=>!team.members.includes(m.id));
@@ -1636,8 +1637,10 @@ function viewWorkspace(){
           '<button type="button" class="btn ghost sm" data-action="add-team-member" data-id="'+esc(team.id)+'">'+ic('plus','sm')+'افزودن عضو</button></div>'
           :(candidates.length?'<div class="tiny muted" style="margin-top:12px">افزودن عضو تیم با سازندهٔ تیم یا مالک فضاست.</div>':'<div class="tiny muted" style="margin-top:12px">همهٔ اعضای فضا در این تیم هستند.</div>'))+
         '</article>';
-    }).join('')+'</div></section>'+
-    projectsSec+
+    }).join('')+'</div></section>';
+  if(ui.roomDetail==='members')return head+(owned?'<div class="room-bar"><button type="button" class="btn ghost sm" data-action="invite-room">دعوت عضو</button><button type="button" class="btn ghost sm" data-action="invite-list">دعوت‌های فعال</button></div>':'')+
+    sharedTeamSection+'<section aria-label="اعضای فضا"><h2 class="sec">اعضا</h2><div class="card">'+membersListHTML(room)+'</div></section>';
+  return head+privacyNoteHTML()+sharedTeamSection+projectsSec+
     '<div class="today-grid" style="margin-top:22px"><div class="col-stack">'+
       '<section aria-label="کارهای مشترک"><div class="sec-head"><h2 class="sec">کارهای مشترک</h2></div><div class="card" style="padding:8px 14px">'+
       (roomTasks.length?roomTasks.map(t=>taskRow(t,{showAssignee:true,hideWs:true})).join(''):emptyState('هنوز کار مشترکی نیست','اولین کار این فضا را ثبت کنید.','کار جدید','new-task-room'))+'</div></section>'+
@@ -1868,7 +1871,7 @@ function settingsDevicesHTML(){
     list=DEVICES.list.map(d=>{
       const active=d.status==='active';
       const last=d.lastActiveAt?new Date(d.lastActiveAt):null;
-      const lastTxt=last&&!Number.isNaN(last.getTime())?' · آخرین فعالیت '+last.toLocaleDateString('fa-IR'):'';
+      const lastTxt=last&&!Number.isNaN(last.getTime())?' · آخرین فعالیت '+last.toLocaleDateString('fa-IR-u-ca-persian'):'';
       return '<div class="set-row"><div class="grow"><b>'+esc(d.displayName)+'</b>'+
       '<div class="small muted">'+(active?'فعال':'لغوشده')+esc(lastTxt)+'</div></div>'+
       (d.isCurrent?'<span class="set-chip on">این دستگاه</span>'
@@ -1951,12 +1954,12 @@ function siteAdminSectionHTML(){
     return setCard('','<p class="small muted set-loading">در حال دریافت دعوت‌ها و کاربران…</p>');
   }
   const invites=inv.length?inv.map(i=>'<div class="set-row"><span class="grow"><b>لینک دعوت یک‌بارمصرف</b><br>'+
-      '<span class="small muted">ساخته‌شده: '+esc(new Date(i.createdAt).toLocaleDateString('fa-IR'))+
-      ' · انقضا: '+esc(new Date(i.expiresAt).toLocaleDateString('fa-IR'))+' · هنوز استفاده نشده</span></span>'+
+      '<span class="small muted">ساخته‌شده: '+esc(new Date(i.createdAt).toLocaleDateString('fa-IR-u-ca-persian'))+
+      ' · انقضا: '+esc(new Date(i.expiresAt).toLocaleDateString('fa-IR-u-ca-persian'))+' · هنوز استفاده نشده</span></span>'+
       '<button type="button" class="btn danger-ghost sm" data-action="site-invite-revoke" data-id="'+esc(i.id)+'">لغو دعوت</button></div>').join('')
     :'<p class="small muted set-loading">دعوت فعالی وجود ندارد.</p>';
   const people=users.map(u=>{
-    const joined=u.joinedAt?new Date(u.joinedAt).toLocaleDateString('fa-IR'):'—';
+    const joined=u.joinedAt?new Date(u.joinedAt).toLocaleDateString('fa-IR-u-ca-persian'):'—';
     const initial=[...String(u.displayName||'؟').trim()][0]||'؟';
     const tags=(u.isSiteOwner?'<span class="set-chip on">مالک سایت</span>':'')+
       (CURRENT_USER&&u.id===CURRENT_USER.id?'<span class="set-chip">شما</span>':'')+
@@ -1980,9 +1983,9 @@ function siteAdminSectionHTML(){
   const bak=SITE_ADMIN.backup;
   const bakTxt=!bak?'وضعیت بکاپ معلوم نیست.'
     :bak.ok===null?'هنوز بکاپ زمان‌بندی‌شده‌ای ثبت نشده یا فایل وضعیت در دسترس نیست.'
-    :bak.ok&&!bak.stale?'آخرین بکاپ موفق: '+new Date(bak.lastSuccessAt).toLocaleString('fa-IR')
+    :bak.ok&&!bak.stale?'آخرین بکاپ موفق: '+new Date(bak.lastSuccessAt).toLocaleString('fa-IR-u-ca-persian')
     :(bak.ok?'بکاپ کهنه است؛ آخرین موفق: ':'آخرین اجرای بکاپ ناموفق بود؛ آخرین موفق: ')
-      +(bak.lastSuccessAt?new Date(bak.lastSuccessAt).toLocaleString('fa-IR'):'هیچ‌وقت')
+      +(bak.lastSuccessAt?new Date(bak.lastSuccessAt).toLocaleString('fa-IR-u-ca-persian'):'هیچ‌وقت')
       +(bak.error?' · '+bak.error:'');
   const bakChip=bak&&bak.ok&&!bak.stale?'<span class="set-chip on">سالم</span>'
     :bak&&bak.ok===null?'<span class="set-chip">نامعلوم</span>'
@@ -2023,9 +2026,17 @@ function viewSettings(){
 /* ================= dialogs ================= */
 let lastFocus=null;
 function openDialog(html,cls){
-  lastFocus=document.activeElement;
+  if(!$('#dialogWrap').classList.contains('open'))lastFocus=document.activeElement;
   $('#dialogBox').className='dialog'+(cls?' '+cls:'');
-  $('#dialogBox').innerHTML=html;
+  const dialog=$('#dialogBox');
+  dialog.innerHTML=html;
+  const heading=dialog.querySelector('h1,h2');
+  if(heading){
+    if(!heading.id)heading.id='k-dialog-title';
+    dialog.setAttribute('aria-labelledby',heading.id);dialog.removeAttribute('aria-label');
+  }else{
+    dialog.removeAttribute('aria-labelledby');dialog.setAttribute('aria-label','پنجرهٔ کارنما');
+  }
   $('#dialogWrap').classList.add('open');
   const f=$('#dialogBox').querySelector('input,select,textarea,button:not(.close-x)');
   if(f)f.focus();
@@ -2036,7 +2047,7 @@ function closeDialog(force){
   if(typeof stopVoice==='function')stopVoice(true);
   $('#dialogWrap').classList.remove('open');
   $('#dialogBox').innerHTML='';
-  if(lastFocus&&lastFocus.focus)lastFocus.focus();
+  if(lastFocus?.isConnected)lastFocus.focus();else $('#main')?.focus();
 }
 const closeX='<button type="button" class="icon-btn close-x" data-action="close-dialog" aria-label="بستن پنجره" title="بستن">'+ic('x','sm')+'</button>';
 function dateOptions(val){
@@ -2143,6 +2154,7 @@ function projectPickerHTML(wsId,val){
 function updateDestUI(){
   const w=wsById(tfVal('#tf-ws')||personalWsId());
   const lab=$('#tf-dest-val');if(lab)lab.textContent=destLabelText();
+  const target=$('#tf-target-confirm');if(target)target.textContent='مقصد ثبت: '+w.name+(w.shared?' · اعضای فضا می‌بینند':' · فقط خودم می‌بینم');
   document.querySelectorAll('[data-kind="dest"]').forEach(b=>
     b.setAttribute('aria-selected',String(b.dataset.value===w.id)));
   const sec=$('#tf-shared-sec');if(sec)sec.hidden=!w.shared;
@@ -2219,8 +2231,8 @@ function taskFormHTML(t,isEdit){
         opt('date',dstr(0),'امروز',dateVal===dstr(0))+
         opt('date',dstr(1),'فردا',dateVal===dstr(1))+
         opt('date','','بدون تاریخ',!dateVal)+
-        '<div class="exact-row"><label class="f" for="tf-exact" style="margin:0">تاریخ دقیق</label>'+
-        '<input type="date" id="tf-exact" value="'+esc(dateVal||dstr(0))+'">'+
+        '<div class="exact-row"><label class="f" for="tf-exact-day" style="margin:0">تاریخ دقیق</label>'+
+        kDatePicker('tf-exact',dateVal||dstr(0))+
         '<button type="button" class="btn ghost sm" data-action="tf-exact">انتخاب</button></div>'+
       '</div>'+
       selRow('project','folder','tf-project-val',proj?projById(proj).name:'بدون پروژه','پروژه')+
@@ -2270,7 +2282,7 @@ function taskFormHTML(t,isEdit){
       '<div class="field" style="margin-bottom:0"><label class="f" for="tf-pnote">یادداشت خصوصی</label><textarea id="tf-pnote" name="privateNote" maxlength="5000" placeholder="فقط برای خودتان؛ هم‌تیمی‌ها هرگز نمی‌بینند.">'+esc(t.privateNote)+'</textarea></div>'+
     '</div>'+
   '</div></details>'+
-  '<div class="sheet-footer">'+
+  '<p id="tf-target-confirm" class="small muted" aria-live="polite"></p><div class="sheet-footer">'+
     '<button type="button" class="btn mic-btn" id="tf-mic" data-action="voice-modal" aria-label="ضبط صدا و تبدیل گفتار به متن عنوان" aria-pressed="false">'+ic('mic')+'ضبط صدا</button>'+
     '<button type="submit" class="btn primary">'+(isEdit?'ذخیرهٔ تغییرات':'ثبت کار')+'</button>'+
   '</div></form>';
@@ -2526,26 +2538,103 @@ function openWorkspaceForm(){
     const fd=new FormData(e.target);
     const name=String(fd.get('name')||'').trim();
     if(!name){toast('نام فضای کاری را بنویسید.');return;}
-    const {status,data}=await api('/api/v5/workspaces',{method:'POST',body:JSON.stringify({name:name,color:fd.get('color')})});
+    let result;
+    try{result=await api('/api/v5/workspaces',{method:'POST',body:JSON.stringify({name:name,color:fd.get('color')})});}
+    catch{toast('ارتباط با سرور برقرار نشد؛ ساخت فضا تأیید نشده است.');return;}
+    const {status,data}=result;
     if(status>=300){toast('ساختن فضای کاری ناموفق بود.');return;}
     closeDialog();
-    clearDirty();
     await loadState();
-    if(data.workspace&&data.workspace.id)ui.room=data.workspace.id;
+    if(data.workspace&&data.workspace.id)ui.room=data.workspace.id;ui.roomDetail=null;
     ui.view='workspace';render();
     toast('فضای کاری «'+name+'» ساخته شد. حالا می‌توانید تیم بسازید و عضو دعوت کنید.');
   });
 }
+/* Direct workspace mutations must never clear unfinished task edits. */
+const WS_BLOCKERS={tasks:'کارها',blocks:'بلوک‌های تقویم',projects:'پروژه‌ها',teams:'تیم‌ها',members:'اعضای دیگر'};
+const WS_COLORS=[['#B79CFF','بنفش'],['#7CC7F2','آبی'],['#F2C46D','کهربایی'],['#FF8A7A','قرمز ملایم'],['#8FE3C0','سبز نعنایی'],['#C6F16D','سبز روشن']];
+async function workspaceSaveBarrier(){
+  const actor=CURRENT_USER?.id;
+  if(!actor||!CSRF)return false;
+  if(lsGet(actor,'dirty')||hasPendingDeleted()||syncing)await syncNow(true);
+  return CURRENT_USER?.id===actor&&!syncing&&!lsGet(actor,'dirty')&&!hasPendingDeleted()&&!LOCAL_SAVE_FAILED;
+}
+function keepWorkspaceMeta(ws,userId){
+  const index=DB.workspaces.findIndex(w=>w.id===ws.id);
+  if(index!==-1)Object.assign(DB.workspaces[index],ws);
+  else DB.workspaces.push(ws);
+  lsSet(userId,'state',JSON.stringify(DB));
+}
+function openWorkspaceEdit(){
+  const room=DB.workspaces.find(w=>w.id===ui.room);
+  if(!room?.shared||!isWsOwnerUI(room))return;
+  const colors=WS_COLORS.some(([v])=>v.toLowerCase()===safeColor(room.color).toLowerCase())?WS_COLORS:
+    [[safeColor(room.color),'رنگ فعلی'],...WS_COLORS];
+  openDialog(closeX+'<h2>ویرایش فضا</h2><form id="wsEditForm">'+
+    '<div class="field"><label for="ws-edit-name" class="f">نام فضا</label><input id="ws-edit-name" name="name" required maxlength="120" value="'+esc(room.name)+'"></div>'+
+    '<div class="field"><label for="ws-edit-color" class="f">رنگ فضا</label><select id="ws-edit-color" name="color">'+
+    colors.map(([v,l])=>'<option value="'+v+'"'+(v.toLowerCase()===safeColor(room.color).toLowerCase()?' selected':'')+'>'+l+'</option>').join('')+
+    '</select></div><p class="muted" role="alert" id="ws-edit-error"></p><div class="form-actions">'+
+    '<button class="btn primary" type="submit">ذخیرهٔ تغییرات</button><button class="btn ghost" type="button" data-action="close-dialog">انصراف</button></div></form>');
+  $('#wsEditForm').addEventListener('submit',async e=>{
+    e.preventDefault();
+    const form=e.currentTarget, btn=form.querySelector('[type=submit]'), err=form.querySelector('[role=alert]');
+    const actor=CURRENT_USER?.id, fd=new FormData(form),name=String(fd.get('name')||'').trim();
+    if(!name){err.textContent='نام فضا را بنویسید.';return;}
+    btn.disabled=true;err.textContent='';
+    try{
+      if(!await workspaceSaveBarrier()){err.textContent='ابتدا تغییرات محلی را همگام کنید؛ نام فضا هنوز تغییر نکرده است.';return;}
+      if(!form.isConnected)return;
+      const {status,data}=await api('/api/v5/workspaces/'+encodeURIComponent(room.id),
+        {method:'PATCH',body:JSON.stringify({name,color:fd.get('color')})});
+      if(CURRENT_USER?.id!==actor)return;
+      if(status!==200||!data.workspace){err.textContent='ویرایش فضا ذخیره نشد. دسترسی یا ارتباط را بررسی کنید.';return;}
+      keepWorkspaceMeta(data.workspace,actor);
+      if(form.isConnected)closeDialog();
+      render();$('[data-action=edit-workspace]')?.focus();toast('نام و رنگ فضا ذخیره شد.');
+      pullState();
+    }catch{err.textContent='ارتباط برقرار نشد؛ ویرایش تأیید نشده است.';}
+    finally{btn.disabled=false;}
+  });
+}
 async function deleteCurrentWorkspace(){
-  const room=wsById(ui.room);
-  if(!room||!room.shared)return;
-  if(!confirm('فضای «'+room.name+'» حذف شود؟ فقط فضای خالی (بدون کار، پروژه، تیم و عضو دیگر) حذف می‌شود.'))return;
-  const {status,data}=await api('/api/v5/workspaces/'+encodeURIComponent(room.id),{method:'DELETE'});
-  if(status===409){toast('این فضا خالی نیست؛ اول کارها، پروژه‌ها، تیم‌ها و اعضایش را تعیین تکلیف کنید.');return;}
-  if(status>=300){toast('حذف فضا ناموفق بود.');return;}
-  ui.room=null;clearDirty();
-  await loadState();ui.view='workspace';render();
-  toast('فضای «'+room.name+'» حذف شد.');
+  const room=DB.workspaces.find(w=>w.id===ui.room);
+  if(!room?.shared||!isWsOwnerUI(room))return;
+  const actor=CURRENT_USER?.id,path='/api/v5/workspaces/'+encodeURIComponent(room.id);
+  if(room.isBase){toast('فضای پایهٔ حساب قابل حذف نیست.');return;}
+  if(!await workspaceSaveBarrier()){toast('ابتدا تغییرات محلی را همگام کنید؛ فضایی حذف نشد.');return;}
+  if(ui.room!==room.id||ui.view!=='workspace'||ui.roomDetail!=='manage')return;
+  let r;
+  try{r=await api(path);}catch{toast('وضعیت فضا از سرور دریافت نشد؛ فضایی حذف نشد.');return;}
+  if(CURRENT_USER?.id!==actor||ui.room!==room.id||ui.view!=='workspace'||ui.roomDetail!=='manage')return;
+  if(r.status!==200){toast('وضعیت حذف فضا بررسی نشد.');return;}
+  if(r.data.protectedReason){toast('فضای پایه یا شخصی قابل حذف نیست.');return;}
+  const blockers=(r.data.blockers||[]).map(k=>WS_BLOCKERS[k]).filter(Boolean);
+  if(blockers.length){
+    openDialog(closeX+'<h2>این فضا هنوز قابل حذف نیست</h2><p class="muted">وابستگی‌های «'+esc(room.name)+'»:</p><ul>'+
+     blockers.map(b=>'<li>'+b+'</li>').join('')+'</ul><button type="button" class="btn ghost" data-action="close-dialog">بازگشت</button>');return;
+  }
+  openDialog(closeX+'<h2>حذف فضای «'+esc(room.name)+'»</h2><p class="muted">فقط همین فضای خالی حذف می‌شود؛ دعوت‌های فعال آن لغو می‌شوند. حذف قابل بازگشت نیست.</p>'+
+    '<form id="wsDeleteForm"><div class="field"><label class="f" for="ws-delete-name">نام دقیق فضا</label><input id="ws-delete-name" required autocomplete="off"></div>'+
+    '<p class="muted" role="alert"></p><div class="form-actions"><button class="btn danger-ghost" type="submit">حذف قطعی</button>'+
+    '<button class="btn ghost" type="button" data-action="close-dialog">انصراف</button></div></form>');
+  $('#wsDeleteForm').addEventListener('submit',async e=>{
+    e.preventDefault();const form=e.currentTarget,btn=form.querySelector('[type=submit]'),err=form.querySelector('[role=alert]');
+    if(form.querySelector('input').value.trim()!==room.name){err.textContent='نام واردشده با نام فضا یکسان نیست.';return;}
+    btn.disabled=true;
+    try{
+      if(!await workspaceSaveBarrier()){err.textContent='تغییرات محلی هنوز همگام نشده‌اند؛ حذف انجام نشد.';return;}
+      if(!form.isConnected)return;
+      const {status}=await api(path,{method:'DELETE'});
+      if(CURRENT_USER?.id!==actor)return;
+      if(status===409){err.textContent='وضعیت فضا تغییر کرده یا وابستگی دارد. پنجره را ببندید و دوباره بررسی کنید.';return;}
+      if(status!==200){err.textContent='حذف فضا تأیید نشد.';return;}
+      DB.workspaces=DB.workspaces.filter(w=>w.id!==room.id);
+      lsSet(actor,'state',JSON.stringify(DB));
+      ui.room=null;ui.roomDetail=null;go('workspaces');toast('فضای «'+room.name+'» حذف شد.');pullState();
+    }catch{err.textContent='ارتباط قطع شد؛ وضعیت حذف تأیید نشده است.';}
+    finally{btn.disabled=false;}
+  });
 }
 
 function openTeamForm(wsId){
@@ -2660,7 +2749,7 @@ function blockFormHTML(b,isEdit){
     '<option value="shared"'+(vis==='shared'?' selected':'')+'>مشترک — همهٔ اعضای این فضا می‌بینند</option>'+
     '<option value="personal"'+(vis==='personal'?' selected':'')+'>خصوصی — فقط خودم می‌بینم</option></select>'+
     '<div class="small muted" style="margin-top:6px">بلوک مشترک در اتاق فضا و تقویم اعضا دیده می‌شود؛ فقط سازنده‌اش می‌تواند ویرایش یا حذفش کند. کارهای مرتبط و برنامه‌ریزی خصوصی شما هرگز به اعضا نشان داده نمی‌شود.</div></div>'+
-  '<div class="field"><label class="f" for="bf-date">تاریخ</label><input type="date" id="bf-date" name="date" required value="'+esc(b.date||dstr(0))+'">'+
+  '<div class="field"><label class="f" for="bf-date-day">تاریخ شمسی</label>'+kDatePicker('bf-date',b.date||dstr(0),'date')+
   '<div class="small muted" id="bf-date-label" style="margin-top:6px">'+fullLabel(new Date((b.date||dstr(0))+'T12:00:00'))+'</div></div>'+
   '<div class="grid2"><div class="field"><label class="f" for="bf-start">شروع</label><input type="time" id="bf-start" name="start" required value="'+String(Math.floor(b.start/60)).padStart(2,'0')+':'+String(b.start%60).padStart(2,'0')+'"></div>'+
   '<div class="field"><label class="f" for="bf-end">پایان</label><input type="time" id="bf-end" name="end" required value="'+String(Math.floor(b.end/60)).padStart(2,'0')+':'+String(b.end%60).padStart(2,'0')+'"></div></div>'+
@@ -2840,7 +2929,7 @@ function openFilters(){
 }
 function openMore(){
   openDialog(closeX+'<h2>بیشتر</h2><div style="margin-top:10px">'+
-    [['projects','پروژه‌ها','proj'],['workspace','فضای کاری','room'],['review','مرور هفتگی','review'],['settings','تنظیمات','settings']]
+    [['projects','پروژه‌ها','proj'],['review','مرور هفتگی','review'],['settings','تنظیمات','settings']]
     .map(([v,l,i])=>'<button type="button" class="sheet-item" data-action="go" data-view="'+v+'">'+ic(i)+l+'</button>').join('')+'</div>');
 }
 
@@ -2883,11 +2972,35 @@ function isTaskAssignee(t){
 }
 /* Mirrors the server rule: creator, workspace owner, or assignee. */
 function canEditSubtasksUI(t){return isTaskCreatorOrOwner(t)||isTaskAssignee(t);}
+const HISTORY_FIELDS={workspace:'فضای کاری',title:'عنوان',notes:'توضیحات',due_date:'سررسید',recurrence:'تکرار',sooner:'اولویت زودتر',status:'وضعیت',assignment_status:'وضعیت واگذاری',assignee_id:'مسئول',assignee_name:'نوع واگذاری',team_id:'تیم',project_id:'پروژه',planned_date:'تاریخ برنامه‌ریزی خصوصی',reminder_at:'یادآور خصوصی',private_note:'یادداشت خصوصی',block_id:'بلوک مرتبط خصوصی'};
+function getHistoryDetail(raw){try{return JSON.parse(raw)}catch{return null}}
+function historyValue(field,value){
+  if(value===null||value===undefined||value==='')return '—';
+  if(field==='due_date')return new Intl.DateTimeFormat('fa-IR-u-ca-persian',{dateStyle:'long'}).format(new Date(value+'T12:00:00'));
+  if(field==='status')return TASK_STATUS_FA[value]||value;
+  if(field==='assignment_status')return {pending:'در انتظار پذیرش',accepted:'پذیرفته شد',clarification:'نیازمند شفاف‌سازی',none:'بدون واگذاری'}[value]||value;
+  if(field==='sooner')return value?'بله':'خیر';
+  if(field==='assignee_name'&&value==='team')return 'تیم';
+  return value;
+}
 function historyLabel(item){
   const actor=item.actorName||'عضو فضا';
   if(item.kind==='report')return '<b>'+esc(actor)+'</b> گزارش پیشرفت ثبت کرد: '+esc(item.body);
   const detail=item.detail||'';
   switch(item.event){
+    case 'edited':{
+      const changes=getHistoryDetail(detail)?.changes;
+      if(!Array.isArray(changes))return '<b>'+esc(actor)+'</b> کار را ویرایش کرد.';
+      return '<b>'+esc(actor)+'</b> کار را ویرایش کرد.'+changes.map(ch=>{
+        if(!HISTORY_FIELDS[ch.field])return '';
+        if(ch.field==='workspace')return '<div>فضای کاری تغییر کرد؛ مقادیر فضای قبلی نمایش داده نمی‌شوند.</div>';
+        return '<div><b>'+HISTORY_FIELDS[ch.field]+':</b> <bdi>'+esc(historyValue(ch.field,ch.before))+'</bdi> ← <bdi>'+esc(historyValue(ch.field,ch.after))+'</bdi></div>';
+      }).join('');
+    }
+    case 'private_edited':{
+      const fields=getHistoryDetail(detail);
+      return '<b>'+esc(actor)+'</b> برنامهٔ خصوصی خود را ویرایش کرد: '+esc(Array.isArray(fields)?fields.map(k=>HISTORY_FIELDS[k]).filter(Boolean).join('، '):'');
+    }
     case 'created':return '<b>'+esc(actor)+'</b> کار را ساخت.';
     case 'completed':return '<b>'+esc(actor)+'</b> کار را بست.';
     case 'reopened':return '<b>'+esc(actor)+'</b> کار را دوباره باز کرد.';
@@ -3013,14 +3126,18 @@ function viewTaskDetail(){
       '<span class="td-tip">کار انجام شده ولی تمام نشده؟ همین‌جا گزارشش کنید.</span></div>'+
       '</div></form></div>';
   const activity=mergeActivity(DB.taskHistory,DB.reports,t.id);
-  const historyPanel='<div id="tdPanelHistory" '+(ui.detailTab==='history'?'':'hidden')+'>'+
-    (activity.length?activity.map(item=>'<div class="td-hist"><span class="td-hist-when">'+esc(fmtDateTime(item.at))+'</span><span>'+historyLabel(item)+'</span></div>').join('')
+  const isPrivate=item=>item.event==='private_edited';
+  const timeline=(items,panelId,tab)=>'<div id="'+panelId+'" '+(ui.detailTab===tab?'':'hidden')+'>'+
+    (items.length?items.map(item=>'<div class="td-hist"><span class="td-hist-when">'+esc(item.at?new Intl.DateTimeFormat('fa-IR-u-ca-persian',{dateStyle:'medium',timeStyle:'short',timeZone:'Asia/Tehran'}).format(item.at):'—')+'</span><span>'+historyLabel(item)+'</span></div>').join('')
       :'<p class="td-empty">هنوز رویدادی ثبت نشده است.</p>')+'</div>';
+  const historyPanel=timeline(activity.filter(item=>!isPrivate(item)),'tdPanelHistory','history');
+  const privatePanel=timeline(activity.filter(isPrivate),'tdPanelPrivateHistory','private-history');
   const activityCard='<section class="card td-card" id="tdActivity" aria-label="فعالیت"><h2>فعالیت</h2>'+
     '<div class="td-tabs" role="tablist" aria-label="فعالیت کار">'+
       '<button type="button" role="tab" aria-selected="'+(ui.detailTab==='reports')+'" data-action="detail-tab" data-tab="reports">گزارش‌ها</button>'+
       '<button type="button" role="tab" aria-selected="'+(ui.detailTab==='history')+'" data-action="detail-tab" data-tab="history">تاریخچه</button>'+
-    '</div>'+reportsPanel+historyPanel+'</section>';
+      '<button type="button" role="tab" aria-selected="'+(ui.detailTab==='private-history')+'" data-action="detail-tab" data-tab="private-history">تاریخچهٔ خصوصی من</button>'+
+    '</div>'+reportsPanel+historyPanel+privatePanel+'</section>';
 
   const block=t.blockId?blockById(t.blockId):null;
   const sideCard='<section class="card td-card td-side-card" aria-label="مشخصات"><h2>مشخصات</h2>'+
@@ -3179,7 +3296,7 @@ function deleteReport(id){
 
 /* ================= render & actions ================= */
 const VIEWS={today:viewToday,tasks:viewTasks,calendar:viewCalendar,habits:viewHabits,
-  projects:viewProjects,workspace:viewWorkspace,review:viewReview,settings:viewSettings,
+  projects:viewProjects,workspaces:viewWorkspaceList,workspace:viewWorkspace,review:viewReview,settings:viewSettings,
   task:viewTaskDetail};
 function render(){
   syncClock();
@@ -3195,6 +3312,9 @@ function render(){
   if(ui.view==='settings'&&CURRENT_USER?.isSiteOwner&&SITE_ADMIN.stale)queueMicrotask(()=>refreshSiteAdmin());
   if(ui.view==='settings'&&DEVICES.stale)queueMicrotask(()=>refreshDevices());
   renderFab();
+  const rs=$('#room-search'),rf=$('#room-filter');
+  if(rs)rs.addEventListener('input',()=>{ui.roomQuery=rs.value;$('#room-directory').innerHTML=workspaceDirectoryRows();});
+  if(rf)rf.addEventListener('change',()=>{ui.roomFilter=rf.value;$('#room-directory').innerHTML=workspaceDirectoryRows();});
   const s=$('#taskSearch');
   if(s)s.addEventListener('input',()=>{
     ui.query=s.value;const pos=s.selectionStart;render();
@@ -3243,10 +3363,12 @@ function render(){
   });
 }
 function go(view){
+  const returnId=view==='workspaces'&&ui.view==='workspace'?ui.room:null;
   ui.view=view;
   if(view==='settings'){ui.settingsSection=null;ui.settingsQuery='';}
   if(view!=='task'){ui.taskId=null;ui.detailId=null;ui.closeWarnTaskId=null;ui.editingSubtaskId=null;}
   closeDialog();render();window.scrollTo({top:0});
+  if(returnId){const row=[...document.querySelectorAll('#room-directory button')].find(b=>b.dataset.id===returnId);(row||$('#room-search'))?.focus();}
 }
 /* Completing a recurring task creates its next occurrence exactly once:
    only on the open->done transition, and never when an identical open
@@ -3399,7 +3521,7 @@ document.addEventListener('click',e=>{
     case 'open-task':openTaskDetail(id);break;
     case 'close-detail':closeDetail();break;
     case 'task-back':backFromTask();break;
-    case 'detail-tab':ui.detailTab=el.dataset.tab;render();break;
+    case 'detail-tab':ui.detailTab=el.dataset.tab;render();$('#tdActivity [aria-selected=true]')?.focus();break;
     case 'add-report-focus':{
       ui.detailTab='reports';render();
       const box=$('#tdActivity');if(box)box.scrollIntoView({behavior:'smooth',block:'start'});
@@ -3463,7 +3585,7 @@ document.addEventListener('click',e=>{
       toast('«'+t.title+'» به‌صورت خصوصی تا پایان این هفته (جمعه '+dateLabel(eow)+') برنامه‌ریزی شد.',()=>{t.planned=old;t.reminderAt=oldRem;save();render();});
       break;}
     case 'set-deadline-open':ui.deadlineFor=id;render();{
-      const inp=document.getElementById('dl-'+id);if(inp)inp.focus();}break;
+      const inp=document.getElementById('dl-'+id+'-day');if(inp)inp.focus();}break;
     case 'set-deadline-cancel':ui.deadlineFor=null;render();break;
     case 'set-deadline':{
       const t=taskById(id);if(!t||!isTaskCreatorOrOwner(t))break;
@@ -3560,8 +3682,10 @@ document.addEventListener('click',e=>{
     case 'auth-back':showAuth(true);break;
     case 'auth-cancel-landing':clearLandingParams();showAuth(true);break;
     case 'join-existing-cancel':clearLandingParams();unmountAuth();render();break;
-    case 'room':ui.room=id;render();break;
-    case 'room-go':ui.room=id;go('workspace');break;
+    case 'room':ui.room=id;ui.roomDetail=null;render();break;
+    case 'room-go':ui.room=id;ui.roomDetail=null;go('workspace');break;
+    case 'room-detail':ui.roomDetail=id;render();$('#room-actions [aria-pressed=true]')?.focus();break;
+    case 'edit-workspace':openWorkspaceEdit();break;
     case 'privacy-note-dismiss':lsSet(CURRENT_USER?.id,'privacy-note-seen','1');render();break;
     case 'carry-over':{
       const t=taskById(id);if(!t)break;
@@ -3610,7 +3734,7 @@ document.addEventListener('click',e=>{
     case 'settings-go':ui.settingsSection=id;ui.settingsQuery='';render();window.scrollTo({top:0});break;
     case 'settings-back':ui.settingsSection=null;ui.settingsQuery='';render();window.scrollTo({top:0});break;
     case 'settings-search-clear':ui.settingsQuery='';render();{const ns=$('#settingsSearch');if(ns)ns.focus();}break;
-    case 'settings-go-workspace':go('workspace');break;
+    case 'settings-go-workspace':go('workspaces');break;
     case 'devices-refresh':DEVICES.stale=true;refreshDevices();break;
     case 'logout':{if(confirm('از حساب روی این دستگاه خارج می‌شوید؟ دستگاه‌های دیگر جفت‌شده می‌مانند.'))doLogout();break;}
   }
@@ -3621,6 +3745,15 @@ document.addEventListener('change',e=>{
 });
 $('#dialogWrap').addEventListener('click',e=>{if(e.target.id==='dialogWrap')closeDialog();});
 document.addEventListener('keydown',e=>{
+  if(e.key==='Tab'&&$('#dialogWrap').classList.contains('open')){
+    const dlg=$('#dialogBox');
+    const focusables=[...dlg.querySelectorAll('button,input,textarea,select,a[href],[tabindex]')]
+      .filter(el=>!el.disabled&&el.tabIndex>=0&&el.getClientRects().length);
+    const from=document.activeElement, first=focusables[0], last=focusables.at(-1);
+    if(first&&(!dlg.contains(from)||(e.shiftKey?from===first:from===last))){
+      e.preventDefault();(e.shiftKey?last:first).focus();return;
+    }
+  }
   const typing=/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName||'')
     ||document.activeElement?.isContentEditable;
   if(e.key==='Escape'){
@@ -3648,7 +3781,7 @@ function showShortcuts(){
   const row=(k,label)=>'<div class="kv"><span class="k"><kbd>'+k+'</kbd></span><span class="v">'+label+'</span></div>';
   openDialog(closeX+'<h2>میانبرهای کیبورد</h2>'+
     row('n','کار جدید')+row('/','جست‌وجوی کارها')+
-    row('۱ تا ۸','جابه‌جایی بین نماها (امروز، کارها، تقویم، عادت‌ها، پروژه‌ها، فضای کاری، مرور، تنظیمات)')+
+    row('۱ تا ۸','جابه‌جایی بین نماها (امروز، کارها، تقویم، عادت‌ها، پروژه‌ها، فضاها، مرور، تنظیمات)')+
     row('Esc','بستن پنجره / بازگشت از جزئیات کار')+row('?','همین راهنما'));
 }
 /* ================= production API / auth / sync ================= */
@@ -3710,7 +3843,7 @@ function gcalRowInnerHTML(){
   }
   if(GCAL.status==='connected'){
     const last=GCAL.lastSyncAt
-      ?'آخرین همگام‌سازی: '+new Intl.DateTimeFormat('fa-IR',{dateStyle:'medium',timeStyle:'short'}).format(new Date(GCAL.lastSyncAt))
+      ?'آخرین همگام‌سازی: '+new Intl.DateTimeFormat('fa-IR-u-ca-persian',{dateStyle:'medium',timeStyle:'short'}).format(new Date(GCAL.lastSyncAt))
       :'هنوز همگام‌سازی نشده است.';
     const err=GCAL.lastError?'<div class="small" style="color:var(--danger)">آخرین تلاش ناموفق بود ('+esc(GCAL.lastError)+')؛ با «همگام‌سازی اکنون» دوباره تلاش کنید.</div>':'';
     return head+'<div class="small muted">متصل با '+(GCAL.email?esc(GCAL.email):'حساب گوگل')+'. بلوک‌هایتان یک‌طرفه به تقویم اختصاصی گوگل می‌روند. '+last+'</div>'+err+'</div>'+
@@ -4276,7 +4409,7 @@ async function showInvitations(wsId){
   const list=data.invitations||[];
   openDialog(closeX+'<h2>دعوت‌های فعال «'+esc(room.name)+'»</h2>'+
   '<p class="small muted">هر دعوت یک‌بارمصرف است. دعوتی را که دیگر لازم نیست لغو کنید تا لینک و کدش بی‌اعتبار شود.</p>'+
-  (list.length?list.map(inv=>'<div class="set-row"><span class="grow"><b>دعوت فعال</b><br><span class="small muted">ساخته‌شده: '+esc(new Date(inv.createdAt).toLocaleDateString('fa-IR'))+' · انقضا: '+esc(new Date(inv.expiresAt).toLocaleDateString('fa-IR'))+'</span></span>'+
+  (list.length?list.map(inv=>'<div class="set-row"><span class="grow"><b>دعوت فعال</b><br><span class="small muted">ساخته‌شده: '+esc(new Date(inv.createdAt).toLocaleDateString('fa-IR-u-ca-persian'))+' · انقضا: '+esc(new Date(inv.expiresAt).toLocaleDateString('fa-IR-u-ca-persian'))+'</span></span>'+
     '<button type="button" class="btn danger-ghost sm" data-revoke-invite="'+esc(inv.id)+'" data-ws="'+esc(wsId)+'">لغو دعوت</button></div>').join('')
     :'<p class="small muted">دعوت فعالی وجود ندارد.</p>')+
   '<div class="dialog-actions"><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>');
@@ -4940,7 +5073,7 @@ async function showTrash(){
       '<p class="small muted">موارد حذف‌شده تا '+faNum(data.retentionDays||30)+' روز اینجا می‌مانند و بعد برای همیشه پاک می‌شوند.</p>'+
       (items.length?'<div class="link-list">'+items.map(i=>{
         const d=new Date(i.deletedAt);
-        const when=Number.isNaN(d.getTime())?'':d.toLocaleDateString('fa-IR');
+        const when=Number.isNaN(d.getTime())?'':d.toLocaleDateString('fa-IR-u-ca-persian');
         const sub=[TRASH_KIND_FA[i.kind]||i.kind,i.workspaceName,i.parentTitle?'در کار «'+i.parentTitle+'»':'',when?'حذف: '+when:''].filter(Boolean).join(' · ');
         return '<div class="set-row"><span class="grow"><b>'+esc(i.title)+'</b><br><span class="small muted">'+esc(sub)+'</span></span>'+
           (i.parentDeleted?'<span class="tiny muted">کار والد حذف شده است</span>'

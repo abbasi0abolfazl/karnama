@@ -1319,3 +1319,54 @@ function duplicateOf(task,exceptId=null){
   return S.tasks.find(t=>t.id!==exceptId&&taskSpace(t)===taskSpace(task)&&taskProject(t)===taskProject(task)&&(taskTeamProject(t)?.id||'')===(taskTeamProject(task)?.id||'')&&norm(t.title)===norm(task.title)&&t.date===task.date&&
     normalizedStoredTime(t.time)===normalizedStoredTime(task.time)&&(t.rep||null)===(task.rep||null)&&(Number(t.meta?.followupRound)||1)===(Number(task.meta?.followupRound)||1));
 }
+/* The UI is Jalali; the underlying form value stays YYYY-MM-DD for the
+   existing API, recurrence, reminders, imports and calendar integration. */
+const kDateYearStarts=new Map();
+function kDateYearStart(y){
+  if(kDateYearStarts.has(y))return kDateYearStarts.get(y);
+  const guess=Date.UTC(y+621,2,18);
+  for(let i=0;i<7;i++){
+    const iso=new Date(guess+i*864e5).toISOString().slice(0,10),p=jparts(iso);
+    if(p.y===y&&p.m===1&&p.d===1){kDateYearStarts.set(y,iso);return iso;}
+  }
+  throw new RangeError('Unsupported Persian year');
+}
+function kDateISO(y,m,d){
+  const start=kDateYearStart(y);
+  const days=m<=7?(m-1)*31:186+(m-7)*30;
+  return new Date(Date.parse(start+'T00:00:00Z')+(days+d-1)*864e5).toISOString().slice(0,10);
+}
+function kDateDays(y,m){
+  if(m<=6)return 31;
+  if(m<12)return 30;
+  return Math.round((Date.parse(kDateYearStart(y+1))-Date.parse(kDateYearStart(y)))/864e5)-336;
+}
+const kDateDigits=n=>String(n).replace(/[0-9]/g,i=>'۰۱۲۳۴۵۶۷۸۹'[i]);
+function kDateOptions(count,base,value,label=kDateDigits){
+  return Array.from({length:count},(_,i)=>{const n=base+i;
+    return '<option value="'+n+'"'+(n===value?' selected':'')+'>'+label(n)+'</option>';
+  }).join('');
+}
+function kDatePicker(id,value,name=''){
+  const iso=/^\d{4}-\d{2}-\d{2}$/.test(value||'')&&!Number.isNaN(Date.parse(value))?value:TODAY();
+  const {y,m,d}=jparts(iso);
+  const current=jparts(TODAY()).y, min=Math.min(y,current-10),max=Math.max(y,current+25);
+  const label=id.includes('bf-')?'تاریخ بلوک':id.includes('outbox')?'تاریخ واگذاری':'تاریخ کار';
+  const inputName=name?' name="'+name+'"':'';
+  return '<span class="jalali-pick" role="group" aria-label="'+label+'">'+
+    '<select id="'+id+'-day" data-j="day" aria-label="'+label+'، روز">'+kDateOptions(kDateDays(y,m),1,d)+'</select>'+
+    '<select data-j="month" aria-label="'+label+'، ماه">'+kDateOptions(12,1,m,n=>JM[n-1])+'</select>'+
+    '<select data-j="year" aria-label="'+label+'، سال">'+kDateOptions(max-min+1,min,y)+'</select>'+
+    '<input type="hidden" id="'+id+'"'+inputName+' value="'+iso+'">'+
+    '<small class="jalali-picked" aria-live="polite">'+jdate(iso)+' '+kDateDigits(y)+'</small></span>';
+}
+if(typeof document!=='undefined'&&typeof document.addEventListener==='function')document.addEventListener('change',event=>{
+  if(!event.target?.matches?.('[data-j]'))return;
+  const p=event.target.closest('.jalali-pick');if(!p)return;
+  const y=+p.querySelector('[data-j="year"]').value,m=+p.querySelector('[data-j="month"]').value;
+  const day=p.querySelector('[data-j="day"]'), old=+day.value,max=kDateDays(y,m),d=Math.min(old,max);
+  if(day.options.length!==max)day.innerHTML=kDateOptions(max,1,d);
+  const f=p.querySelector('input[type=hidden]');f.value=kDateISO(y,m,d);
+  p.querySelector('.jalali-picked').textContent=jdate(f.value)+' '+kDateDigits(y)+(old>max?'؛ روز به آخرین روز معتبر ماه تغییر کرد.':'');
+  f.dispatchEvent(new Event('change',{bubbles:true}));
+});

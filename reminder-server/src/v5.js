@@ -617,6 +617,33 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     run('INSERT INTO task_history (id, task_id, actor_id, event, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)',
       randomUUID(), taskId, actorId, event, detail, nowMs());
   }
+  // Scope new detailed history to the task's workspace at the time of
+  // editing. Movement must not disclose former workspace data to its new viewers.
+  function taskEditHistory(task, fields, actorId) {
+    const workspaceId = fields.workspace_id ?? task.workspace_id;
+    if (workspaceId !== task.workspace_id) {
+      history(task.id, actorId, 'edited', JSON.stringify({
+        workspaceId, changes: [{field: 'workspace'}],
+      }));
+      return;
+    }
+    const eligible = ['title','notes','due_date','recurrence','sooner','status','assignment_status','assignee_id','assignee_name','team_id','project_id'];
+    const labelValue = (field, value) => {
+      if (value == null) return null;
+      if (field === 'assignee_id') return userName(value) || null;
+      if (field === 'team_id') return get('SELECT name FROM workspace_teams WHERE id = ? AND workspace_id = ?', value, workspaceId)?.name ?? null;
+      if (field === 'project_id') return get('SELECT name FROM projects WHERE id = ? AND workspace_id = ?', value, workspaceId)?.name ?? null;
+      return value;
+    };
+    const keys = eligible.filter(k => has(fields,k) && fields[k] !== task[k]);
+    // Existing status events remain for compatibility. Add their before/after
+    // values in the aggregate entry, including status-only edits.
+    if (!keys.length) return;
+    const changes = keys.map(field => ({
+      field, before: labelValue(field, task[field]), after: labelValue(field, fields[field]),
+    }));
+    history(task.id, actorId, 'edited', JSON.stringify({workspaceId, changes}));
+  }
   // Status transitions keep the legacy completed/reopened events for
   // done-boundary crossings; moves involving in_progress log a 'status'
   // event whose detail is the new status. History is projected to task
@@ -714,7 +741,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
   // Callers pass only tasks the viewer may see, which is exactly the
   // visibility rule for all three collections (personal = owner-only
   // because only the owner sees the task; shared = workspace members).
-  function taskDetailCollections(taskIds) {
+  function taskDetailCollections(taskIds, viewerId) {
     if (!taskIds.length) return {subtasks: [], reports: [], taskHistory: [], extras: new Map()};
     const ph = taskIds.map(() => '?').join(',');
     const subtaskRows = all(
@@ -730,7 +757,11 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
          SELECT *, ROW_NUMBER() OVER (
            PARTITION BY task_id ORDER BY created_at DESC, id DESC) AS rn
          FROM task_history WHERE task_id IN (${ph})
-       ) WHERE rn <= 200 ORDER BY created_at DESC, id DESC`, ...taskIds);
+           AND (event != 'private_edited' OR actor_id = ?)
+           AND (event != 'edited' OR (CASE WHEN json_valid(detail)
+                THEN json_extract(detail, '$.workspaceId') END) =
+                (SELECT workspace_id FROM tasks WHERE id = task_history.task_id))
+       ) WHERE rn <= 200 ORDER BY created_at DESC, id DESC`, ...taskIds, viewerId);
     const names = userNamesMap([
       ...subtaskRows.map(r => r.created_by),
       ...reportRows.map(r => r.author_id),
@@ -844,6 +875,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       shared: ws.kind === 'shared',
       color: safeColor(ws.color),
       ownerId: ws.owner_user_id,
+      isBase: Boolean(ws.bootstrap_completed),
       members: members.map(m => ({id: m.id, name: m.name, role: m.role, joinedAt: m.joinedAt ?? null})),
       teams,
     };
@@ -890,7 +922,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     const today = tehranToday();
     const viewerTeamIds = myTeamIds(user.id);
     const uNames = userNamesMap(taskRows.flatMap(r => [r.creator_id, r.assignee_id]));
-    const detail = taskDetailCollections(taskRows.map(r => r.id));
+    const detail = taskDetailCollections(taskRows.map(r => r.id), user.id);
     return {
       settings: {},
       user: {id: user.id, name: user.display_name ?? user.displayName ?? userName(user.id)},
@@ -938,7 +970,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     const plan = get('SELECT * FROM private_plans WHERE task_id = ? AND user_id = ?', taskId, userId);
     const projectNames = projectNamesForWorkspaces([row.workspace_id]);
     const uNames = userNamesMap([row.creator_id, row.assignee_id]);
-    const detail = taskDetailCollections([row.id]);
+    const detail = taskDetailCollections([row.id], userId);
     return taskProjection(row, userId, plan, projectNames, myTeamIds(userId), uNames, detail.extras.get(row.id));
   }
 
@@ -1158,7 +1190,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
   }
   // Write the caller's private fields for a task. Only keys present in input
   // are touched; explicit null clears.
-  function writePrivatePlan(op, taskId, input, user, {dueDate = null, syncCtx = null} = {}) {
+  function writePrivatePlan(op, taskId, input, user, {dueDate = null, syncCtx = null, audit = true} = {}) {
     const keys = ['planned', 'plannedDate', 'reminder', 'reminderAt', 'privateNote', 'blockId'];
     if (!keys.some(k => has(input, k) && input[k] !== undefined)) return;
     const existing = get('SELECT * FROM private_plans WHERE task_id = ? AND user_id = ?', taskId, user.id);
@@ -1215,6 +1247,9 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       );
       markChanged(op);
     }
+    const privateFields = {planned_date: planned, reminder_at: reminder, private_note: privateNote, block_id: blockId};
+    const privateChanges = Object.keys(privateFields).filter(k => (existing?.[k] ?? null) !== privateFields[k]);
+    if (audit && privateChanges.length) history(taskId, user.id, 'private_edited', JSON.stringify(privateChanges));
     // Explicit link rows only for blocks the caller owns; a shared block
     // owned by someone else is referenced solely via the private plan, so
     // the caller's planning stays invisible to the block owner.
@@ -2034,6 +2069,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         const taskCtx = canEditSharedPre ? syncCtx : {...syncCtx, suppress: true};
         const fields = normalizeTaskFields(op, entry, ws, user,
           task && !task.deleted_at ? task : null, {syncCtx: taskCtx});
+        const isNewTask = !task;
         if (!task) {
           const now = nowMs();
           const id = serverIdFor(`task:${ws.id}`, clientId);
@@ -2081,6 +2117,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
           };
           const changedShared = updateRow(op, 'tasks', task, applied, {ws});
           if (changedShared) {
+            taskEditHistory(task, applied, user.id);
             if (sourceWs.id !== ws.id) markChanged(op, sourceWs);
             if (applied.status && applied.status !== task.status) {
               statusHistory(task.id, user.id, task.status, applied.status);
@@ -2101,7 +2138,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         if (clientId) taskIdByClientRef.set(clientId, task.id);
         taskIdByClientRef.set(task.id, task.id);
         if (has(entry, 'blockId') && entry.blockId !== undefined) explicitBlockTaskIds.add(task.id);
-        writePrivatePlan(op, task.id, entry, user, {dueDate: fields.due_date, syncCtx});
+        writePrivatePlan(op, task.id, entry, user, {dueDate: fields.due_date, syncCtx, audit: !isNewTask});
       }
 
       // Subtasks + progress reports (task detail). Both inherit the
@@ -2478,7 +2515,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       history(id, user.id, 'created');
       if (onAssignment) onAssignment(id, user.id);
       markChanged(op, ws);
-      writePrivatePlan(op, id, body, user, {dueDate: fields.due_date});
+      writePrivatePlan(op, id, body, user, {dueDate: fields.due_date, audit: false});
       finishOp(op);
       const data = {task: singleTaskProjection(id, user.id), version: syncVersion(user.id)};
       if (opKey) {
@@ -2548,6 +2585,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         onAssignment(task.id, user.id);
       }
       if (changed) {
+        taskEditHistory(task, fields, user.id);
         if (targetWs.id !== ws.id) markChanged(op, ws);
         if (fields.status && fields.status !== task.status) {
           statusHistory(task.id, user.id, task.status, fields.status);
@@ -2587,7 +2625,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     const rows = visibleTaskRows(user.id);
     const viewerTeamIds = myTeamIds(user.id);
     const uNames = userNamesMap(rows.flatMap(r => [r.creator_id, r.assignee_id]));
-    const detail = taskDetailCollections(rows.map(r => r.id));
+    const detail = taskDetailCollections(rows.map(r => r.id), user.id);
     const tasks = rows
       .map(row => taskProjection(row, user.id, plans.get(row.id), projectNames, viewerTeamIds, uNames, detail.extras.get(row.id)))
       .filter(task => {
@@ -2626,6 +2664,45 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       return {status: 201, data: {workspace: workspaceProjection(ws, user.id), version: syncVersion(user.id)}};
     });
   }
+  function workspaceBlockers(ws, actorId) {
+    const checks = [
+      ['tasks', "SELECT 1 FROM tasks WHERE workspace_id = ? AND deleted_at IS NULL LIMIT 1"],
+      ['blocks', "SELECT 1 FROM time_blocks WHERE workspace_id = ? AND deleted_at IS NULL LIMIT 1"],
+      ['projects', "SELECT 1 FROM projects WHERE workspace_id = ? AND deleted_at IS NULL LIMIT 1"],
+      ['teams', "SELECT 1 FROM workspace_teams WHERE workspace_id = ? AND deleted_at IS NULL LIMIT 1"],
+    ];
+    const blockers = checks.filter(([, sql]) => get(sql, ws.id)).map(([key]) => key);
+    if (get("SELECT 1 FROM workspace_memberships WHERE workspace_id = ? AND status = 'active' AND user_id != ? LIMIT 1", ws.id, actorId)) blockers.push('members');
+    return blockers;
+  }
+  function workspaceForManagement(user, id) {
+    const ws = workspaceById(id);
+    if (!ws || !canAccess(ws, user.id)) throw forbidden('unauthorized_workspace');
+    if (!isWsOwner(ws, user.id)) throw forbidden('owner_required');
+    return ws;
+  }
+  function workspaceManagement(user, id) {
+    const ws = workspaceForManagement(user,id);
+    const protectedReason = ws.kind === 'personal' ? 'personal' : ws.bootstrap_completed ? 'base' : null;
+    return {protectedReason, blockers: protectedReason ? [] : workspaceBlockers(ws,user.id)};
+  }
+  function patchWorkspace(user, id, body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_workspace');
+    return tx(() => {
+      let ws = workspaceForManagement(user,id);
+      if (ws.kind === 'personal') throw bad('invalid_workspace');
+      const name = has(body,'name') ? cleanName(body.name,'invalid_workspace_name') : ws.name;
+      const color = has(body,'color') ? cleanColor(body.color) : ws.color;
+      const op = newOp(user.id);
+      if (name !== ws.name || color !== ws.color) {
+        run('UPDATE workspaces SET name = ?, color = ? WHERE id = ?', name, color, ws.id);
+        ws = workspaceById(ws.id);
+        markChanged(op,ws);
+      }
+      finishOp(op);
+      return {workspace: workspaceProjection(ws,user.id), version: syncVersion(user.id)};
+    });
+  }
   function deleteWorkspace(user, workspaceId) {
     return tx(() => {
       const ws = workspaceById(workspaceId);
@@ -2633,19 +2710,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       if (ws.kind === 'personal') throw bad('personal_workspace_cannot_be_deleted');
       if (ws.bootstrap_completed) throw new HttpError(409, 'bootstrap_workspace_cannot_be_deleted');
       if (!isWsOwner(ws, user.id)) throw forbidden('owner_required');
-      const counts = [
-        ['tasks', "SELECT COUNT(*) AS n FROM tasks WHERE workspace_id = ? AND deleted_at IS NULL"],
-        ['blocks', "SELECT COUNT(*) AS n FROM time_blocks WHERE workspace_id = ? AND deleted_at IS NULL"],
-        ['projects', "SELECT COUNT(*) AS n FROM projects WHERE workspace_id = ? AND deleted_at IS NULL"],
-        ['teams', "SELECT COUNT(*) AS n FROM workspace_teams WHERE workspace_id = ? AND deleted_at IS NULL"],
-      ].map(([k, sql]) => [k, get(sql, ws.id).n]);
-      const others = get(
-        "SELECT COUNT(*) AS n FROM workspace_memberships WHERE workspace_id = ? AND status = 'active' AND user_id != ?",
-        ws.id, user.id,
-      ).n;
-      if (others > 0 || counts.some(([, n]) => n > 0)) {
-        throw new HttpError(409, 'workspace_not_empty');
-      }
+      if (workspaceBlockers(ws, user.id).length) throw new HttpError(409, 'workspace_not_empty');
       run('DELETE FROM workspace_invitations WHERE workspace_id = ?', ws.id);
       run('DELETE FROM workspace_memberships WHERE workspace_id = ?', ws.id);
       if (isDeletedWorkspace(ws.id) || tombstoneTable) {
@@ -3255,7 +3320,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         if (method === 'GET') {
           ensurePersonalIfNeeded(user.id);
           const task = loadVisibleTask(rest[1], user);
-          const detail = taskDetailCollections([task.id]);
+          const detail = taskDetailCollections([task.id], user.id);
           reply(200, {
             task: singleTaskProjection(task.id, user.id),
             subtasks: detail.subtasks,
@@ -3280,6 +3345,8 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         return true;
       }
       if (rest[0] === 'workspaces' && rest.length === 2) {
+        if (method === 'GET') { reply(200,workspaceManagement(user,rest[1])); return true; }
+        if (method === 'PATCH') { reply(200,patchWorkspace(user,rest[1],await readJsonBody(request,ctx))); return true; }
         if (method !== 'DELETE') { reply(405, {error: 'method_not_allowed'}); return true; }
         reply(200, deleteWorkspace(user, rest[1]));
         return true;

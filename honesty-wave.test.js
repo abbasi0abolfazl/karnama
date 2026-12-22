@@ -32,7 +32,8 @@ test('honesty: project/team/workspace buttons reflect authz', () => {
   assert.match(source, /function canManageProjectUI\(p\)/);
   assert.match(source, /function canManageTeamUI\(w,team\)/);
   assert.match(source, /canManageProjectUI\(p\)\?'<div class="proj-actions">/);
-  assert.match(source, /isWsOwnerUI\(room\)\?'<div class="room-bar">/);
+  assert.match(source, /const owned=room.shared&&isWsOwnerUI\(room\)/);
+  assert.match(source, /ui.roomDetail==='members'.{0,40}owned\?'<div class="room-bar">/);
   assert.match(source, /candidates\.length&&canManageTeamUI\(room,team\)/);
 });
 
@@ -104,5 +105,5 @@ test('owner settings: backup indicator + recovery issue wiring', () => {
   assert.match(source, /api\('\/site\/backup-status'\)/);
   assert.match(source, /data-action="site-user-recovery"/);
   assert.match(source, /کد بازیابی: '.*hasRecoveryCode/);
-  assert.match(sw, /karnama-v134-private/);
+  assert.match(sw, /karnama-v135-workspaces-jalali/);
 });
