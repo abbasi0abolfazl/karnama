@@ -10,6 +10,12 @@ This **opt-in pilot** is separate from the production PWA. It does not change th
 - Persian dictation is still the existing browser Web Speech API with `fa-IR`. No additional AI API, STT service or paid service is introduced. A browser/OS speech service and network/locale support may be required. Browser audio permission and actual spoken results require a real microphone test.
 - The pilot preserves the page's current web UI. No feature removal or independent web bundle.
 
+## 0.1.1 startup repair (Android 13 crash)
+
+The 0.1.0 APK crashed with `IllegalArgumentException: Component class R.q does not exist` at `setComponentEnabledSetting`. The actual old APK DEX identifies R.q as the helper component handling `SITE_SETTINGS_SHORTCUT`; its manifest did not declare that component. [Android Browser Helper 2.8.0 source](https://github.com/GoogleChrome/android-browser-helper/blob/android-browser-helper-2.8.0/androidbrowserhelper/src/main/java/com/google/androidbrowserhelper/trusted/ManageDataLauncherActivity.java) toggles it unconditionally during launch, even if the pilot does not want the shortcut. Register the component disabled/non-exported, with no intent filter or manage-space entry. After helper startup, remove the dynamic shortcut and disable the component again. Disable minification for this small diagnostic pilot to preserve readable traces; that alone would not fix the missing declaration. No trust/security checks are bypassed.
+
+This rebuild is not a production PWA update. Android 13 device acceptance: install the signed APK, resolve the launcher with PackageManager, cold launch three times, verify visible browser content and no new crash, then confirm the existing PWA still opens. Fullscreen TWA requires the actual signer association; Custom Tab fallback is not full TWA. Do not clear Chrome/PWA data, sign out, or alter web notification settings. A signer change requires uninstalling only the old pilot or using the original signing key. Never uninstall the PWA.
+
 ## Source and build
 
 Generated from Bubblewrap **1.28.1**, from the pinned release branch commit `7688d4b8f5c1d582f9ecb02403694d4e03c7b9d5`, using the existing manifest and icons. Then hardened launcher-only intent handling, Custom Tabs fallback, no notification delegation and no app backup. Android Browser Helper 2.8.0; AGP 8.9.1, Gradle 8.11.1 wrapper checksum pinned, compile/target SDK 36, minimum SDK 24. No telemetry or native speech SDK was added.

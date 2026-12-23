@@ -104,6 +104,14 @@
 
         <activity android:name="com.google.androidbrowserhelper.trusted.FocusActivity" />
 
+        <!-- ABH 2.8.0 toggles this component unconditionally during launch.
+             Register it privately, without a manage-space entry or intent filter.
+             LauncherActivity disables it again and removes the shortcut. -->
+        <activity
+            android:name="com.google.androidbrowserhelper.trusted.ManageDataLauncherActivity"
+            android:enabled="false"
+            android:exported="false" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="@string/providerAuthority"

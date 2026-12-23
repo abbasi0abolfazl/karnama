@@ -25,6 +25,8 @@ fi
 "$sdk_tools/apksigner" verify --verbose --print-certs out/karnama-twa-pilot.apk > out/signature.txt
 "$sdk_tools/zipalign" -c -P 16 4 out/karnama-twa-pilot.apk
 "$sdk_tools/aapt" dump badging out/karnama-twa-pilot.apk > out/badging.txt
+"$sdk_tools/aapt" dump xmltree out/karnama-twa-pilot.apk AndroidManifest.xml > out/manifest-inspection.txt
+python3 verify-apk-manifest.py out/manifest-inspection.txt
 python3 generate-assetlinks.py out/signature.txt out/badging.txt out/assetlinks.json
 (cd out && sha256sum karnama-twa-pilot.apk assetlinks.json > SHA256SUMS)
 echo "APK and matching association: out/ (no server action performed)"

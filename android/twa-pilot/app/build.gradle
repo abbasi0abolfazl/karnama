@@ -56,8 +56,8 @@ android {
         applicationId "com.abolfazlabbasi.karnama.pilot"
         minSdkVersion 24
         targetSdkVersion 36
-        versionCode 1
-        versionName "0.1.0-pilot"
+        versionCode 2
+        versionName "0.1.1-pilot"
 
         // The name for the application
         resValue "string", "appName", twaManifest.name
@@ -151,7 +151,8 @@ android {
     }
     buildTypes {
         release {
-            minifyEnabled true
+            // Keep component names readable during real-device pilot diagnostics.
+            minifyEnabled false
         }
     }
     compileOptions {
