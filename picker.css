@@ -22,3 +22,34 @@
 @media(max-width:700px){.kp-dialog{width:100%;max-width:none;margin:0;inset:auto 0 0;max-height:94dvh;border-radius:22px 22px 0 0;border-bottom:0}.kp-scroll{padding:12px 12px 8px}.kp-actions{padding-bottom:calc(12px + env(safe-area-inset-bottom,0px))}.kp-head{padding:12px 16px 10px}.kp-cal td{height:46px}.kp-summary{font-size:21px}.kp-time-row{gap:8px}}
 @media(max-width:390px){.kp-time-row{grid-template-columns:1fr}}
 @media(max-width:350px){.kp-scroll{padding-inline:5px}.kp-quick{gap:4px}.kp-dialog .kp-chip{padding-inline:8px}.kp-head,.kp-actions{padding-inline:12px}.kp-actions{gap:3px}.kp-dialog .kp-btn{padding-inline:9px}.kp-dialog .kp-primary{min-width:100px}.kp-month-head{gap:2px}.kp-day::before{width:38px;height:38px}}
+
+/* Approved compact date card. Keep non-date modal layout untouched. */
+.kp-dialog.kp-date-dialog{position:fixed;inset:0;margin:auto;width:min(348px,calc(100vw - 6px));max-width:348px;max-height:calc(100dvh - 12px);border:1px solid var(--kp-line);border-radius:16px}
+.kp-date-dialog .kp-head{padding:4px 8px}
+.kp-date-dialog .kp-head-row{display:grid;grid-template-columns:minmax(0,1fr) auto 44px;gap:2px;align-items:center}
+.kp-date-dialog .kp-title-group{min-width:0}
+.kp-date-dialog .kp-head h2{color:var(--kp-muted);font-size:11px;font-weight:500;line-height:1.4;margin:0;padding:0}
+.kp-date-dialog .kp-summary{font-size:15px;line-height:1.45;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kp-date-dialog .kp-sub{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);margin:0}
+.kp-date-dialog .kp-manual-link{min-width:44px;min-height:44px;margin:0;padding:0 4px;font-size:12px;white-space:nowrap}
+.kp-date-dialog .kp-scroll{padding:2px 8px 0}
+.kp-date-dialog .kp-month-head{gap:0;padding:0}
+.kp-date-dialog .kp-nav svg{width:17px;height:17px}
+.kp-date-dialog .kp-jump{gap:1px}
+.kp-date-dialog .kp-jump select{font-size:14px;max-width:64%;padding:4px}
+.kp-date-dialog .kp-cal th{height:20px;font-size:11px;padding:0;line-height:1.2}
+.kp-date-dialog .kp-cal td{height:44px}
+.kp-date-dialog .kp-day{min-height:44px;height:44px;font-size:14px}
+.kp-date-dialog .kp-day::before{width:32px;height:32px}
+.kp-date-dialog .kp-day.kp-today[aria-pressed=true]::after{bottom:8px}
+.kp-date-dialog .kp-quick{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0;margin:1px 0 0;border-top:1px solid var(--kp-line)}
+.kp-date-dialog .kp-quick.kp-quick-six{grid-template-columns:repeat(3,minmax(0,1fr))}
+.kp-date-dialog .kp-quick.kp-quick-one{grid-template-columns:1fr}
+.kp-date-dialog .kp-quick .kp-chip{border:0;border-radius:5px;font-size:11px;min-height:44px;padding:0 2px;white-space:normal;line-height:1.25}
+.kp-date-dialog .kp-quick .kp-chip[aria-pressed=true]{color:var(--kp-accent);font-weight:750}
+.kp-date-dialog .kp-actions{padding:4px 8px;gap:2px}
+.kp-date-dialog .kp-btn{min-height:44px;font-size:12px;padding:5px 8px;border-radius:8px}
+.kp-date-dialog .kp-primary{flex:1;min-width:0;margin-inline-start:4px}
+.kp-date-dialog .kp-manual{padding:10px 4px 12px}
+.kp-date-dialog .kp-manual label{grid-column:1/-1;color:var(--kp-muted);font-size:12px}
+@media(max-width:350px){.kp-dialog.kp-date-dialog{width:calc(100vw - 4px);border-radius:13px}.kp-date-dialog .kp-scroll{padding-inline:2px}.kp-date-dialog .kp-head{padding-inline:5px}.kp-date-dialog .kp-summary{font-size:13px}.kp-date-dialog .kp-manual-link{font-size:11px;padding-inline:3px}}

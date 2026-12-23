@@ -1,5 +1,7 @@
 # Unified Persian date and time picker
 
+> Historical release record. The later owner-approved [compact task composer](compact-task-composer.md) supersedes the layout and cache version described below; the data/validation contract remains.
+
 Approved interaction sample: the Calendar Prototype reviewed by the owner on ۲ دی ۱۴۰۵ (2026-12-23). Baseline `7688d4b8f5c1d582f9ecb02403694d4e03c7b9d5`.
 
 ## Why

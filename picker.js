@@ -6,11 +6,14 @@ const q=(root,sel)=>root.querySelector(sel);
 const digits=v=>String(v).replace(/[۰-۹]/g,c=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(c)).replace(/[٠-٩]/g,c=>'٠١٢٣٤٥٦٧٨٩'.indexOf(c));
 const icon=(key)=>'<svg viewBox="0 0 24 24" aria-hidden="true">'+({x:'<path d="m6 6 12 12M18 6 6 18"/>',prev:'<path d="m9 6 6 6-6 6"/>',next:'<path d="m15 6-6 6 6 6"/>',cal:'<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18"/>'}[key]||'')+'</svg>';
 let active=null;
-function create(title,body,footer,trigger,onCommit){
+function create(title,body,footer,trigger,onCommit,kind){
   if(active?.open)active.close();
-  const dialog=document.createElement('dialog');dialog.className='kp-dialog';dialog.id='karnama-picker';
+  const dialog=document.createElement('dialog');dialog.className='kp-dialog'+(kind==='date'?' kp-date-dialog':'');dialog.id='karnama-picker';
   dialog.setAttribute('aria-labelledby','kp-title');dialog.dir='rtl';dialog.lang='fa';
-  dialog.innerHTML='<header class="kp-head"><div class="kp-head-row"><h2 id="kp-title">'+esc(title)+'</h2><button type="button" class="kp-close" aria-label="بستن">'+icon('x')+'</button></div><div class="kp-summary" aria-live="polite"></div><p class="kp-sub"></p></header><div class="kp-scroll">'+body+'</div><footer class="kp-actions"><button type="button" class="kp-btn kp-ghost" data-kp-cancel>انصراف</button>'+footer+'</footer>';
+  const selection='<h2 id="kp-title">'+esc(title)+'</h2><div class="kp-summary" aria-live="polite"></div><p class="kp-sub"></p>';
+  const close='<button type="button" class="kp-close" aria-label="بستن">'+icon('x')+'</button>';
+  const header=kind==='date'?'<div class="kp-head-row"><div class="kp-title-group">'+selection+'</div><button type="button" class="kp-manual-link" aria-expanded="false">ورود دستی</button>'+close+'</div>':'<div class="kp-head-row"><h2 id="kp-title">'+esc(title)+'</h2>'+close+'</div><div class="kp-summary" aria-live="polite"></div><p class="kp-sub"></p>';
+  dialog.innerHTML='<header class="kp-head">'+header+'</header><div class="kp-scroll">'+body+'</div><footer class="kp-actions"><button type="button" class="kp-btn kp-ghost" data-kp-cancel>انصراف</button>'+footer+'</footer>';
   document.body.append(dialog);active=dialog;
   let committed=false;
   function finish(value,confirm){
@@ -42,21 +45,21 @@ function openDate(options){
     [[today,'امروز'],[addDays(today,1),'فردا'],...(options.quick==='plan'?[[addDays(today,2),'پس‌فردا'],[addDays(today,7),'هفتهٔ بعد']]:[]),[addDays(weekStart(today),6),'آخر این هفته'],[addDays(weekStart(today),7),'شنبه آینده']];
   const headings=['ش','ی','د','س','چ','پ','ج'].map((s,i)=>'<th scope="col" abbr="'+WD[i]+'">'+s+'</th>').join('');
   const {dialog,finish}=create(options.title||'انتخاب تاریخ',
-    '<div class="kp-quick"></div><div class="kp-month-head"><button type="button" class="kp-nav" data-kp-month="-1" aria-label="ماه قبل">'+icon('prev')+'</button><div class="kp-jump"><select id="kp-month" aria-label="ماه">'+JM.map((n,i)=>'<option value="'+(i+1)+'">'+n+'</option>').join('')+'</select><select id="kp-year" aria-label="سال">'+kDateOptions(maxY-minY+1,minY,y)+'</select></div><button type="button" class="kp-nav" data-kp-month="1" aria-label="ماه بعد">'+icon('next')+'</button></div>'+
+    '<div class="kp-calendar-view"><div class="kp-month-head"><button type="button" class="kp-nav" data-kp-month="-1" aria-label="ماه قبل">'+icon('prev')+'</button><div class="kp-jump"><select id="kp-month" aria-label="ماه">'+JM.map((n,i)=>'<option value="'+(i+1)+'">'+n+'</option>').join('')+'</select><select id="kp-year" aria-label="سال">'+kDateOptions(maxY-minY+1,minY,y)+'</select></div><button type="button" class="kp-nav" data-kp-month="1" aria-label="ماه بعد">'+icon('next')+'</button></div>'+
     '<table class="kp-cal" aria-label="تقویم شمسی"><thead><tr>'+headings+'</tr></thead><tbody></tbody></table>'+
-    '<div class="kp-legend"><span><i class="kp-today-mark"></i>امروز</span><span><i class="kp-selected-mark"></i>انتخاب شما</span></div><button type="button" class="kp-manual-link">وارد کردن تاریخ با صفحه‌کلید</button><div class="kp-manual" hidden><input id="kp-manual-date" dir="ltr" inputmode="numeric" type="text" placeholder="۱۴۰۵/۱۰/۰۲" aria-label="تاریخ شمسی به شکل سال ماه روز"><button type="button" class="kp-btn kp-secondary" data-kp-manual>بررسی</button><div class="kp-error" aria-live="polite"></div></div>',
-    (clear?'<button type="button" class="kp-btn kp-ghost" data-kp-clear>'+esc(empty)+'</button>':'')+'<button type="button" class="kp-btn kp-primary" data-kp-confirm>تأیید تاریخ</button>',options.trigger,options.onCommit);
+    '<div class="kp-quick"></div></div><div class="kp-manual" hidden><label for="kp-manual-date">تاریخ شمسی را وارد کنید</label><input id="kp-manual-date" dir="ltr" inputmode="numeric" type="text" placeholder="۱۴۰۵/۱۰/۰۲" aria-label="تاریخ شمسی به شکل سال ماه روز"><button type="button" class="kp-btn kp-secondary" data-kp-manual>بررسی</button><div class="kp-error" aria-live="polite"></div></div>',
+    (clear?'<button type="button" class="kp-btn kp-ghost" data-kp-clear>'+esc(empty)+'</button>':'')+'<button type="button" class="kp-btn kp-primary" data-kp-confirm>تأیید تاریخ</button>',options.trigger,options.onCommit,'date');
   const el=s=>q(dialog,s);
   function setView(v){const p=jparts(v);y=p.y;m=p.m;focusDate=v;}
   function select(v,move=true){if(v&&!allowed(v)||!v&&!clear)return;draft=v;if(v&&move)setView(v);draw();}
   function focus(v){const b=el('[data-kp-date="'+v+'"]');if(b&&!b.disabled)b.focus({preventScroll:true});else el('#kp-month').focus();}
   function draw(){
-    el('.kp-summary').textContent=draft?full(draft):empty;
+    const p=draft?jparts(draft):null;el('.kp-summary').textContent=p?fa(p.d)+' '+JM[p.m-1]+' '+fa(p.y):empty;
     el('.kp-sub').textContent=draft===today?'امروز':draft===addDays(today,-1)?'دیروز':draft===addDays(today,1)?'فردا':draft?'تاریخ انتخاب‌شده':'بدون تاریخ مشخص';
     el('#kp-month').value=m;el('#kp-year').value=y;
     el('[data-kp-month="-1"]').disabled=y===minY&&m===1;el('[data-kp-month="1"]').disabled=y===maxY&&m===12;
     el('.kp-quick').innerHTML=quick.map(([v,label])=>'<button type="button" class="kp-chip" data-kp-quick="'+(v||'')+'" aria-pressed="'+(draft===v)+'"'+(v&&!allowed(v)?' disabled':'')+'>'+label+'</button>').join('');
-    el('.kp-quick').hidden=quick.length===0;
+    el('.kp-quick').hidden=quick.length===0;el('.kp-quick').classList.toggle('kp-quick-six',quick.length>4);el('.kp-quick').classList.toggle('kp-quick-one',quick.length===1);
     const first=kDateISO(y,m,1),gridStart=addDays(first,-wdIndex(first)),rows=Math.ceil((wdIndex(first)+kDateDays(y,m))/7);
     if(focusDate<gridStart||focusDate>addDays(gridStart,rows*7-1))focusDate=first;
     if(!allowed(focusDate)){
@@ -84,13 +87,14 @@ function openDate(options){
   el('.kp-quick').addEventListener('click',e=>{const b=e.target.closest('[data-kp-quick]');if(!b||b.disabled)return;const v=b.dataset.kpQuick||null;select(v);if(v)focus(v);else el('[data-kp-confirm]').focus()});
   if(clear)el('[data-kp-clear]').onclick=()=>{select(null,false);el('[data-kp-confirm]').focus()};
   el('[data-kp-confirm]').onclick=()=>{if(draft?allowed(draft):clear)finish(draft,true)};
-  el('.kp-manual-link').onclick=()=>{const box=el('.kp-manual');box.hidden=!box.hidden;if(!box.hidden){if(draft){const p=jparts(draft);el('#kp-manual-date').value=fa(p.y+'/'+String(p.m).padStart(2,'0')+'/'+String(p.d).padStart(2,'0'))}el('#kp-manual-date').focus();box.scrollIntoView({block:'nearest'})}};
+  function manualMode(on){el('.kp-manual').hidden=!on;el('.kp-calendar-view').hidden=on;const button=el('.kp-manual-link');button.textContent=on?'نمای تقویم':'ورود دستی';button.setAttribute('aria-expanded',String(on));}
+  el('.kp-manual-link').onclick=()=>{const on=el('.kp-manual').hidden;manualMode(on);if(on){if(draft){const p=jparts(draft);el('#kp-manual-date').value=fa(p.y+'/'+String(p.m).padStart(2,'0')+'/'+String(p.d).padStart(2,'0'))}el('#kp-manual-date').focus()}else focus(focusDate)};
   function manual(){const raw=digits(el('#kp-manual-date').value.trim()),v=raw.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/)||raw.match(/^(\d{4})(\d{2})(\d{2})$/);const err=el('.kp-error');
     if(!v){err.textContent='تاریخ را به صورت سال/ماه/روز یا هشت رقم وارد کنید.';return}
     const yr=+v[1],mo=+v[2],day=+v[3];
     if(yr<minY||yr>maxY||mo<1||mo>12||day<1||day>kDateDays(yr,mo)){err.textContent='این تاریخ شمسی معتبر نیست.';return}
     const selected=kDateISO(yr,mo,day);if(!allowed(selected)){err.textContent='این تاریخ در بازهٔ مجاز نیست.';return}
-    err.textContent='';select(selected);el('.kp-manual').hidden=true;focus(selected);
+    err.textContent='';select(selected);manualMode(false);focus(selected);
   }
   el('[data-kp-manual]').onclick=manual;el('#kp-manual-date').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();manual()}};
   draw();focus(focusDate);

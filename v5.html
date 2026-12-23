@@ -795,6 +795,48 @@ kbd{font-family:ui-monospace,Consolas,monospace;background:var(--surface2);borde
 .toast-zone{pointer-events:none}.toast-zone .toast{pointer-events:none}.toast-zone .toast button{pointer-events:auto}
 #dialogWrap.open~.toast-zone button{pointer-events:none}
 @media(max-width:420px){.bottomnav button{min-width:44px;font-size:11px}.bottomnav .badge{inset-inline-end:0}}
+
+/* Reference-aligned task composer: only this dialog, no navigation changes. */
+.tf-sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;margin:0;padding:0}
+.dialog.task-dialog{width:min(525px,100%);padding:10px 13px 10px;max-height:calc(100dvh - 12px);margin-inline:auto}
+.dialog.task-dialog h2{font-size:16px;min-height:32px;line-height:1.45;margin:0 0 4px;padding-block:4px}
+.task-dialog .close-x{top:3px;inset-inline-end:10px;min-width:44px;min-height:44px}
+.task-dialog .sheet-title{min-height:44px;height:44px;font-size:14px;padding:6px 11px}
+.task-dialog .tf-tools{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.task-dialog .note-toggle,.task-dialog .sheet-more>summary{min-height:44px;padding:4px 2px;font-size:13px}
+.task-dialog .sheet-more{margin:0;min-width:0}
+.task-dialog .sheet-more[open]{flex:1 1 100%}
+.task-dialog .sheet-more[open] .more-body{padding:4px 0 9px}
+.task-dialog .time-panel{margin:0;padding:8px 10px 7px;border-radius:15px}
+.task-dialog .time-panel>h3{display:flex;align-items:center;justify-content:space-between;gap:4px;font-size:14px;font-weight:650;line-height:1.4;margin:0 0 5px}
+.task-dialog .time-panel>h3 small{font-size:10px;font-weight:400;color:var(--faint)}
+.tf-schedule-grid{display:grid;grid-template-columns:minmax(0,1.13fr) minmax(0,1fr);gap:8px;align-items:start}
+.task-dialog .sel-stack{gap:4px}
+.task-dialog .sel-row{min-height:44px;height:44px;gap:6px;padding:0 9px;font-size:13px;font-weight:500;border-radius:10px;min-width:0}
+.task-dialog .sel-row .sel-chev{display:none}
+.task-dialog .sel-row svg{width:18px;height:18px}
+.tf-clock{min-width:0}
+.tf-clock-grid{direction:ltr;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.tf-time-unit{display:grid;grid-template-rows:18px 44px 44px 44px;align-items:center;min-width:0;border:1px solid var(--border2);background:var(--surface2);border-radius:11px;padding:2px;overflow:hidden;text-align:center}
+.tf-time-unit label{color:var(--muted);font-size:10.5px;line-height:1.2}
+.tf-time-unit button{padding:0;display:grid;place-items:center;min-width:44px;min-height:44px;width:100%;height:44px;border-radius:7px}
+.tf-time-unit button:hover:not(:disabled){background:var(--surface3,var(--border))}
+.tf-time-unit button svg{width:19px;height:19px}
+.task-dialog .tf-time-unit input{width:100%;min-width:0;min-height:44px;height:44px;text-align:center;padding:0;border:0;background:transparent;font-size:20px;font-weight:650;color:var(--text);direction:ltr}
+.tf-time-unit input[aria-invalid=true]{color:var(--danger)}
+.tf-clock-actions{display:flex;align-items:center;justify-content:space-between;gap:2px}
+.task-dialog .tf-clock-actions button,.task-dialog .tf-clock-actions select{font-size:11px;min-height:44px;height:44px;min-width:44px;white-space:nowrap;padding:0 2px;background:transparent;border:0}
+.tf-no-time{color:var(--lime)}
+.task-dialog .tf-clock-actions select{width:56px;max-width:47%;color:var(--muted)}
+.tf-picker-area .picker:not([hidden]){margin-top:5px}.task-dialog .picker .opt{min-height:44px}
+.task-dialog #tf-clock-error{color:var(--danger);font-size:12px;margin:3px 0}
+.task-dialog #tf-target-confirm{margin:4px 0 0;font-size:11px;line-height:1.4}
+.task-dialog .sheet-footer{margin:7px 0 0;gap:8px}
+.task-dialog .sheet-footer .btn{min-height:48px;font-size:14px;border-radius:10px}
+.task-dialog .sheet-footer .primary:disabled{background:var(--surface2);color:var(--muted);opacity:1}
+.task-dialog .voice-privacy{margin:4px 0 0;font-size:10.5px;line-height:1.4;text-align:center}
+@media(max-width:700px){.dialog.task-dialog{padding:9px 13px calc(7px + max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px)));max-height:calc(100dvh - 6px);border-radius:18px 18px 0 0}}
+@media(max-width:380px){.dialog.task-dialog{padding-inline:9px}.task-dialog .time-panel{padding-inline:6px}.tf-schedule-grid{grid-template-columns:minmax(0,1.02fr) minmax(0,1fr);gap:5px}.tf-clock-grid{gap:4px}.tf-time-unit{padding-inline:0}.task-dialog .sel-row{padding-inline:6px;gap:4px;font-size:12px}.task-dialog .tf-clock-actions button,.task-dialog .tf-clock-actions select{font-size:10px}.task-dialog .sheet-title{font-size:13px}.task-dialog .voice-privacy{font-size:10px}}
 </style>
 </head>
 <body>

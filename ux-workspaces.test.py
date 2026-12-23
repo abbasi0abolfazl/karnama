@@ -111,6 +111,8 @@ try:
         dlg.locator('[type=submit]').click()
         expect(main.locator('h1')).to_have_text('فضای محصول')
         main.locator('[data-action=room-detail][data-id=overview]').click()
+        # Let completed workspace notifications expire before capturing the form.
+        page.wait_for_function("!document.querySelector('#toastZone .toast')")
         main.locator('[data-action=new-task-room]').first.click()
         expect(dlg.locator('#tf-target-confirm')).to_contain_text('فضای محصول')
         for key in ['Tab']*20+['Shift+Tab']*20:
@@ -119,20 +121,25 @@ try:
         picker=page.locator('#karnama-picker')
         initial=dlg.locator('#tf-quickdate').input_value()
         tomorrow=page.evaluate('addDays(TODAY(),1)')
-        for width in [320,390,768,1440]:
-            page.set_viewport_size({'width':width,'height':850})
-            if width==390 and os.getenv('KARNAMA_SCREENSHOT_DIR'):
-                page.screenshot(path=os.path.join(os.environ['KARNAMA_SCREENSHOT_DIR'],'actual-task-form-390.png'))
+        for width,height in [(320,568),(390,640),(525,552),(768,850),(1440,850)]:
+            page.set_viewport_size({'width':width,'height':height})
+            page.mouse.move(0,0)
+            assert dlg.evaluate('e=>e.scrollHeight<=e.clientHeight+1 && e.scrollWidth<=e.clientWidth+1'), (width,height,dlg.evaluate('e=>[e.scrollHeight,e.clientHeight,e.scrollWidth,e.clientWidth]'))
+            if width in (320,390,525) and os.getenv('KARNAMA_SCREENSHOT_DIR'):
+                page.screenshot(path=os.path.join(os.environ['KARNAMA_SCREENSHOT_DIR'],f'actual-task-form-{width}.png'))
             dlg.locator('[data-action=tf-date-open]').click()
             expect(picker).to_be_visible()
-            if width==390 and os.getenv('KARNAMA_SCREENSHOT_DIR'):
-                page.screenshot(path=os.path.join(os.environ['KARNAMA_SCREENSHOT_DIR'],'actual-date-picker-390.png'))
+            page.mouse.move(0,0)
+            if width in (320,390,525) and os.getenv('KARNAMA_SCREENSHOT_DIR'):
+                page.screenshot(path=os.path.join(os.environ['KARNAMA_SCREENSHOT_DIR'],f'actual-date-picker-{width}.png'))
             assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
             assert picker.evaluate('el=>el.scrollWidth<=el.clientWidth')
             assert picker.locator('[data-kp-date]').count()>=28
+            for month in range(1,13):
+                picker.locator('#kp-month').select_option(str(month))
+                assert picker.locator('.kp-scroll').evaluate('e=>e.scrollHeight<=e.clientHeight+1'),(width,height,month)
             picker.locator('[data-kp-quick="'+tomorrow+'"]').first.click()
             expect(picker.locator('[data-kp-date="'+tomorrow+'"]')).to_have_attribute('aria-pressed','true')
-            # Child Escape must cancel without dismissing the task form.
             page.keyboard.press('Escape')
             expect(picker).to_be_hidden()
             expect(dlg.locator('#taskForm')).to_be_visible()
@@ -142,19 +149,59 @@ try:
         picker.locator('[data-kp-confirm]').click()
         expect(dlg.locator('#tf-quickdate')).to_have_value(tomorrow)
         expect(dlg.locator('#tf-date-val')).to_contain_text('فردا')
-        dlg.locator('[data-action=tf-time-open]').click()
-        picker.locator('#kp-hour').fill('۲۴')
-        picker.locator('[data-kp-confirm]').click()
-        expect(picker.locator('.kp-error')).to_contain_text('۲۳')
-        picker.locator('#kp-hour').fill('۱۴')
-        picker.locator('#kp-minute').fill('۳۷')
-        picker.locator('[data-kp-confirm]').click()
-        expect(dlg.locator('#tf-time-val')).to_have_text('۱۴:۳۷')
+        dlg.locator('#tf-hour').fill('۲۴')
+        expect(dlg.locator('#tf-clock-error')).to_contain_text('۲۳')
+        expect(dlg.locator('button[type=submit]')).to_be_disabled()
+        dlg.locator('#tf-hour').fill('۱۴')
+        dlg.locator('#tf-minute').fill('۳۷')
+        dlg.locator('#tf-minute').press('Enter')
+        expect(dlg.locator('#tf-hour')).to_have_value('۱۴')
+        expect(dlg.locator('#tf-minute')).to_have_value('۳۷')
+        expect(dlg.locator('#tf-reminder')).to_have_value('۱۴:۳۷')
+        dlg.locator('[data-action=tf-step][data-part=m][data-dir="5"]').click()
+        expect(dlg.locator('#tf-minute')).to_have_value('۴۲')
+        dlg.locator('#tf-quick-time').select_option('12:00')
+        expect(dlg.locator('#tf-hour')).to_have_value('۱۲')
+        dlg.locator('[data-action=tf-clear-time]').click()
+        expect(dlg.locator('#tf-reminder')).to_have_value('')
+        dlg.locator('#tf-hour').fill('۱۴')
+        dlg.locator('#tf-minute').fill('۳۷')
+        dlg.locator('#tf-minute').press('Enter')
+        expect(dlg.locator('#tf-reminder')).to_have_value('۱۴:۳۷')
         # Date clear and cancellation must not mutate the committed form.
         dlg.locator('[data-action=tf-date-open]').click()
         picker.locator('[data-kp-clear]').click()
         picker.locator('[data-kp-cancel]').click()
         expect(dlg.locator('#tf-quickdate')).to_have_value(tomorrow)
+        # Separate private planned date is preserved by existing shared-task rules.
+        # Clear it explicitly before testing the truly undated/no-reminder state.
+        page.set_viewport_size({'width':320,'height':568})
+        dlg.locator('.sheet-more summary').click()
+        dlg.locator('#tf-planned-day').click()
+        for month in range(1,13):
+            picker.locator('#kp-month').select_option(str(month))
+            assert picker.locator('.kp-scroll').evaluate('e=>e.scrollHeight<=e.clientHeight+1'),('plan',month)
+        picker.locator('[data-kp-clear]').click()
+        picker.locator('[data-kp-confirm]').click()
+        expect(dlg.locator('#tf-planned')).to_have_value('')
+        dlg.locator('.sheet-more summary').click()
+        page.set_viewport_size({'width':1440,'height':850})
+        # Committing no due or planned date disables manual time and clears the reminder.
+        dlg.locator('[data-action=tf-date-open]').click()
+        picker.locator('[data-kp-clear]').click()
+        picker.locator('[data-kp-confirm]').click()
+        expect(dlg.locator('#tf-hour')).to_be_disabled()
+        expect(dlg.locator('#tf-reminder')).to_have_value('')
+        dlg.locator('[data-action=tf-date-open]').click()
+        picker.locator('[data-kp-quick="'+tomorrow+'"]').first.click()
+        picker.locator('[data-kp-confirm]').click()
+        dlg.locator('#tf-hour').fill('١٤')
+        dlg.locator('#tf-minute').fill('٣٧')
+        dlg.locator('#tf-minute').press('Enter')
+        # Manual time wins over later dictation/text parsing.
+        dlg.locator('#tf-title').fill('گزارش فردا ساعت ۹:۰۰')
+        dlg.locator('#tf-title').press('Tab')
+        expect(dlg.locator('#tf-reminder')).to_have_value('۱۴:۳۷')
         dlg.locator('#tf-title').fill('کار اول')
         dlg.locator('button[type=submit]').click()
         expect(main.get_by_text('کار اول',exact=True)).to_be_visible()
@@ -168,6 +215,8 @@ try:
         dlg.locator('button[type=submit]').click()
         expect(main.locator('h1')).to_have_text('کار ویرایش‌شده')
         page.wait_for_function("document.querySelector('#syncStatus').textContent.includes('همگام شد')")
+        updated=page.evaluate("async () => (await (await fetch('/api/v5/state')).json()).state.tasks.find(t=>t.title==='کار ویرایش‌شده')")
+        assert updated['due']==tomorrow and updated['reminder'] in ('14:37','۱۴:۳۷'), updated
         main.locator('[data-action=detail-tab][data-tab=history]').click()
         expect(main.locator('#tdPanelHistory')).to_contain_text('کار اول')
         expect(main.locator('#tdPanelHistory')).to_contain_text('کار ویرایش‌شده')
@@ -203,7 +252,7 @@ try:
         # The picker is served as a cached public asset when offline; it is
         # not an API response and must not require a connection to choose a date.
         page.wait_for_function("!!navigator.serviceWorker.controller")
-        page.wait_for_function("async()=>{const c=await caches.open('karnama-v136-unified-picker');return !!(await c.match('/picker.js')) && !!(await c.match('/picker.css'))}")
+        page.wait_for_function("async()=>{const c=await caches.open('karnama-v137-compact-task-picker');return !!(await c.match('/picker.js')) && !!(await c.match('/picker.css'))}")
         expecting_offline['on']=True
         ctx.set_offline(True)
         cached=page.evaluate("async()=>{const j=await fetch('/picker.js'),c=await fetch('/picker.css');return j.ok&&c.ok&&(await j.text()).includes('openDate')&&(await c.text()).includes('.kp-dialog')}")

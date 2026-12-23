@@ -103,13 +103,12 @@
       <div class="task-schedule">
         <div class="schedule-heading">ساعت انجام کار</div>
         <div class="schedule-grid">
-          <div class="time-steppers" dir="ltr">
+          <div class="legacy-clock-column"><div class="time-steppers" dir="ltr">
             <div class="time-stepper"><label for="task-hour">ساعت</label><button type="button" data-time-part="hour" data-time-step="1" aria-label="افزایش ساعت">⌃</button><input id="task-hour" type="text" inputmode="numeric" maxlength="2" placeholder="—" aria-label="ساعت، از صفر تا ۲۳"><button type="button" data-time-part="hour" data-time-step="-1" aria-label="کاهش ساعت">⌄</button></div>
             <div class="time-stepper"><label for="task-minute">دقیقه</label><button type="button" data-time-part="minute" data-time-step="1" aria-label="افزایش دقیقه">⌃</button><input id="task-minute" type="text" inputmode="numeric" maxlength="2" placeholder="—" aria-label="دقیقه، از صفر تا ۵۹"><button type="button" data-time-part="minute" data-time-step="-1" aria-label="کاهش دقیقه">⌄</button></div>
-          </div>
+          </div><button type="button" id="task-no-time">بدون ساعت</button></div>
           <div id="pvchips" class="schedule-options"></div>
         </div>
-        <button type="button" id="task-no-time">بدون ساعت</button>
         <div id="schedule-extra"></div>
       </div>
     </div>

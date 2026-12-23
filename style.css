@@ -512,3 +512,23 @@ body.advisor-mode main{padding-bottom:38px}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:.001ms!important;animation-duration:.001ms!important}}
 
 /* Persian date selection for delegated edits in the legacy view. */
+
+/* Legacy capture: preserve the original inline clock and schedule fields. */
+#sheet{padding:8px 13px calc(8px + env(safe-area-inset-bottom));gap:6px;max-height:calc(100dvh - 6px)}
+#sheet .sheet-fields{gap:2px}
+#sheet .sheet-note-meta{min-height:34px}
+#sheet .sheet-note-toggle{min-height:44px;padding:2px 3px}
+#sheet .task-schedule{padding:8px 10px 7px;border-radius:15px}
+#sheet .schedule-heading{margin-bottom:5px}
+#sheet .schedule-grid{gap:8px;align-items:start}
+.legacy-clock-column{min-width:0}
+#sheet .time-steppers{gap:6px}
+#sheet .time-stepper{height:auto;display:grid;grid-template-rows:18px 44px 44px 44px;align-items:center;border-radius:11px;padding:2px}
+#sheet .time-stepper label{font-size:10.5px;padding:0}
+#sheet .time-stepper input{height:44px;min-height:44px;font-size:20px}
+#sheet .time-stepper button{height:44px;min-width:44px;font-size:20px}
+#sheet #pvchips{min-height:0;gap:4px;grid-auto-rows:minmax(44px,auto)}
+#sheet #pvchips .chip{min-height:44px;padding:5px 8px;border-radius:10px}
+#sheet #task-no-time{padding:0;min-height:44px}
+#sheet .task-sheet-actions{gap:8px}
+@media(max-width:380px){#sheet{padding-inline:9px}#sheet .task-schedule{padding-inline:6px}#sheet .schedule-grid{gap:5px;grid-template-columns:minmax(0,1fr) minmax(0,1.02fr)}#sheet .time-steppers{gap:4px}#sheet .time-stepper{padding-inline:0}#sheet #pvchips .chip{padding-inline:5px;font-size:12px}}

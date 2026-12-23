@@ -8,14 +8,20 @@ from playwright.sync_api import sync_playwright, expect
 ROOT=Path(__file__).resolve().parent
 with sync_playwright() as pw:
     browser=pw.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH'))
-    for width in [320,390,768,1440]:
-        page=browser.new_page(viewport={'width':width,'height':700},timezone_id='Asia/Tehran')
+    for width,height in [(320,568),(390,640),(525,552),(768,700),(1440,900)]:
+        page=browser.new_page(viewport={'width':width,'height':height},timezone_id='Asia/Tehran')
         page.set_default_timeout(6000)
         errors=[]
         page.on('pageerror',lambda e:errors.append(str(e)))
         page.clock.set_fixed_time(datetime(2026,12,23,10,tzinfo=ZoneInfo('Asia/Tehran')))
         page.goto((ROOT/'index.html').as_uri())
         page.locator('[data-act="addTask"]').first.click()
+        page.locator('#draft').fill('پیگیری گزارش')
+        expect(page.locator('#prev')).to_be_visible()
+        page.wait_for_function('document.querySelector("#sheet").getBoundingClientRect().bottom<=innerHeight+1')
+        assert page.locator('#sheet').evaluate('e=>e.scrollHeight<=e.clientHeight+1 && e.scrollWidth<=e.clientWidth+1'),(width,height,page.locator('#sheet').evaluate('e=>[e.scrollHeight,e.clientHeight,e.scrollWidth,e.clientWidth]'))
+        if os.getenv('KARNAMA_SCREENSHOT_DIR') and width in (320,390,525):
+            page.mouse.move(0,0);page.screenshot(path=os.path.join(os.environ['KARNAMA_SCREENSHOT_DIR'],f'actual-legacy-form-{width}.png'))
         page.locator('#draft').fill('پیگیری هفتگی گزارش ساعت ۱۶:۳۰')
         page.locator('#prev [data-f="date"]').click()
         d=page.locator('#karnama-picker')

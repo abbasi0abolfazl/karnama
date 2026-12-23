@@ -2095,13 +2095,44 @@ function parseReminder(v){
   const h=+m[1],mm=+m[2];
   return (h>=0&&h<=23&&mm>=0&&mm<=59)?{h:h,m:mm}:null;
 }
+function refreshTaskSubmit(){
+  const submit=$('#taskForm button[type="submit"]'),title=$('#tf-title');
+  if(submit&&title)submit.disabled=!title.value.trim()||!!$('#tf-hour')?.validationMessage||!!$('#tf-minute')?.validationMessage;
+}
+function clockError(message){
+  const err=$('#tf-clock-error');if(err){err.textContent=message;err.hidden=!message;}
+  ['#tf-hour','#tf-minute'].forEach(id=>{const el=$(id);if(el){el.setCustomValidity(message);el.setAttribute('aria-invalid',String(!!message));}});
+  refreshTaskSubmit();
+}
 function renderSteppers(){
   const hasDate=!!tfVal('#tf-quickdate'),t=parseReminder(tfVal('#tf-reminder'));
-  const label=$('#tf-time-val'),button=$('#tf-time-trigger');
-  if(label)label.textContent=t?faNum(String(t.h).padStart(2,'0')+':'+String(t.m).padStart(2,'0')):'بدون ساعت';
-  if(button){button.disabled=!hasDate;button.setAttribute('aria-label','ساعت یادآور، '+(label?.textContent||'بدون ساعت'));}
+  const hour=$('#tf-hour'),minute=$('#tf-minute');
+  if(hour&&minute){
+    hour.value=hasDate&&t?faNum(String(t.h).padStart(2,'0')):'';
+    minute.value=hasDate&&t?faNum(String(t.m).padStart(2,'0')):'';
+    document.querySelectorAll('#tf-clock input,#tf-clock button,#tf-clock select').forEach(el=>el.disabled=!hasDate);
+    clockError('');
+  }
   const hint=$('#tf-time-hint');
-  if(hint)hint.textContent=hasDate?(t?'یادآور خصوصی ساعت '+tfVal('#tf-reminder'):'ساعت یادآور اختیاری است.'):'برای تنظیم یادآور ابتدا تاریخ را انتخاب کنید.';
+  if(hint){hint.textContent=hasDate?'':'برای تنظیم یادآور ابتدا تاریخ را انتخاب کنید.';hint.hidden=hasDate;}
+}
+function markManualTime(){
+  modalManual.time=true;if(modalParse)modalParse.time=null;renderParseChips();
+}
+function readInlineClock(){
+  const h=toEn(tfVal('#tf-hour')).trim(),m=toEn(tfVal('#tf-minute')).trim();
+  if(!h&&!m)return null;
+  if((h&&!/^\d{1,2}$/.test(h))||(m&&!/^\d{1,2}$/.test(m))||+h>23||+m>59)return false;
+  return {h:+h,m:+m};
+}
+function syncInlineClock(input){
+  if(!tfVal('#tf-quickdate'))return;
+  markManualTime();
+  const t=readInlineClock();
+  if(t===false){clockError('ساعت ۰ تا ۲۳ و دقیقه ۰ تا ۵۹ باشد.');return;}
+  if(t&&input?.value){const other=$(input.id==='tf-hour'?'#tf-minute':'#tf-hour');if(other&&!other.value)other.value='۰۰';}
+  setTf('#tf-reminder',t?faNum(t.h)+':'+faNum(String(t.m).padStart(2,'0')):'');
+  clockError('');
 }
 function setReminderTime(h,m){
   setTf('#tf-reminder',h==null?'':faNum(h)+':'+faNum(String(m).padStart(2,'0')));
@@ -2112,6 +2143,7 @@ function setQuickDate(val){
   const lab=$('#tf-date-val');
   if(lab){lab.textContent=kDateDisplay(val);lab.closest('button')?.setAttribute('aria-label','تاریخ انجام، '+lab.textContent);}
   if($('#tf-planned')&&!wsById(tfVal('#tf-ws')||'personal').shared)kSetDateField('tf-planned',val);
+  if(!val&&!tfVal('#tf-planned'))setTf('#tf-reminder','');
   renderSteppers();
 }
 function destLabelText(){
@@ -2195,43 +2227,10 @@ function taskFormHTML(t,isEdit){
   '<input type="hidden" id="tf-recurrence" name="recurrence" value="'+esc(recBase)+'">'+
   '<input type="hidden" id="tf-quickdate" name="quickDate" value="'+esc(dateVal)+'">'+
   '<input type="hidden" id="tf-reminder" name="reminder" value="'+esc(t.reminder||'')+'">'+
-  '<label class="f" for="tf-title" style="position:absolute;left:-9999px">عنوان کار</label>'+
+  '<label class="tf-sr-only" for="tf-title">عنوان کار</label>'+
   '<input type="text" class="sheet-title" id="tf-title" name="title" required maxlength="500" value="'+esc(t.title)+'" placeholder="عنوان کار (بنویس یا ضبط صدا بزن)" autocomplete="off">'+
+  '<div class="tf-tools">'+
   '<button type="button" class="note-toggle" data-action="tf-note-toggle" aria-expanded="'+!!t.notes+'" aria-controls="tf-notes-wrap">+ یادداشت</button>'+
-  '<div id="tf-notes-wrap" '+(t.notes?'':'hidden')+'><label class="f" for="tf-notes" style="position:absolute;left:-9999px">یادداشت کار</label>'+
-    '<textarea id="tf-notes" name="notes" maxlength="10000" placeholder="یادداشت…">'+esc(t.notes)+'</textarea></div>'+
-  '<div class="voice-status" id="tf-voice-status" role="status" aria-live="polite"></div>'+
-  '<div class="parse-chips" id="tf-parse-chips"></div>'+
-  '<section class="time-panel" aria-label="زمان انجام کار"><h3>زمان انجام کار</h3>'+
-    '<div class="kp-time-row">'+
-      '<button type="button" class="kp-trigger" data-action="tf-date-open" aria-haspopup="dialog" aria-label="تاریخ انجام، '+esc(kDateDisplay(dateVal))+'">'+ic('cal')+'<span class="kp-grow"><small>تاریخ انجام</small><span class="kp-value" id="tf-date-val">'+esc(kDateDisplay(dateVal))+'</span></span>'+ic('chevD','sm')+'</button>'+
-      '<button type="button" class="kp-trigger" id="tf-time-trigger" data-action="tf-time-open" aria-haspopup="dialog" aria-label="ساعت یادآور">'+ic('clock')+'<span class="kp-grow"><small>ساعت یادآور</small><span class="kp-value" id="tf-time-val">بدون ساعت</span></span>'+ic('chevD','sm')+'</button>'+
-    '</div><div class="time-hint" id="tf-time-hint" style="margin-top:8px"></div>'+
-  '</section><div class="sel-stack" style="margin-top:10px">'+
-      selRow('project','folder','tf-project-val',proj?projById(proj).name:'بدون پروژه','پروژه')+
-      '<div class="picker" id="picker-project" role="listbox" aria-label="انتخاب پروژه" hidden>'+projectPickerHTML(t.ws,proj)+'</div>'+
-      selRow('recurrence','repeat','tf-rec-val',recBase||'بدون تکرار','تکرار')+
-      '<div class="picker" id="picker-recurrence" role="listbox" aria-label="انتخاب تکرار" hidden>'+
-        opt('recurrence','','بدون تکرار',!recBase)+
-        opt('recurrence','روزانه','هر روز',recBase==='روزانه')+
-        opt('recurrence','هفتگی','هر هفته',recBase==='هفتگی')+
-        opt('recurrence','روزهای انتخابی','روزهای انتخابی',recBase==='روزهای انتخابی')+
-        '<div class="picker-sec" id="tf-rec-days" '+(recBase==='روزهای انتخابی'?'':'hidden')+'><div class="day-toggles">'+
-          DOW.map((d,i)=>'<button type="button" data-action="tf-rec-day" data-day="'+i+'" aria-pressed="'+((parseTaskRecurrence(t.recurrence)?.days||[]).includes(i))+'">'+d+'</button>').join('')+
-        '</div></div>'+
-      '</div>'+
-      selRow('dest','user','tf-dest-val',destText,'مقصد و مسئول')+
-      '<div class="picker" id="picker-dest" role="listbox" aria-label="انتخاب مقصد" hidden>'+
-        opt('dest',pWsId,'برای خودم',!dest.shared,'شخصی · خصوصی')+
-        sharedWorkspaces.map(sw=>opt('dest',sw.id,esc(sw.name),dest.id===sw.id,'فضای مشترک')).join('')+
-        '<div class="picker-sec" id="tf-shared-sec" '+(dest.shared?'':'hidden')+'>'+
-          '<div><label class="f" for="tf-assignee-sel">مسئول انجام</label><select id="tf-assignee-sel">'+assigneeOptions(dest.shared?t.ws:(sharedWorkspaces[0]?sharedWorkspaces[0].id:pWsId),t.teamId,assignee)+'</select></div>'+
-          '<div><label class="f" for="tf-team-sel">تیم (اختیاری)</label><select id="tf-team-sel">'+teamOptions(dest.shared?t.ws:(sharedWorkspaces[0]?sharedWorkspaces[0].id:pWsId),t.teamId)+'</select></div>'+
-          '<div id="tf-shared-note"></div>'+
-        '</div>'+
-      '</div>'+
-    '</div>'+
-  '<div class="voice-privacy">برای تبدیل گفتار فارسی، مرورگر ممکن است صدا را به سرویس تشخیص گفتار ارسال کند.</div>'+
   '<details class="sheet-more"><summary>'+ic('dots','sm')+'گزینه‌های بیشتر</summary><div class="more-body">'+
     '<div class="field"><label class="check-row" for="tf-sooner"><input type="checkbox" id="tf-sooner" name="sooner"'+(t.sooner?' checked':'')+'> '+ic('flag','sm')+'بهتر است زودتر انجام شود</label>'+
     '<div class="tiny muted">برای کاری که زمان مشخصی ندارد ولی نباید عقب بیفتد؛ در «اگر وقت شد» امروز و بالای بخش «بدون زمان» دیده می‌شود.</div></div>'+
@@ -2241,10 +2240,49 @@ function taskFormHTML(t,isEdit){
       '<div class="field" style="margin-bottom:0"><label class="f" for="tf-pnote">یادداشت خصوصی</label><textarea id="tf-pnote" name="privateNote" maxlength="5000" placeholder="فقط برای خودتان؛ هم‌تیمی‌ها هرگز نمی‌بینند.">'+esc(t.privateNote)+'</textarea></div>'+
     '</div>'+
   '</div></details>'+
+  '</div>'+
+  '<div id="tf-notes-wrap" '+(t.notes?'':'hidden')+'><label class="tf-sr-only" for="tf-notes">یادداشت کار</label>'+
+    '<textarea id="tf-notes" name="notes" maxlength="10000" placeholder="یادداشت…">'+esc(t.notes)+'</textarea></div>'+
+  '<div class="voice-status" id="tf-voice-status" role="status" aria-live="polite"></div>'+
+  '<div class="parse-chips" id="tf-parse-chips"></div>'+
+  '<section class="time-panel" aria-label="زمان انجام کار"><h3>ساعت انجام کار <small>یادآور خصوصی و اختیاری</small></h3>'+
+    '<div class="tf-schedule-grid"><div class="sel-stack">'+
+      '<button type="button" class="sel-row" data-action="tf-date-open" aria-haspopup="dialog" aria-label="تاریخ انجام، '+esc(kDateDisplay(dateVal))+'"><span class="sel-ic">'+ic('cal')+'</span><span class="sel-val" id="tf-date-val">'+esc(kDateDisplay(dateVal))+'</span></button>'+
+      selRow('project','folder','tf-project-val',proj?projById(proj).name:'بدون پروژه','پروژه')+
+      selRow('recurrence','repeat','tf-rec-val',recBase||'بدون تکرار','تکرار')+
+      selRow('dest','user','tf-dest-val',destText,'مقصد و مسئول')+
+    '</div>'+
+    '<div id="tf-clock" class="tf-clock" role="group" aria-label="ساعت و دقیقهٔ یادآور">'+
+      '<div class="tf-clock-grid">'+
+      '<div class="tf-time-unit"><label for="tf-hour">ساعت</label><button type="button" data-action="tf-step" data-part="h" data-dir="1" aria-label="افزایش ساعت">'+ic('chevU')+'</button><input id="tf-hour" type="text" inputmode="numeric" maxlength="2" placeholder="—" dir="ltr"><button type="button" data-action="tf-step" data-part="h" data-dir="-1" aria-label="کاهش ساعت">'+ic('chevD')+'</button></div>'+
+      '<div class="tf-time-unit"><label for="tf-minute">دقیقه</label><button type="button" data-action="tf-step" data-part="m" data-dir="5" aria-label="افزایش دقیقه">'+ic('chevU')+'</button><input id="tf-minute" type="text" inputmode="numeric" maxlength="2" placeholder="—" dir="ltr"><button type="button" data-action="tf-step" data-part="m" data-dir="-5" aria-label="کاهش دقیقه">'+ic('chevD')+'</button></div>'+
+      '</div><div class="tf-clock-actions"><button type="button" class="tf-no-time" data-action="tf-clear-time">بدون ساعت</button><select id="tf-quick-time" aria-label="انتخاب ساعت سریع"><option value="">سریع</option>'+['09:00','12:00','15:00','18:00'].map(v=>'<option value="'+v+'">'+faNum(v)+'</option>').join('')+'</select></div>'+
+    '</div></div><div class="tf-picker-area">'+
+      '<div class="picker" id="picker-project" role="listbox" aria-label="انتخاب پروژه" hidden>'+projectPickerHTML(t.ws,proj)+'</div>'+
+      '<div class="picker" id="picker-recurrence" role="listbox" aria-label="انتخاب تکرار" hidden>'+
+        opt('recurrence','','بدون تکرار',!recBase)+
+        opt('recurrence','روزانه','هر روز',recBase==='روزانه')+
+        opt('recurrence','هفتگی','هر هفته',recBase==='هفتگی')+
+        opt('recurrence','روزهای انتخابی','روزهای انتخابی',recBase==='روزهای انتخابی')+
+        '<div class="picker-sec" id="tf-rec-days" '+(recBase==='روزهای انتخابی'?'':'hidden')+'><div class="day-toggles">'+
+          DOW.map((d,i)=>'<button type="button" data-action="tf-rec-day" data-day="'+i+'" aria-pressed="'+((parseTaskRecurrence(t.recurrence)?.days||[]).includes(i))+'">'+d+'</button>').join('')+
+        '</div></div>'+
+      '</div>'+
+      '<div class="picker" id="picker-dest" role="listbox" aria-label="انتخاب مقصد" hidden>'+
+        opt('dest',pWsId,'برای خودم',!dest.shared,'شخصی · خصوصی')+
+        sharedWorkspaces.map(sw=>opt('dest',sw.id,esc(sw.name),dest.id===sw.id,'فضای مشترک')).join('')+
+        '<div class="picker-sec" id="tf-shared-sec" '+(dest.shared?'':'hidden')+'>'+
+          '<div><label class="f" for="tf-assignee-sel">مسئول انجام</label><select id="tf-assignee-sel">'+assigneeOptions(dest.shared?t.ws:(sharedWorkspaces[0]?sharedWorkspaces[0].id:pWsId),t.teamId,assignee)+'</select></div>'+
+          '<div><label class="f" for="tf-team-sel">تیم (اختیاری)</label><select id="tf-team-sel">'+teamOptions(dest.shared?t.ws:(sharedWorkspaces[0]?sharedWorkspaces[0].id:pWsId),t.teamId)+'</select></div>'+
+          '<div id="tf-shared-note"></div>'+
+        '</div>'+
+      '</div>'+
+    '</div><div id="tf-clock-error" role="status" hidden></div><div class="time-hint" id="tf-time-hint" hidden></div>'+
+  '</section>'+
   '<p id="tf-target-confirm" class="small muted" aria-live="polite"></p><div class="sheet-footer">'+
-    '<button type="button" class="btn mic-btn" id="tf-mic" data-action="voice-modal" aria-label="ضبط صدا و تبدیل گفتار به متن عنوان" aria-pressed="false">'+ic('mic')+'ضبط صدا</button>'+
     '<button type="submit" class="btn primary">'+(isEdit?'ذخیرهٔ تغییرات':'ثبت کار')+'</button>'+
-  '</div></form>';
+    '<button type="button" class="btn mic-btn" id="tf-mic" data-action="voice-modal" aria-label="ضبط صدا و تبدیل گفتار به متن عنوان" aria-pressed="false">'+ic('mic')+'ضبط صدا</button>'+
+  '</div><div class="voice-privacy">برای تبدیل گفتار فارسی، مرورگر ممکن است صدا را به سرویس تشخیص گفتار ارسال کند.</div></form>';
 }
 /* Assignee (not creator/owner) edit: the server applies only status,
    sooner and the private plan for them, so the form shows exactly
@@ -2296,6 +2334,15 @@ function openTaskForm(existing,prefillWs,opts){
   openDialog(taskFormHTML(t,!!existing),'task-dialog');
   updateDestUI();
   renderSteppers();
+  $('#tf-title')?.addEventListener('input',refreshTaskSubmit);
+  ['#tf-hour','#tf-minute'].forEach(id=>{
+    const input=$(id);
+    input.addEventListener('input',()=>syncInlineClock(input));
+    input.addEventListener('change',()=>{const t=readInlineClock();if(t&&input.value)input.value=faNum(String(id==='#tf-hour'?t.h:t.m).padStart(2,'0'));});
+    input.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();syncInlineClock(input);input.blur();}});
+  });
+  $('#tf-quick-time').addEventListener('change',e=>{const t=parseReminder(e.target.value);e.target.value='';if(!t||!tfVal('#tf-quickdate'))return;markManualTime();setReminderTime(t.h,t.m);});
+  refreshTaskSubmit();
   if(!existing){
     const titleInp=$('#tf-title');
     if(titleInp)titleInp.addEventListener('blur',()=>{if(titleInp.value.trim())applyDictationParse({quiet:true});});
@@ -2397,7 +2444,7 @@ function applyDictationParse(opts){
   const input=$('#tf-title');if(!input)return;
   const parsed=parseCapture(input.value);
   if(!parsed.date&&!parsed.time&&!parsed.recurrence)return;
-  if(parsed.title)input.value=parsed.title;
+  if(parsed.title)input.value=parsed.title;refreshTaskSubmit();
   modalParse={date:modalManual.date?null:parsed.date,time:modalManual.time?null:parsed.time};
   if(parsed.date&&!modalManual.date)setQuickDate(parsed.date);
   if(parsed.time&&!modalManual.time){
@@ -2452,7 +2499,7 @@ function startVoice(){
       else interimTxt+=e.results[i][0].transcript;
     }
     const spoken=(finalTxt+interimTxt).trim();
-    input.value=(voice.base?voice.base+' ':'')+spoken;
+    input.value=(voice.base?voice.base+' ':'')+spoken;refreshTaskSubmit();
   };
   rec.onerror=e=>{
     const code=e&&e.error;
@@ -3446,13 +3493,12 @@ document.addEventListener('click',e=>{
         if(!$('#taskForm'))return;modalManual.date=true;setQuickDate(val||'');
         if(modalParse)modalParse.date=null;renderParseChips();
       }});break;}
-    case 'tf-time-open':{
+    case 'tf-step':{
       if(!tfVal('#tf-quickdate'))break;
-      togglePicker('',false);
-      kOpenTime({value:tfVal('#tf-reminder'),title:'ساعت یادآور',clear:true,trigger:el,onCommit:val=>{
-        if(!$('#taskForm'))return;modalManual.time=true;const t=parseReminder(val);setReminderTime(t?t.h:null,t?t.m:0);
-        if(modalParse)modalParse.time=null;renderParseChips();
-      }});break;}
+      markManualTime();const t=readInlineClock()||{h:9,m:0},part=el.dataset.part,limit=part==='h'?24:60;
+      t[part]=(t[part]+Number(el.dataset.dir)+limit)%limit;setReminderTime(t.h,t.m);break;}
+    case 'tf-clear-time':{
+      if(tfVal('#tf-quickdate')){markManualTime();setReminderTime(null,0);}break;}
     case 'tf-rec-day':
       el.setAttribute('aria-pressed',el.getAttribute('aria-pressed')!=='true');break;
     case 'tf-note-toggle':{
