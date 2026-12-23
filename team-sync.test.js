@@ -886,7 +886,7 @@ test('ensureTeamSync skips fetch when lastSync is within maxAgeMs and syncs when
   assert.equal(fetchCount, 4);
 });
 
-test('sw.js uses karnama-v135-workspaces-jalali cache and handles team-joined push payloads + team-sync broadcast', async () => {
+test('sw.js uses karnama-v136-unified-picker cache and handles team-joined push payloads + team-sync broadcast', async () => {
   const handlers = {};
   const notifications = [];
   const posted = [];
@@ -917,9 +917,12 @@ test('sw.js uses karnama-v135-workspaces-jalali cache and handles team-joined pu
   });
   vm.runInContext(fs.readFileSync('sw.js', 'utf8'), context);
 
-  assert.equal(vm.runInContext('C', context), 'karnama-v135-workspaces-jalali');
+  assert.equal(vm.runInContext('C', context), 'karnama-v136-unified-picker');
   const files = JSON.parse(vm.runInContext('JSON.stringify(FILES)', context));
   assert.ok(files.some(f => f === './team.js?v=114'));
+  assert.ok(files.includes('./picker.js') && files.includes('./picker.css'));
+  const publicPickers=vm.runInContext("PUBLIC_ASSET_PATHS.has('/picker.js') && PUBLIC_ASSET_PATHS.has('/picker.css')",context);
+  assert.equal(publicPickers,true);
   assert.equal(files.some(f => f.includes('v=113')), false);
 
   let completion;

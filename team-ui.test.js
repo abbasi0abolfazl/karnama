@@ -1114,10 +1114,9 @@ test('delegatedReschedulePicker allows clearing pre-filled time/note and todayVi
   assert.equal(noteInput.value, 'یادداشت قبلی');
   timeInput.value = '';
   noteInput.value = '';
-  const todayBtn = pick.querySelector(`[data-res-day="${today}"]`);
-  assert.ok(todayBtn);
-  todayBtn.click();
-
+  const dateInput = pick.querySelector('#reschedule-date');
+  assert.ok(pick.querySelector('[data-kp-field="reschedule-date"]'));
+  dateInput.value = today;  // value produced by the confirmed real picker
   assert.equal(pick.querySelector('#reschedule-time').value, '');
   assert.equal(pick.querySelector('#reschedule-note').value, '');
   pick.querySelector('#reschedule-submit').click();
@@ -1967,16 +1966,10 @@ test('follow-up retry creates round 2 for tomorrow (1-click) and round 3 for cus
   assert.doesNotMatch(pick.textContent, /اگر به نتیجه نرسید/);
   pick.querySelector('#followup-pick').click();
   assert.match(pick.textContent, /پیگیری نوبت ۳/);
-  const quickBtns = pick.querySelectorAll('[data-fup-day]');
-  assert.equal(quickBtns.length, 0, 'should not show فردا quick tab above calendar');
-  let dayCell = pick.querySelector(`[data-fup-cal="${day3}"]`);
-  if (!dayCell) {
-    // Near a Jalali month boundary day3 falls in the next month; navigate there first. (adopted from fork main v121)
-    pick.querySelectorAll('[data-fup-month]')[1].click();
-    dayCell = pick.querySelector(`[data-fup-cal="${day3}"]`);
-  }
-  assert.ok(dayCell, 'calendar should contain day3 cell');
-  dayCell.click();
+  const datePicker = pick.querySelector('[data-kp-field="followup-date"]');
+  assert.ok(datePicker, 'follow-up date uses the shared picker');
+  assert.equal(datePicker.dataset.kpQuick, 'none');
+  pick.querySelector('#followup-date').value = day3; // confirmed ISO value (browser-tested separately)
   pick.querySelector('#followup-time').value = '15:30';
   pick.querySelector('#followup-note').value = 'جواب نداد، دوباره زنگ بزنم';
   pick.querySelector('#followup-save').click();

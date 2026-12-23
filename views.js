@@ -467,17 +467,10 @@ function decisionRejectPicker(id,key){
   pk._onDismiss=null;pk.classList.remove('cat-mode');pkbx.classList.remove('cat-mode','memory-box');
   const finish=()=>{pk.classList.remove('show');save();render()};
   let deferDate=addDays(TODAY(),1),deferTime='09:00';
-  const schedule=(anchor=deferDate)=>{
-    const parts=jparts(anchor),first=addDays(anchor,1-parts.d),last=endOfJMonth(anchor),selectedLabel=fa(WD[wdIndex(deferDate)]+' '+jdate(deferDate));
-    let calendar='<div class="mgrid">'+WDS.map(w=>'<div class="mwd">'+w+'</div>').join('');
-    for(let i=0;i<wdIndex(first);i++)calendar+='<div class="mcell blank"></div>';
-    for(let day=first;day<=last;day=addDays(day,1))calendar+=`<button class="mcell ${day===deferDate?'on':''}" data-defer-day="${day}" aria-label="${fa(WD[wdIndex(day)]+' '+jdate(day))}" ${day<TODAY()?'disabled':''}>${fa(jparts(day).d)}</button>`;
-    calendar+='</div>';
-    pkbx.innerHTML=`<h4>چه زمانی دوباره یادآوری کنم؟</h4><div class="defer-calendar"><p class="defer-selected">${selectedLabel}</p><div class="date-quick"><button data-defer-day="${TODAY()}">امروز</button><button data-defer-day="${addDays(TODAY(),1)}">فردا</button></div><div class="mhead"><button class="mnav" data-defer-month="${addDays(first,-1)}" aria-label="ماه قبل">›</button><b>${JM[parts.m-1]}</b><button class="mnav" data-defer-month="${addDays(last,1)}" aria-label="ماه بعد">‹</button></div>${calendar}</div><div class="time-exact defer-footer"><label>ساعت دقیق<input id="defer-time" type="time" step="60" value="${deferTime}"></label><button class="b-gold" id="defer-save">ثبت زمان یادآوری</button></div>`;
+  const schedule=()=>{
+    pkbx.innerHTML=`<h4>چه زمانی دوباره یادآوری کنم؟</h4><div class="defer-calendar">${kDatePicker('defer-date',deferDate,'',{label:'تاریخ یادآوری',minimum:TODAY()})}</div><div class="time-exact defer-footer"><label>ساعت دقیق<input id="defer-time" type="time" step="60" value="${deferTime}"></label><button class="b-gold" id="defer-save">ثبت زمان یادآوری</button></div>`;
     pkbx.querySelector('#defer-time').onchange=e=>{deferTime=e.target.value};
-    pkbx.querySelectorAll('[data-defer-day]').forEach(b=>b.onclick=()=>{deferDate=b.dataset.deferDay;schedule(deferDate)});
-    pkbx.querySelectorAll('[data-defer-month]').forEach(b=>b.onclick=()=>schedule(b.dataset.deferMonth));
-    pkbx.querySelector('#defer-save').onclick=()=>{const date=deferDate,time=pkbx.querySelector('#defer-time').value;if(!date||!time||new Date(date+'T'+time)<=new Date()){toast('یک زمان آینده انتخاب کن.',3000);return}recordDecisionEvent('reject',t,{code:'no-time',date,time});postponeSuggestedTask(t,date,time);finish();toast('یادآوری برای '+selectedLabel+' ساعت '+fa(time)+' ثبت شد.',4000)};
+    pkbx.querySelector('#defer-save').onclick=()=>{const date=pkbx.querySelector('#defer-date').value,time=pkbx.querySelector('#defer-time').value;if(!date||!time||new Date(date+'T'+time)<=new Date()){toast('یک زمان آینده انتخاب کن.',3000);return}recordDecisionEvent('reject',t,{code:'no-time',date,time});postponeSuggestedTask(t,date,time);finish();toast('یادآوری برای '+kDateDisplay(date)+' ساعت '+fa(time)+' ثبت شد.',4000)};
   };
   const prerequisite=()=>{
     pkbx.innerHTML='<h4>اول چه کاری باید انجام شود؟</h4><div class="decision-custom"><label for="prerequisite-text">پیش‌نیاز را طبیعی توضیح بده</label><textarea id="prerequisite-text" placeholder="مثلاً اول باید فایل‌ها را از مرتضی بگیرم"></textarea><button id="prerequisite-save">ساخت پیش‌نیاز و تغییر پیشنهاد</button></div>';
@@ -1315,17 +1308,10 @@ function followupRetryPicker(task,undoCtx={}){
   let pickDate=tomorrow;
   let pickTime=task?.time||'';
   let pickNote='';
-  const draw=(anchor=pickDate)=>{
-    const parts=jparts(anchor),first=addDays(anchor,1-parts.d),last=endOfJMonth(anchor),selectedLabel=fa(WD[wdIndex(pickDate)]+' '+jdate(pickDate));
-    let calendar='<div class="mgrid">'+WDS.map(w=>'<div class="mwd">'+w+'</div>').join('');
-    for(let i=0;i<wdIndex(first);i++)calendar+='<div class="mcell blank"></div>';
-    for(let day=first;day<=last;day=addDays(day,1))calendar+=`<button type="button" class="mcell ${day===pickDate?'on':''}" data-fup-cal="${day}" aria-label="${fa(WD[wdIndex(day)]+' '+jdate(day))}" ${day<today?'disabled':''}>${fa(jparts(day).d)}</button>`;
-    calendar+='</div>';
+  const draw=()=>{
     pkbx.innerHTML=`<div class="clarify-kicker">پیگیری نوبت ${fa(nextRound)}</div>
       <h4>زمان پیگیری «${esc(task.title)}»</h4>
-      <div class="defer-calendar followup-calendar"><p class="defer-selected">${selectedLabel}</p>
-        <div class="mhead"><button type="button" class="mnav" data-fup-month="${addDays(first,-1)}" aria-label="ماه قبل">›</button><b>${JM[parts.m-1]}</b><button type="button" class="mnav" data-fup-month="${addDays(last,1)}" aria-label="ماه بعد">‹</button></div>${calendar}
-      </div>
+      <div class="defer-calendar followup-calendar">${kDatePicker('followup-date',pickDate,'',{label:'تاریخ پیگیری',minimum:today,quick:'none'})}</div>
       <div class="followup-fields">
         <div class="followup-time-row"><label for="followup-time">ساعت پیگیری (اختیاری)</label><input id="followup-time" class="team-input" type="time" step="60" value="${esc(pickTime)}"></div>
         <textarea id="followup-note" rows="1" placeholder="یادداشت کوتاه اختیاری (مثلاً جواب نداد)">${esc(pickNote)}</textarea>
@@ -1338,18 +1324,10 @@ function followupRetryPicker(task,undoCtx={}){
     const noteEl=pkbx.querySelector('#followup-note');
     if(timeEl)timeEl.onchange=()=>{pickTime=timeEl.value};
     if(noteEl)noteEl.oninput=()=>{pickNote=noteEl.value};
-    pkbx.querySelectorAll('[data-fup-day],[data-fup-cal]').forEach(b=>b.onclick=()=>{
-      pickTime=timeEl?timeEl.value:pickTime;pickNote=noteEl?noteEl.value:pickNote;
-      pickDate=b.dataset.fupDay||b.dataset.fupCal;draw(pickDate);
-    });
-    pkbx.querySelectorAll('[data-fup-month]').forEach(b=>b.onclick=()=>{
-      pickTime=timeEl?timeEl.value:pickTime;pickNote=noteEl?noteEl.value:pickNote;
-      draw(b.dataset.fupMonth);
-    });
     pkbx.querySelector('#followup-back').onclick=()=>askFollowupTask(task,undoCtx);
     pkbx.querySelector('#followup-save').onclick=()=>{
       createFollowupRetry(task,{
-        date:pickDate,
+        date:pkbx.querySelector('#followup-date').value,
         time:timeEl?timeEl.value:pickTime,
         note:noteEl?noteEl.value:pickNote,
       });
@@ -1409,7 +1387,7 @@ function picker(f){
   const g=S.pv,today=TODAY();
   pk.classList.toggle('cat-mode',f==='c');
   pkbx.classList.toggle('cat-mode',f==='c');
-  if(f==='date'||f==='until'){calAnchor=null;calPicker(f);return}
+  if(f==='date'||f==='until'){calPicker(f);return}
   let title,opts;
   if(f==='c'){
     pkbx.innerHTML=`<h4>دسته را انتخاب کن</h4><div class="cat-picker">${CATS.map((c,i)=>
@@ -1428,19 +1406,10 @@ function picker(f){
   else if(f==='every'){title='هر چند ساعت یک‌بار؟';
         opts=EVERY_OPTS.map(n=>({v:n,l:`هر ${fa(n)} ساعت — روزی ${fa(Math.round(24/n))} نوبت`,on:(g.every||8)===n}))}
   else if(f==='time'){
-    pkbx.innerHTML=`<h4>ساعت دقیق</h4><div class="time-exact">
-      <label for="exact-time">ساعت و دقیقه را انتخاب کن</label>
-      <input id="exact-time" type="time" step="60" value="${g.time||''}">
-      <div><button class="b-nu" data-no-time="1">بدون ساعت</button><button class="b-gold" data-save-time="1">تأیید ساعت</button></div>
-    </div>`;
-    const input=pkbx.querySelector('#exact-time');
-    pkbx.querySelector('[data-no-time]').onclick=()=>{g.time=null;g.touched=true;pk.classList.remove('show');updatePv()};
-    pkbx.querySelector('[data-save-time]').onclick=()=>{
-      if(!input.value){toast('ساعت و دقیقه را انتخاب کن.',2500);return}
-      g.time=input.value;const hh=+g.time.split(':')[0];g.s=hh<12?0:(hh<18?1:2);
-      g.touched=true;pk.classList.remove('show');updatePv();
-    };
-    pk.classList.add('show');setTimeout(()=>input.focus(),40);return;
+    kOpenTime({value:g.time,title:'ساعت دقیق',clear:true,trigger:document.activeElement,onCommit:val=>{
+      g.time=val;if(val){const hh=+val.split(':')[0];g.s=hh<12?0:hh<18?1:2;}
+      g.touched=true;updatePv();
+    }});return;
   }
   else{title='روز';opts=[];for(let i=0;i<15;i++){const d=addDays(today,i);
         opts.push({v:d,l:i===0?'امروز':i===1?'فردا':fa(`${WD[wdIndex(d)]} ${jdate(d)}`),on:d===g.date})}}
@@ -1460,47 +1429,15 @@ function picker(f){
 }
 
 /* --- pick an exact day from a Jalali calendar --- */
-let calAnchor=null;
 function calPicker(f){
-  const g=S.pv,today=TODAY();
-  const cur=(f==='until'?g.until:g.date)||today;
-  if(!calAnchor)calAnchor=cur;
-  const jb=jparts(calAnchor);
-  const first=addDays(calAnchor,-(jb.d-1));
-  const days=[];let d=first;
-  while(days.length<32&&jparts(d).m===jb.m){days.push(d);d=addDays(d,1)}
-  const prev=addDays(first,-1),next=addDays(days[days.length-1],1);
-  const endWeek=addDays(weekStart(today),6),nextWeek=addDays(endWeek,1);
-  const quick=f==='date'?`<div class="date-quick">
-      <button data-quick="${today}" class="${cur===today?'on':''}">امروز</button>
-      <button data-quick="${addDays(today,1)}" class="${cur===addDays(today,1)?'on':''}">فردا</button>
-      <button data-quick="${endWeek}" class="${cur===endWeek?'on':''}">آخر این هفته</button>
-      <button data-quick="${nextWeek}" class="${cur===nextWeek?'on':''}">شنبه آینده</button>
-    </div>`:`<div class="date-quick one"><button data-no-end="1" class="${!g.until?'on':''}">بدون پایان؛ همیشه تکرار شود</button></div>`;
-  let h=`<h4>${f==='until'?'تکرار تا کدام روز؟':'کار برای کدام روز؟'}</h4>${quick}
-    <div class="mhead" style="margin:2px 0 6px">
-      <button class="mnav" data-cal="${prev}">›</button>
-      <b>${JM[jb.m-1]} ${fa(jb.y)}</b>
-      <button class="mnav" data-cal="${next}">‹</button>
-    </div><div class="mgrid">`+WDS.map(w=>`<div class="mwd">${w}</div>`).join('');
-  for(let i=0;i<wdIndex(first);i++)h+='<div class="mcell blank"></div>';
-  days.forEach(x=>{
-    h+=`<button class="mcell ${x===cur?'on':''} ${x===today?'today':''}" data-pick="${x}"><span>${fa(jparts(x).d)}</span></button>`;
-  });
-  h+='</div>';
-  pkbx.innerHTML=h;
-  pkbx.querySelectorAll('[data-quick]').forEach(b=>b.onclick=()=>{
-    g.date=b.dataset.quick;g.touched=true;calAnchor=null;pk.classList.remove('show');updatePv();
-  });
-  const noEnd=pkbx.querySelector('[data-no-end]');
-  if(noEnd)noEnd.onclick=()=>{g.until=null;g.touched=true;calAnchor=null;pk.classList.remove('show');updatePv()};
-  pkbx.querySelectorAll('[data-cal]').forEach(b=>b.onclick=()=>{calAnchor=b.dataset.cal;calPicker(f)});
-  pkbx.querySelectorAll('[data-pick]').forEach(b=>b.onclick=()=>{
-    const v=b.dataset.pick;
-    if(f==='until')g.until=v;else g.date=v;
-    g.touched=true;calAnchor=null;pk.classList.remove('show');updatePv();
-  });
-  pk.classList.add('show');
+  const g=S.pv,until=f==='until';
+  kOpenDate({value:until?g.until:g.date,title:until?'پایان تکرار کار':'کار برای کدام روز؟',
+    clear:until,empty:until?'بدون پایان':'بدون تاریخ',quick:until?'end':undefined,
+    trigger:document.activeElement,onCommit:val=>{
+      if(until)g.until=val;else if(val)g.date=val;
+      g.touched=true;updatePv();
+      document.querySelector('[data-f="'+f+'"]')?.focus();
+    }});
 }
 
 /* --- how much did you read? (in-app, instead of prompt) --- */
@@ -1920,18 +1857,10 @@ function delegatedReschedulePicker(t){
   let resDate=d.rescheduleDate||t.date||addDays(today,1);
   let resTime=d.rescheduleTime||t.time||'';
   let resNote=d.rescheduleNote||'';
-  const draw=(anchor=resDate)=>{
-    const parts=jparts(anchor),first=addDays(anchor,1-parts.d),last=endOfJMonth(anchor),selectedLabel=fa(WD[wdIndex(resDate)]+' '+jdate(resDate));
-    let calendar='<div class="mgrid">'+WDS.map(w=>'<div class="mwd">'+w+'</div>').join('');
-    for(let i=0;i<wdIndex(first);i++)calendar+='<div class="mcell blank"></div>';
-    for(let day=first;day<=last;day=addDays(day,1))calendar+=`<button class="mcell ${day===resDate?'on':''}" data-res-day="${day}" ${day<today?'disabled':''}>${fa(jparts(day).d)}</button>`;
-    calendar+='</div>';
+  const draw=()=>{
     pkbx.innerHTML=`<div class="clarify-kicker">از طرف ${esc(d.fromName||'هم‌تیمی')}</div>
       <h4>پیشنهاد تغییر زمان برای «${esc(t.title)}»</h4>
-      <div class="defer-calendar"><p class="defer-selected">${selectedLabel}</p>
-        <div class="date-quick"><button data-res-day="${today}" class="${resDate===today?'on':''}">امروز</button><button data-res-day="${addDays(today,1)}" class="${resDate===addDays(today,1)?'on':''}">فردا</button></div>
-        <div class="mhead"><button class="mnav" data-res-month="${addDays(first,-1)}" aria-label="ماه قبل">›</button><b>${JM[parts.m-1]}</b><button class="mnav" data-res-month="${addDays(last,1)}" aria-label="ماه بعد">‹</button></div>${calendar}
-      </div>
+      <div class="defer-calendar">${kDatePicker('reschedule-date',resDate,'',{label:'تاریخ پیشنهادی',minimum:today})}</div>
       <div class="decision-custom">
         <label for="reschedule-time">ساعت پیشنهادی (اختیاری)</label>
         <input id="reschedule-time" class="team-input" type="time" step="60" value="${esc(resTime)}">
@@ -1946,10 +1875,9 @@ function delegatedReschedulePicker(t){
     const noteEl=pkbx.querySelector('#reschedule-note');
     if(timeEl)timeEl.onchange=()=>{resTime=timeEl.value};
     if(noteEl)noteEl.oninput=()=>{resNote=noteEl.value};
-    pkbx.querySelectorAll('[data-res-day]').forEach(b=>b.onclick=()=>{resTime=timeEl?timeEl.value:resTime;resNote=noteEl?noteEl.value:resNote;resDate=b.dataset.resDay;draw(resDate)});
-    pkbx.querySelectorAll('[data-res-month]').forEach(b=>b.onclick=()=>{resTime=timeEl?timeEl.value:resTime;resNote=noteEl?noteEl.value:resNote;draw(b.dataset.resMonth)});
     pkbx.querySelector('#reschedule-cancel').onclick=()=>delegatedTaskPicker(t);
     pkbx.querySelector('#reschedule-submit').onclick=()=>{
+      resDate=pkbx.querySelector('#reschedule-date').value;
       const submitBtn=pkbx.querySelector('#reschedule-submit');
       const finalTime=String(timeEl?timeEl.value:resTime).trim()||null;
       const finalNote=String(noteEl?noteEl.value:resNote).trim();

@@ -1347,26 +1347,24 @@ function kDateOptions(count,base,value,label=kDateDigits){
     return '<option value="'+n+'"'+(n===value?' selected':'')+'>'+label(n)+'</option>';
   }).join('');
 }
-function kDatePicker(id,value,name=''){
-  const iso=/^\d{4}-\d{2}-\d{2}$/.test(value||'')&&!Number.isNaN(Date.parse(value))?value:TODAY();
-  const {y,m,d}=jparts(iso);
-  const current=jparts(TODAY()).y, min=Math.min(y,current-10),max=Math.max(y,current+25);
-  const label=id.includes('bf-')?'تاریخ بلوک':id.includes('outbox')?'تاریخ واگذاری':'تاریخ کار';
-  const inputName=name?' name="'+name+'"':'';
-  return '<span class="jalali-pick" role="group" aria-label="'+label+'">'+
-    '<select id="'+id+'-day" data-j="day" aria-label="'+label+'، روز">'+kDateOptions(kDateDays(y,m),1,d)+'</select>'+
-    '<select data-j="month" aria-label="'+label+'، ماه">'+kDateOptions(12,1,m,n=>JM[n-1])+'</select>'+
-    '<select data-j="year" aria-label="'+label+'، سال">'+kDateOptions(max-min+1,min,y)+'</select>'+
-    '<input type="hidden" id="'+id+'"'+inputName+' value="'+iso+'">'+
-    '<small class="jalali-picked" aria-live="polite">'+jdate(iso)+' '+kDateDigits(y)+'</small></span>';
+function kDateDisplay(v,empty='بدون تاریخ'){
+  if(!v)return empty;
+  const p=jparts(v),today=TODAY(),prefix=v===today?'امروز':v===addDays(today,1)?'فردا':v===addDays(today,-1)?'دیروز':'';
+  return (prefix?prefix+'، ':'')+fa(p.d)+' '+JM[p.m-1]+' '+fa(p.y);
 }
-if(typeof document!=='undefined'&&typeof document.addEventListener==='function')document.addEventListener('change',event=>{
-  if(!event.target?.matches?.('[data-j]'))return;
-  const p=event.target.closest('.jalali-pick');if(!p)return;
-  const y=+p.querySelector('[data-j="year"]').value,m=+p.querySelector('[data-j="month"]').value;
-  const day=p.querySelector('[data-j="day"]'), old=+day.value,max=kDateDays(y,m),d=Math.min(old,max);
-  if(day.options.length!==max)day.innerHTML=kDateOptions(max,1,d);
-  const f=p.querySelector('input[type=hidden]');f.value=kDateISO(y,m,d);
-  p.querySelector('.jalali-picked').textContent=jdate(f.value)+' '+kDateDigits(y)+(old>max?'؛ روز به آخرین روز معتبر ماه تغییر کرد.':'');
-  f.dispatchEvent(new Event('change',{bubbles:true}));
-});
+function kDatePicker(id,value,name='',options={}){
+  const clear=!!options.clear;
+  const valid=/^\d{4}-\d{2}-\d{2}$/.test(value||'')&&!Number.isNaN(Date.parse(value));
+  const v=valid?value:clear?'':TODAY();
+  const label=options.label||(id.includes('bf-')?'تاریخ بلوک':id.includes('outbox')?'تاریخ واگذاری':id.startsWith('dl-')?'سررسید':'تاریخ کار');
+  const empty=options.empty||'بدون تاریخ';
+  return '<span class="kp-field"><button type="button" class="kp-trigger" id="'+esc(id)+'-day" aria-label="'+esc(label+'، '+kDateDisplay(v,empty))+'" aria-haspopup="dialog" data-kp-field="'+esc(id)+'" data-kp-title="'+esc(label)+'" data-kp-clear="'+clear+'" data-kp-empty="'+esc(empty)+'" data-kp-quick="'+esc(options.quick||'')+'" data-kp-min="'+esc(options.minimum||'')+'">'+
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18"/></svg><span class="kp-value" aria-live="polite">'+esc(kDateDisplay(v,empty))+'</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 7-5 5 5 5"/></svg></button>'+
+    '<input type="hidden" id="'+esc(id)+'"'+(name?' name="'+esc(name)+'"':'')+' value="'+esc(v)+'"></span>';
+}
+function kSetDateField(id,value){
+  const field=document.getElementById(id),button=document.getElementById(id+'-day');
+  if(!field)return;
+  field.value=value||'';
+  if(button){const text=kDateDisplay(value,button.dataset.kpEmpty||'بدون تاریخ'),label=button.querySelector('.kp-value');if(label)label.textContent=text;button.setAttribute('aria-label',button.dataset.kpTitle+'، '+text);}
+}
