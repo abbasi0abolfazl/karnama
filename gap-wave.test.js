@@ -69,7 +69,7 @@ test('export/import/trash/offline wiring', () => {
   assert.match(app, /if\(OFFLINE_BOOT\)\{loadState\(\);return;\}/);
   assert.match(app, /clearSessionHint\(\);\n    resetInMemorySession\(\);/);
   // SW precaches the v5 shell and falls back to it for navigations.
-  assert.match(sw, /karnama-v137-compact-task-picker/);
+  assert.match(sw, /karnama-v138-clock24/);
   for (const f of ['./v5.html', './v5-app.js', './qr.js', './core.js', './manifest.json']) {
     assert.ok(sw.includes(`'${f}'`), `precache missing ${f}`);
   }

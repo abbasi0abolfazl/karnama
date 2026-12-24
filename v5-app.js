@@ -1983,9 +1983,9 @@ function siteAdminSectionHTML(){
   const bak=SITE_ADMIN.backup;
   const bakTxt=!bak?'وضعیت بکاپ معلوم نیست.'
     :bak.ok===null?'هنوز بکاپ زمان‌بندی‌شده‌ای ثبت نشده یا فایل وضعیت در دسترس نیست.'
-    :bak.ok&&!bak.stale?'آخرین بکاپ موفق: '+new Date(bak.lastSuccessAt).toLocaleString('fa-IR-u-ca-persian')
+    :bak.ok&&!bak.stale?'آخرین بکاپ موفق: '+new Date(bak.lastSuccessAt).toLocaleString('fa-IR-u-ca-persian',{hourCycle:'h23'})
     :(bak.ok?'بکاپ کهنه است؛ آخرین موفق: ':'آخرین اجرای بکاپ ناموفق بود؛ آخرین موفق: ')
-      +(bak.lastSuccessAt?new Date(bak.lastSuccessAt).toLocaleString('fa-IR-u-ca-persian'):'هیچ‌وقت')
+      +(bak.lastSuccessAt?new Date(bak.lastSuccessAt).toLocaleString('fa-IR-u-ca-persian',{hourCycle:'h23'}):'هیچ‌وقت')
       +(bak.error?' · '+bak.error:'');
   const bakChip=bak&&bak.ok&&!bak.stale?'<span class="set-chip on">سالم</span>'
     :bak&&bak.ok===null?'<span class="set-chip">نامعلوم</span>'
@@ -2298,11 +2298,12 @@ function openAssigneeTaskForm(t){
   '<div class="field"><label class="check-row" for="at-sooner"><input type="checkbox" id="at-sooner"'+(t.sooner?' checked':'')+'> '+ic('flag','sm')+'بهتر است زودتر انجام شود</label></div>'+
   '<div class="panel-sec private"><h3>'+ic('lock','sm')+'برنامه‌ریزی خصوصی من — فقط خودم می‌بینم</h3>'+
     '<div class="field"><label class="f" for="at-planned-day">تاریخ برنامه‌ریزی من</label>'+kDatePicker('at-planned',t.planned,'',{label:'تاریخ برنامه‌ریزی من',clear:true,quick:'plan'})+'</div>'+
-    '<div class="field"><label class="f" for="at-reminder">ساعت یادآور (اختیاری)</label><input type="time" id="at-reminder" value="'+esc(t.reminder||'')+'"></div>'+
+    '<div class="field"><label class="f" for="at-reminder-hour">ساعت یادآور (اختیاری)</label><input type="hidden" id="at-reminder" value="'+esc(t.reminder||'')+'"></div>'+
     '<div class="field" style="margin-bottom:0"><label class="f" for="at-pnote">یادداشت خصوصی</label><textarea id="at-pnote" maxlength="5000" placeholder="فقط برای خودتان؛ هم‌تیمی‌ها هرگز نمی‌بینند.">'+esc(t.privateNote)+'</textarea></div>'+
   '</div>'+
   '<div class="form-actions"><button type="submit" class="btn primary">ذخیرهٔ تغییرات</button>'+
   '<button type="button" class="btn ghost" data-action="close-dialog">انصراف</button></div></form>');
+  window.kClock('at-reminder','ساعت یادآور');
   $('#assigneeTaskForm').addEventListener('submit',e=>{
     e.preventDefault();
     const newStatus=$('#at-status').value;
@@ -2757,8 +2758,8 @@ function blockFormHTML(b,isEdit){
     '<div class="small muted" style="margin-top:6px">بلوک مشترک در اتاق فضا و تقویم اعضا دیده می‌شود؛ فقط سازنده‌اش می‌تواند ویرایش یا حذفش کند. کارهای مرتبط و برنامه‌ریزی خصوصی شما هرگز به اعضا نشان داده نمی‌شود.</div></div>'+
   '<div class="field"><label class="f" for="bf-date-day">تاریخ شمسی</label>'+kDatePicker('bf-date',b.date||dstr(0),'date')+
   '<div class="small muted" id="bf-date-label" style="margin-top:6px">'+fullLabel(new Date((b.date||dstr(0))+'T12:00:00'))+'</div></div>'+
-  '<div class="grid2"><div class="field"><label class="f" for="bf-start">شروع</label><input type="time" id="bf-start" name="start" required value="'+String(Math.floor(b.start/60)).padStart(2,'0')+':'+String(b.start%60).padStart(2,'0')+'"></div>'+
-  '<div class="field"><label class="f" for="bf-end">پایان</label><input type="time" id="bf-end" name="end" required value="'+String(Math.floor(b.end/60)).padStart(2,'0')+':'+String(b.end%60).padStart(2,'0')+'"></div></div>'+
+  '<div class="grid2 kc-range"><div class="field"><label class="f" for="bf-start-hour">شروع</label><input type="hidden" id="bf-start" name="start" required value="'+String(Math.floor(b.start/60)).padStart(2,'0')+':'+String(b.start%60).padStart(2,'0')+'"></div>'+
+  '<div class="field"><label class="f" for="bf-end-hour">پایان</label><input type="hidden" id="bf-end" name="end" required value="'+String(Math.floor(b.end/60)).padStart(2,'0')+':'+String(b.end%60).padStart(2,'0')+'"></div></div>'+
   '<div class="field"><label class="f" for="bf-rec">تکرار</label><select id="bf-rec" name="recurrence">'+[['','بدون تکرار'],['روزانه','روزانه'],['هفتگی','هفتگی'],['سفارشی','روزهای مشخص هفته']].map(([v,l])=>'<option value="'+v+'"'+(v===b.recurrence?' selected':'')+'>'+l+'</option>').join('')+'</select></div>'+
   '<div class="field" id="bf-days-wrap" '+(b.recurrence==='سفارشی'?'':'hidden')+'><label class="f">روزهای تکرار</label><div class="day-toggles" id="bf-days">'+
     DOW.map((d,i)=>'<button type="button" data-day="'+i+'" aria-pressed="'+((b.weekdays||[]).includes(i))+'">'+d+'</button>').join('')+'</div></div>'+
@@ -2780,6 +2781,22 @@ function openBlockForm(existing,prefill){
     start:prefill.start!=null?prefill.start:9*60,end:prefill.end!=null?prefill.end:10*60,
     recurrence:'',weekdays:[],tasks:[],visibility:prefill.visibility||null};
   openDialog(blockFormHTML(b,!!existing));
+  const fromClock=window.kClock('bf-start','شروع','start');
+  const toClock=window.kClock('bf-end','پایان','end');
+  const duration=document.createElement('small');
+  duration.id='kc-duration';duration.setAttribute('role','status');
+  const row=$('#bf-start').closest('.kc-range');
+  row.after(duration);
+  function updateDuration(){
+    const delta=toClock.minutes()-fromClock.minutes();
+    const invalid=delta<=0;
+    duration.classList.toggle('kc-error',invalid);
+    duration.textContent=!Number.isFinite(delta)?'':invalid?'پایان باید بعد از شروع باشد.':
+      'مدت: '+faNum(Math.floor(delta/60))+' ساعت و '+faNum(delta%60)+' دقیقه';
+    $('#blockForm [type=submit]').disabled=!(delta>0);
+  }
+  row.addEventListener('input',updateDuration);
+  updateDuration();
   $('#bf-date').addEventListener('change',e=>{
     const lab=$('#bf-date-label');
     if(lab&&e.target.value)lab.textContent=fullLabel(new Date(e.target.value+'T12:00:00'));
@@ -2811,8 +2828,8 @@ function openBlockForm(existing,prefill){
     e.preventDefault();
     const fd=new FormData(e.target);
     const title=String(fd.get('title')||'').trim();if(!title){toast('عنوان بلوک را بنویسید.');return;}
-    const parseT=v=>{const p=String(v).split(':');return (+p[0])*60+(+p[1]||0);};
-    const start=parseT(fd.get('start')),end=parseT(fd.get('end'));
+    const start=fromClock.minutes(),end=toClock.minutes();
+    if(!Number.isFinite(start+end))return;
     if(end<=start){toast('زمان پایان باید بعد از شروع باشد.');return;}
     const days=[...document.querySelectorAll('#bf-days [aria-pressed=true]')].map(x=>+x.dataset.day);
     if(String(fd.get('recurrence')||'')==='سفارشی'&&!days.length){toast('برای تکرار «روزهای مشخص هفته» دست‌کم یک روز را انتخاب کنید.');return;}
@@ -2856,12 +2873,13 @@ function openHabitForm(existing){
   '<div class="field"><label class="f">روزهای هفته</label><div class="day-toggles" id="hf-days">'+
     DOW.map((d,i)=>'<button type="button" data-day="'+i+'" aria-pressed="'+days.has(i)+'">'+d+'</button>').join('')+'</div>'+
   '<div class="small muted" style="margin-top:6px">عادت فقط در روزهای انتخاب‌شده انتظار و یادآوری می‌شود؛ هدف هفتگی از شمار این روزها بیشتر نمی‌شود.</div></div>'+
-  '<div class="field"><label class="f" for="hf-reminder">ساعت یادآور (اختیاری)</label><input type="time" id="hf-reminder" name="reminder" value="'+esc(reminderTime)+'">'+
+  '<div class="field"><label class="f" for="hf-reminder-hour">ساعت یادآور (اختیاری)</label><input type="hidden" id="hf-reminder" name="reminder" value="'+esc(reminderTime)+'">'+
   '<div class="small muted" style="margin-top:6px">یادآور در روزهای انتخاب‌شده و همین ساعت ارسال می‌شود؛ اگر اعلان‌ها فعال باشند و عادت آن روز انجام نشده باشد.</div></div>'+
   '<div class="form-actions"><button type="submit" class="btn primary">'+(existing?'ذخیرهٔ تغییرات':'ساختن عادت')+'</button><button type="button" class="btn ghost" data-action="close-dialog">انصراف</button></div></form>');
   document.querySelectorAll('#hf-days button').forEach(btn=>btn.addEventListener('click',()=>{
     btn.setAttribute('aria-pressed',btn.getAttribute('aria-pressed')!=='true');
   }));
+  window.kClock('hf-reminder','ساعت یادآور');
   $('#habitForm').addEventListener('submit',e=>{
     e.preventDefault();const fd=new FormData(e.target);
     const name=String(fd.get('name')||'').trim();if(!name)return;
@@ -3134,7 +3152,7 @@ function viewTaskDetail(){
   const activity=mergeActivity(DB.taskHistory,DB.reports,t.id);
   const isPrivate=item=>item.event==='private_edited';
   const timeline=(items,panelId,tab)=>'<div id="'+panelId+'" '+(ui.detailTab===tab?'':'hidden')+'>'+
-    (items.length?items.map(item=>'<div class="td-hist"><span class="td-hist-when">'+esc(item.at?new Intl.DateTimeFormat('fa-IR-u-ca-persian',{dateStyle:'medium',timeStyle:'short',timeZone:'Asia/Tehran'}).format(item.at):'—')+'</span><span>'+historyLabel(item)+'</span></div>').join('')
+    (items.length?items.map(item=>'<div class="td-hist"><span class="td-hist-when">'+esc(item.at?new Intl.DateTimeFormat('fa-IR-u-ca-persian',{dateStyle:'medium',timeStyle:'short',hourCycle:'h23',timeZone:'Asia/Tehran'}).format(item.at):'—')+'</span><span>'+historyLabel(item)+'</span></div>').join('')
       :'<p class="td-empty">هنوز رویدادی ثبت نشده است.</p>')+'</div>';
   const historyPanel=timeline(activity.filter(item=>!isPrivate(item)),'tdPanelHistory','history');
   const privatePanel=timeline(activity.filter(isPrivate),'tdPanelPrivateHistory','private-history');
@@ -3855,7 +3873,7 @@ function gcalRowInnerHTML(){
   }
   if(GCAL.status==='connected'){
     const last=GCAL.lastSyncAt
-      ?'آخرین همگام‌سازی: '+new Intl.DateTimeFormat('fa-IR-u-ca-persian',{dateStyle:'medium',timeStyle:'short'}).format(new Date(GCAL.lastSyncAt))
+      ?'آخرین همگام‌سازی: '+new Intl.DateTimeFormat('fa-IR-u-ca-persian',{dateStyle:'medium',timeStyle:'short',hourCycle:'h23'}).format(new Date(GCAL.lastSyncAt))
       :'هنوز همگام‌سازی نشده است.';
     const err=GCAL.lastError?'<div class="small" style="color:var(--danger)">آخرین تلاش ناموفق بود ('+esc(GCAL.lastError)+')؛ با «همگام‌سازی اکنون» دوباره تلاش کنید.</div>':'';
     return head+'<div class="small muted">متصل با '+(GCAL.email?esc(GCAL.email):'حساب گوگل')+'. بلوک‌هایتان یک‌طرفه به تقویم اختصاصی گوگل می‌روند. '+last+'</div>'+err+'</div>'+
@@ -4515,6 +4533,8 @@ function resetInMemorySession(){
   closeDialog(true);
 }
 async function doLogout(){
+  // Stop version events before server-side logout can trigger a stale pull.
+  stopLiveUpdates();
   const hadUser=CURRENT_USER?.id;
   // Preserve identity-scoped pending changes under hadUser's own key, then clear active memory.
   if(hadUser&&(lsGet(hadUser,'dirty')||hasPendingDeleted())){

@@ -468,9 +468,12 @@ function decisionRejectPicker(id,key){
   const finish=()=>{pk.classList.remove('show');save();render()};
   let deferDate=addDays(TODAY(),1),deferTime='09:00';
   const schedule=()=>{
-    pkbx.innerHTML=`<h4>چه زمانی دوباره یادآوری کنم؟</h4><div class="defer-calendar">${kDatePicker('defer-date',deferDate,'',{label:'تاریخ یادآوری',minimum:TODAY()})}</div><div class="time-exact defer-footer"><label>ساعت دقیق<input id="defer-time" type="time" step="60" value="${deferTime}"></label><button class="b-gold" id="defer-save">ثبت زمان یادآوری</button></div>`;
+    pkbx.innerHTML=`<h4>چه زمانی دوباره یادآوری کنم؟</h4><div class="defer-calendar">${kDatePicker('defer-date',deferDate,'',{label:'تاریخ یادآوری',minimum:TODAY()})}</div><div class="time-exact defer-footer"><label for="defer-time-hour">ساعت دقیق</label><input id="defer-time" type="hidden" value="${deferTime}"><button class="b-gold" id="defer-save">ثبت زمان یادآوری</button></div>`;
     pkbx.querySelector('#defer-time').onchange=e=>{deferTime=e.target.value};
-    pkbx.querySelector('#defer-save').onclick=()=>{const date=pkbx.querySelector('#defer-date').value,time=pkbx.querySelector('#defer-time').value;if(!date||!time||new Date(date+'T'+time)<=new Date()){toast('یک زمان آینده انتخاب کن.',3000);return}recordDecisionEvent('reject',t,{code:'no-time',date,time});postponeSuggestedTask(t,date,time);finish();toast('یادآوری برای '+kDateDisplay(date)+' ساعت '+fa(time)+' ثبت شد.',4000)};
+    window.kClock?.('defer-time','ساعت دقیق','required');
+    pkbx.querySelector('#defer-save').onclick=()=>{
+      if(pkbx.querySelector('#defer-time').clockValid?.()===false)return;
+      const date=pkbx.querySelector('#defer-date').value,time=pkbx.querySelector('#defer-time').value;if(!date||!time||new Date(date+'T'+time)<=new Date()){toast('یک زمان آینده انتخاب کن.',3000);return}recordDecisionEvent('reject',t,{code:'no-time',date,time});postponeSuggestedTask(t,date,time);finish();toast('یادآوری برای '+kDateDisplay(date)+' ساعت '+fa(time)+' ثبت شد.',4000)};
   };
   const prerequisite=()=>{
     pkbx.innerHTML='<h4>اول چه کاری باید انجام شود؟</h4><div class="decision-custom"><label for="prerequisite-text">پیش‌نیاز را طبیعی توضیح بده</label><textarea id="prerequisite-text" placeholder="مثلاً اول باید فایل‌ها را از مرتضی بگیرم"></textarea><button id="prerequisite-save">ساخت پیش‌نیاز و تغییر پیشنهاد</button></div>';
@@ -1313,7 +1316,7 @@ function followupRetryPicker(task,undoCtx={}){
       <h4>زمان پیگیری «${esc(task.title)}»</h4>
       <div class="defer-calendar followup-calendar">${kDatePicker('followup-date',pickDate,'',{label:'تاریخ پیگیری',minimum:today,quick:'none'})}</div>
       <div class="followup-fields">
-        <div class="followup-time-row"><label for="followup-time">ساعت پیگیری (اختیاری)</label><input id="followup-time" class="team-input" type="time" step="60" value="${esc(pickTime)}"></div>
+        <div class="followup-time-row"><label for="followup-time-hour">ساعت پیگیری (اختیاری)</label><input id="followup-time" class="team-input" type="hidden" value="${esc(pickTime)}"></div>
         <textarea id="followup-note" rows="1" placeholder="یادداشت کوتاه اختیاری (مثلاً جواب نداد)">${esc(pickNote)}</textarea>
         <div class="clarify-actions">
           <button type="button" id="followup-back">بازگشت</button>
@@ -1325,7 +1328,10 @@ function followupRetryPicker(task,undoCtx={}){
     if(timeEl)timeEl.onchange=()=>{pickTime=timeEl.value};
     if(noteEl)noteEl.oninput=()=>{pickNote=noteEl.value};
     pkbx.querySelector('#followup-back').onclick=()=>askFollowupTask(task,undoCtx);
+    window.kClock?.('followup-time','پیگیری');
     pkbx.querySelector('#followup-save').onclick=()=>{
+      if(pkbx.querySelector('#followup-time').clockValid?.()===false)return;
+
       createFollowupRetry(task,{
         date:pkbx.querySelector('#followup-date').value,
         time:timeEl?timeEl.value:pickTime,
@@ -1862,8 +1868,8 @@ function delegatedReschedulePicker(t){
       <h4>پیشنهاد تغییر زمان برای «${esc(t.title)}»</h4>
       <div class="defer-calendar">${kDatePicker('reschedule-date',resDate,'',{label:'تاریخ پیشنهادی',minimum:today})}</div>
       <div class="decision-custom">
-        <label for="reschedule-time">ساعت پیشنهادی (اختیاری)</label>
-        <input id="reschedule-time" class="team-input" type="time" step="60" value="${esc(resTime)}">
+        <label for="reschedule-time-hour">ساعت پیشنهادی (اختیاری)</label>
+        <input id="reschedule-time" class="team-input" type="hidden" value="${esc(resTime)}">
         <label for="reschedule-note">توضیح کوتاه برای فرستنده (اختیاری)</label>
         <textarea id="reschedule-note" rows="2" placeholder="مثلاً تداخل با جلسه دارم">${esc(resNote)}</textarea>
         <div class="clarify-actions">
@@ -1876,7 +1882,10 @@ function delegatedReschedulePicker(t){
     if(timeEl)timeEl.onchange=()=>{resTime=timeEl.value};
     if(noteEl)noteEl.oninput=()=>{resNote=noteEl.value};
     pkbx.querySelector('#reschedule-cancel').onclick=()=>delegatedTaskPicker(t);
+    window.kClock?.('reschedule-time','زمان پیشنهادی');
     pkbx.querySelector('#reschedule-submit').onclick=()=>{
+      if(pkbx.querySelector('#reschedule-time').clockValid?.()===false)return;
+
       resDate=pkbx.querySelector('#reschedule-date').value;
       const submitBtn=pkbx.querySelector('#reschedule-submit');
       const finalTime=String(timeEl?timeEl.value:resTime).trim()||null;
@@ -2095,7 +2104,7 @@ function renderCalendarSettings(){
     syncBtn.hidden=false;
     discBtn.hidden=false;
     const syncInfo=cal.lastSyncAt
-      ? ' · آخرین همگام‌سازی: '+new Date(cal.lastSyncAt).toLocaleString('fa-IR',{hour:'2-digit',minute:'2-digit',month:'short',day:'numeric'})
+      ? ' · آخرین همگام‌سازی: '+new Date(cal.lastSyncAt).toLocaleString('fa-IR',{hourCycle:'h23',hour:'2-digit',minute:'2-digit',month:'short',day:'numeric'})
       : '';
     statusEl.textContent=`متصل به ${cal.email||'حساب گوگل'} · تقویم «chika»${syncInfo}${cal.lastError?` (${cal.lastError})`:''}`;
   }else{
@@ -2326,8 +2335,8 @@ function openOutboxEditModal({heading,sample,onSave,successMsg}){
       <input id="outbox-edit-title" class="team-input" value="${esc(sample.title||'')}">
       <label for="outbox-edit-date-day">تاریخ شمسی</label>
       ${kDatePicker("outbox-edit-date",sample.date||TODAY())}
-      <label for="outbox-edit-time">ساعت (اختیاری)</label>
-      <input id="outbox-edit-time" class="team-input" type="time" step="60" value="${esc(sample.time||'')}">
+      <label for="outbox-edit-time-hour">ساعت (اختیاری)</label>
+      <input id="outbox-edit-time" class="team-input" type="hidden" value="${esc(sample.time||'')}">
       <label for="outbox-edit-priority">اولویت</label>
       <select id="outbox-edit-priority" class="team-input">
         ${PRI.map((label,i)=>`<option value="${i}" ${toClientPriority(sample.priority)===i?'selected':''}>${label}</option>`).join('')}
@@ -2339,7 +2348,9 @@ function openOutboxEditModal({heading,sample,onSave,successMsg}){
       </div>
     </div>`;
   pkbx.querySelector('#outbox-edit-cancel').onclick=()=>pk.classList.remove('show');
+  window.kClock?.('outbox-edit-time','ویرایش ساعت');
   pkbx.querySelector('#outbox-edit-save').onclick=()=>{
+    if(pkbx.querySelector('#outbox-edit-time').clockValid?.()===false)return;
     const title=pkbx.querySelector('#outbox-edit-title').value.trim();
     const date=pkbx.querySelector('#outbox-edit-date').value||sample.date;
     const time=pkbx.querySelector('#outbox-edit-time').value||null;
@@ -3026,7 +3037,7 @@ function syncAndroidReminders() {
       body: JSON.stringify({subscription: subscription.toJSON(), times}),
     });
     const next = result.next && new Date(Math.max(Date.now(), result.nextAt ?? result.next - reminderLeadMs))
-      .toLocaleString('fa-IR', {hour:'2-digit', minute:'2-digit', month:'short', day:'numeric'});
+      .toLocaleString('fa-IR', {hourCycle:'h23',hour:'2-digit', minute:'2-digit', month:'short', day:'numeric'});
     const diagnostic = result.diagnostic;
     let message = next ? `نوبت ارسال بعدی ${next} است.` : 'هیچ کار ساعت‌داری برای ارسال در صف نیست.';
     if (diagnostic) {

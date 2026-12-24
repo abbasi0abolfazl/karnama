@@ -9,7 +9,7 @@ ROOT=Path(__file__).resolve().parent
 with sync_playwright() as pw:
     browser=pw.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH'))
     for width,height in [(320,568),(390,640),(525,552),(768,700),(1440,900)]:
-        page=browser.new_page(viewport={'width':width,'height':height},timezone_id='Asia/Tehran')
+        page=browser.new_page(locale=os.getenv('CLOCK_LOCALE','fa-IR'),viewport={'width':width,'height':height},timezone_id='Asia/Tehran')
         page.set_default_timeout(6000)
         errors=[]
         page.on('pageerror',lambda e:errors.append(str(e)))
@@ -59,7 +59,8 @@ with sync_playwright() as pw:
           document.getElementById('pick').classList.add('show');
           followupRetryPicker(t);
         }""")
-        page.locator('#followup-time').fill('15:30')
+        page.locator('#followup-time-hour').fill('۱۵')
+        page.locator('#followup-time-minute').fill('٣٠')
         page.locator('#followup-note').fill('نمونهٔ یادداشت')
         page.locator('#followup-date-day').click()
         expect(d.locator('[data-kp-date="2026-12-22"]')).to_be_disabled()
@@ -68,6 +69,26 @@ with sync_playwright() as pw:
         expect(page.locator('#followup-date')).to_have_value('2026-12-27')
         expect(page.locator('#followup-time')).to_have_value('15:30')
         expect(page.locator('#followup-note')).to_have_value('نمونهٔ یادداشت')
+        for field,setup in [
+            ('reschedule-time',"delegatedReschedulePicker({id:43,date:TODAY(),meta:{delegated:{}}})"),
+            ('outbox-edit-time',"openOutboxEditModal({heading:'آزمایش',sample:{title:'نمونه',date:TODAY()}})"),
+            ('defer-time',"""S.tasks.push({id:44,title:'نمونه',date:TODAY(),meta:{domain:S.space}});
+              decisionRejectPicker(44,'');document.querySelector('#reject-time').click()"""),
+        ]:
+            page.evaluate('()=>{'+setup+'}')
+            hour=page.locator('#'+field+'-hour')
+            hour.fill('۲۴')
+            page.fill('#'+field+'-minute','00')
+            assert not hour.evaluate('e=>e.validity.valid')
+            hour.fill('١٣')
+            page.fill('#'+field+'-minute','۳۷')
+            expect(page.locator('#'+field)).to_have_value('13:37')
+            assert hour.evaluate('e=>e.closest(".kc-box").scrollWidth<=e.closest(".kc-box").clientWidth+1')
+            if field!='defer-time':
+                page.locator('#pick .kc-clear').click()
+                expect(page.locator('#'+field)).to_have_value('')
+            else:
+                assert not page.locator('#pick .kc-clear').count()
         assert not errors, errors
         print(f'{width}px: date cancel/confirm, time, recurrence end, follow-up state PASS')
         page.close()

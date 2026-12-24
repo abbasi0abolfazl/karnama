@@ -30,7 +30,19 @@ class H(http.server.SimpleHTTPRequestHandler):
         req = urllib.request.Request('http://127.0.0.1:18299' + self.path, data=body, method=self.command,
             headers={k: v for k, v in self.headers.items() if k.lower() not in ('host', 'content-length')})
         try:
-            with urllib.request.urlopen(req) as r: data = r.read(); code = r.status; hdrs = r.headers
+            with urllib.request.urlopen(req) as r:
+                if r.headers.get_content_type() == 'text/event-stream':
+                    self.send_response(r.status)
+                    self.send_header('Content-Type', 'text/event-stream')
+                    self.end_headers()
+                    try:
+                        while chunk := r.read1(4096):
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass  # navigation closes the browser stream
+                    return
+                data = r.read(); code = r.status; hdrs = r.headers
         except urllib.error.HTTPError as e:
             data = e.read(); code = e.code; hdrs = e.headers
         self.send_response(code)
@@ -38,7 +50,7 @@ class H(http.server.SimpleHTTPRequestHandler):
             if k.lower() not in ('transfer-encoding', 'content-length', 'connection'): self.send_header(k, v)
         self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
     def do_GET(self):
-        if self.path.startswith(('/api/', '/workspace/', '/health', '/ready')): return self._proxy()
+        if self.path.startswith(('/api/', '/workspace/', '/site/', '/auth/', '/calendar/', '/health', '/ready')): return self._proxy()
         if self.path == '/': self.path = '/v5.html'
         return super().do_GET()
     do_POST = _proxy; do_PATCH = _proxy; do_DELETE = _proxy; do_PUT = _proxy
@@ -68,7 +80,7 @@ try:
         raise RuntimeError("Backend did not become ready")
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch()
+        browser = pw.chromium.launch(executable_path=os.getenv('KARNAMA_CHROMIUM'))
         ctx = browser.new_context(viewport={"width": 1366, "height": 900})
         page = ctx.new_page()
         errors = []
@@ -77,7 +89,7 @@ try:
             if m.type == "error":
                 if expecting_offline["on"] and "net::ERR_FAILED" in m.text:
                     return
-                errors.append(m.text)
+                errors.append(m.text+' '+m.location.get('url','').split('?')[0])
         page.on("console", on_console)
         page.on("pageerror", lambda e: errors.append(str(e)))
 
@@ -85,16 +97,27 @@ try:
         page.goto("http://127.0.0.1:18298/")
         page.wait_for_selector("#authForm", timeout=10000)
         page.fill("input[name=displayName]", "ابوالفضل")
-        page.fill("input[name=workspaceName]", "آزمایشگاه الف")
+
         page.fill("input[name=bootstrapSecret]", BOOT_SECRET)
         page.click("#authForm button[type=submit]")
         page.wait_for_timeout(1200)
         check("A bootstrapped & title clean", page.title() == "کارنامه", page.title())
 
+        # Owner bootstrap now creates a personal workspace only.
+        ws1 = page.evaluate("""async () => {
+            const st = await fetch('/workspace/status').then(r=>r.json());
+            const r = await fetch('/api/v5/workspaces', {
+                method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':st.csrfToken},
+                body:JSON.stringify({name:'آزمایشگاه الف',color:'#7CC7F2'})
+            }).then(r=>r.json());
+            return r.workspace.id;
+        }""")
+        page.reload()
+        page.wait_for_selector('#sideNav [data-nav=settings]')
         # 2. Settings account display (C4)
         page.click("[data-nav=settings]")
         page.wait_for_timeout(300)
-        acc_text = page.inner_text("#accountInfo")
+        acc_text = page.inner_text(".set-account-card")
         check("settings shows live account name", "ابوالفضل" in acc_text and "بررسی" not in acc_text, acc_text)
         page.screenshot(path=os.path.join(SHOT_DIR, "p31-settings-1366.png"))
 
@@ -156,8 +179,10 @@ try:
         page.click("[data-action=new-block]")
         page.wait_for_selector("#bf-title")
         page.fill("#bf-title", "بلوک موقت حذف")
-        page.fill("#bf-start", "10:00")
-        page.fill("#bf-end", "11:00")
+        page.fill("#bf-start-hour", "10")
+        page.fill("#bf-start-minute", "00")
+        page.fill("#bf-end-hour", "11")
+        page.fill("#bf-end-minute", "00")
         page.click("#blockForm button[type=submit]")
         page.wait_for_timeout(1300)
         page.click("[data-action=edit-block]")
@@ -177,7 +202,7 @@ try:
         page.click("[data-action=cal-month-nav][data-dir='1']")
         page.wait_for_timeout(200)
         m1 = page.inner_text("#main h2.sec")
-        page.click("[data-action=cal-month-today]")
+        page.click("[data-action=cal-today]")
         page.wait_for_timeout(200)
         m_back = page.inner_text("#main h2.sec")
         cal_leap = page.evaluate("""() => ({
@@ -256,7 +281,7 @@ try:
         invite_and_pair = page.evaluate(f"""async () => {{
             const st = await fetch('/workspace/status').then(r=>r.json());
             const h = {{'Content-Type': 'application/json', 'X-CSRF-Token': st.csrfToken}};
-            const inv = await fetch('/workspace/invitations', {{method:'POST', credentials:'same-origin', headers:h, body:'{{}}'}}).then(r=>r.json());
+            const inv = await fetch('/workspace/invitations', {{method:'POST', credentials:'same-origin', headers:h, body:JSON.stringify({{workspaceId:{json.dumps(ws1)}}})}}).then(r=>r.json());
             const pair = await fetch('/workspace/devices/pair', {{method:'POST', credentials:'same-origin', headers:h, body:JSON.stringify({{deviceName:'A-relogin'}})}}).then(r=>r.json());
             const v5 = await fetch('/api/v5/state', {{credentials:'same-origin'}}).then(r=>r.json());
             const sharedWs = v5.workspaces.find(w => w.name === 'آزمایشگاه الف');
@@ -286,13 +311,16 @@ try:
         # User A logs out
         page.click("[data-nav=settings]")
         page.wait_for_timeout(200)
+        page.click('.set-account-card')
+        page.once('dialog',lambda d:d.accept())
         page.click("[data-action=logout]")
         page.wait_for_selector("#authForm", timeout=5000)
 
         # User B logs in on the SAME browser (same localStorage!)
-        page.fill("input[name=displayName]", "سارا")
-        page.fill("input[name=token]", invite_and_pair["inviteToken"])
-        page.click("#authForm button[type=submit]")
+        page.click('[data-auth-method=invite]')
+        page.fill("#authFormInvite input[name=displayName]", "سارا")
+        page.fill("#authFormInvite input[name=token]", invite_and_pair["inviteToken"])
+        page.click("#authFormInvite button[type=submit]")
         page.wait_for_timeout(1500)
         b_body = page.inner_text("body")
         xss_triggered = page.evaluate("Boolean(window.__xss)")
@@ -308,9 +336,10 @@ try:
         # User B logs out, User A logs back in via pairing code -> A recovers offline task!
         page.click("[data-nav=settings]")
         page.wait_for_timeout(200)
+        page.click('.set-account-card')
+        page.once('dialog',lambda d:d.accept())
         page.click("[data-action=logout]")
         page.wait_for_selector("#authForm", timeout=5000)
-        page.fill("input[name=displayName]", "ابوالفضل")
         page.fill("input[name=pairCode]", invite_and_pair["pairCode"])
         page.click("#authForm button[type=submit]")
         page.wait_for_timeout(1600)

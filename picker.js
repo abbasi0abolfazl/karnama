@@ -113,6 +113,54 @@ function openTime(options){
   if(clear)el('[data-kp-clear]').onclick=()=>finish(null,true);
   el('[data-kp-confirm]').onclick=()=>{const v=read();if(!v){el('.kp-error').textContent='ساعت باید بین ۰۰ تا ۲۳ و دقیقه بین ۰۰ تا ۵۹ باشد.';return}finish(String(v.h).padStart(2,'0')+':'+String(v.m).padStart(2,'0'),true)};
 }
+// Keep the canonical value on the original field for FormData and legacy handlers.
+window.kClock=function(id,label,mode='optional'){
+  const field=document.getElementById(id);
+  const optional=mode==='optional', end=mode==='end';
+  const box=document.createElement('span');
+  box.className='kc-box';
+  box.innerHTML='<span class="kc-pair" dir="ltr"><input type="text" inputmode="numeric" maxlength="2" placeholder="ــ"><span>:</span><input type="text" inputmode="numeric" maxlength="2" placeholder="ــ"></span>'+
+    (optional?'<button type="button" class="kc-clear">بدون ساعت</button>':'')+
+    '<small role="status"></small>';
+  field.after(box);
+  const inputs=[...box.querySelectorAll('input')], status=box.querySelector('small');
+  status.id=id+'-message';
+  const fa=s=>s.replace(/[0-9]/g,d=>'۰۱۲۳۴۵۶۷۸۹'[+d]);
+  const parts=digits(field.value).split(':');
+  function sync(){
+    const [h,m]=inputs.map(i=>digits(i.value));
+    const empty=optional&&!h&&!m;
+    const valid=empty||(/^\d{1,2}$/.test(h)&&/^\d{1,2}$/.test(m)&&+m<60&&(+h<24||(end&&+h===24&&+m===0)));
+    const message=valid?'':end?'پایان تا ۲۴:۰۰ مجاز است.':'ساعت ۰۰ تا ۲۳ و دقیقه ۰۰ تا ۵۹';
+    status.textContent=message;
+    inputs.forEach(i=>{i.setCustomValidity(message);i.setAttribute('aria-invalid',String(!valid))});
+    if(valid){
+      const value=empty?'':h.padStart(2,'0')+':'+m.padStart(2,'0');
+      if(field.value!==value){
+        field.value=value;
+        field.dispatchEvent(new Event('change',{bubbles:true}));
+      }
+    }
+    return valid;
+  }
+  inputs.forEach((input,i)=>{
+    input.id=id+(i?'-minute':'-hour');
+    input.setAttribute('aria-label',label+(i?'، دقیقه':'، ساعت'));
+    input.setAttribute('aria-describedby',status.id);
+    input.required=!optional;
+    input.value=fa(parts[i]||'');
+    input.onfocus=()=>input.select();
+    input.oninput=()=>{input.value=fa(digits(input.value));sync()};
+    input.onblur=()=>{
+      if(/^\d$/.test(digits(input.value)))input.value='۰'+input.value;
+      sync();
+    };
+  });
+  if(optional)box.querySelector('button').onclick=()=>{inputs.forEach(i=>i.value='');sync();inputs[0].focus()};
+  field.clockValid=()=>sync()||inputs[0].reportValidity();
+  sync();
+  return {inputs,minutes:()=>inputs.some(i=>!i.validity.valid)?NaN:+digits(inputs[0].value)*60+ +digits(inputs[1].value)};
+};
 window.kOpenDate=openDate;window.kOpenTime=openTime;
 document.addEventListener('click',e=>{
   const b=e.target.closest('[data-kp-field]');if(!b||b.disabled)return;
