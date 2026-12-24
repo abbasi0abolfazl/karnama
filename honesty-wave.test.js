@@ -78,9 +78,11 @@ test('honesty: now bar refreshes; join/pair logged-in not silent', () => {
 });
 
 test('sync protection: local-save failure surfaced; conflict pre-check', () => {
-  assert.match(source, /function noteLocalSaveFailure\(\)/);
+  assert.match(source, /function noteLocalSaveFailure\(errCode\)/);
   assert.match(source, /ذخیره روی این دستگاه ناموفق بود/);
-  assert.match(source, /if\(!LOCAL_SAVE_FAILED\)setSync\('ذخیرهٔ محلی/);
+  assert.match(source, /function persistLocalSnapshot\(/);
+  assert.match(source, /function renderSyncNotice\(/);
+  assert.match(source, /if\(!LOCAL_SAVE_FAILED&&!LOCAL_CACHE_CORRUPT\)/);
   assert.match(source, /Conflict pre-check/);
   assert.match(source, /conflictWarnedVersion/);
   // stale reminderAt twin no longer travels in sync payload
@@ -105,5 +107,5 @@ test('owner settings: backup indicator + recovery issue wiring', () => {
   assert.match(source, /api\('\/site\/backup-status'\)/);
   assert.match(source, /data-action="site-user-recovery"/);
   assert.match(source, /کد بازیابی: '.*hasRecoveryCode/);
-  assert.match(sw, /karnama-v138-clock24/);
+  assert.match(sw, /karnama-v141-phase1-multitab/);
 });

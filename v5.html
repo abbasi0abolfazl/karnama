@@ -373,8 +373,17 @@ label.f{display:block;font-size:13.5px;font-weight:700;color:var(--muted);margin
 .toast{background:#20242D;border:1px solid var(--border2);border-radius:13px;padding:12px 16px;display:flex;gap:14px;align-items:center;box-shadow:0 14px 40px rgba(0,0,0,.5);width:100%;font-size:14.5px}
 /* Sync error banner: the sidebar status is hidden on mobile/tablet, so
    errors surface here at every width until sync succeeds again. */
-.sync-banner{position:fixed;top:12px;right:50%;transform:translateX(50%);z-index:120;width:min(520px,92vw);background:#2A1D1A;border:1px solid rgba(255,138,122,.55);color:#FFC9C0;border-radius:13px;padding:11px 16px;font-size:14px;font-weight:700;text-align:center;box-shadow:0 14px 40px rgba(0,0,0,.5)}
+.sync-banner{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:10px 14px 0;background:#2A1D1A;border:1px solid #A35C50;color:#FFC9C0;border-radius:14px;padding:12px 14px;font-size:13.5px;line-height:1.65;text-align:right;overflow-wrap:anywhere}
+.sync-banner[data-mode="ok"]{background:#192318;border-color:#4C6938;color:#CBF58D}
+.sync-banner[data-mode="wait"]{background:#242118;border-color:#765D32;color:#FFE1A2}
 .sync-banner[hidden]{display:none}
+.sync-banner-copy{min-width:0;flex:1 1 200px}
+.sync-banner-copy strong{display:block;font-size:14.5px;font-weight:800;margin-bottom:2px}
+.sync-banner-copy p{margin:0;font-size:13px;line-height:1.65}
+.sync-retry{min-height:44px;padding:8px 16px;border-radius:10px;border:1px solid rgba(255,255,255,.18);background:#FFF1ED;color:#301D19;font:inherit;font-size:13.5px;font-weight:800;cursor:pointer;white-space:nowrap;flex:none}
+.sync-banner[data-mode="wait"] .sync-retry{background:#FFE1A2;color:#241D11}
+.sync-retry:focus-visible{outline:2px solid var(--lime);outline-offset:3px}
+.sync-retry[hidden]{display:none}
 .toast .grow{flex:1}
 .toast .undo{color:var(--lime);font-weight:800;padding:8px 10px;min-height:40px}
 .sheet-item{display:flex;align-items:center;gap:12px;width:100%;padding:14px 8px;font-size:16px;font-weight:700;border-bottom:1px solid var(--border);min-height:54px;text-align:start}
@@ -847,12 +856,20 @@ kbd{font-family:ui-monospace,Consolas,monospace;background:var(--surface2);borde
     <nav id="sideNav"></nav>
     <div class="side-foot"><span class="sync-dot" aria-hidden="true"></span><span id="syncStatus" role="status">در حال اتصال…</span></div>
   </aside>
-  <div class="main"><main class="content" id="main" tabindex="-1"></main></div>
+  <div class="main">
+    <section class="sync-banner" id="syncBanner" data-mode="wait" role="alert" aria-live="assertive" hidden>
+      <div class="sync-banner-copy">
+        <strong id="syncBannerTitle"></strong>
+        <p id="syncBannerMsg"></p>
+      </div>
+      <button type="button" id="syncRetry" class="sync-retry" data-action="retry-sync" hidden>تلاش دوباره</button>
+    </section>
+    <main class="content" id="main" tabindex="-1"></main>
+  </div>
 </div>
 <nav class="bottomnav" id="bottomNav" aria-label="ناوبری اصلی"></nav>
 <div class="auth-wrap" id="authWrap" hidden></div>
 <div class="dialog-wrap" id="dialogWrap"><div class="dialog" role="dialog" aria-modal="true" id="dialogBox"></div></div>
-<div class="sync-banner" id="syncBanner" role="alert" hidden></div>
 <div class="toast-zone" id="toastZone" aria-live="polite"></div>
 <script src="/core.js" defer></script>
 <script src="/picker.js" defer></script>

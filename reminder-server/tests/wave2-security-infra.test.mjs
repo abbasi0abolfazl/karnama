@@ -640,7 +640,9 @@ test('W2.6-WS-DELETE: dirty-at-delete stale sync cannot resurrect the workspace'
 test('W2.6-WS-DELETE: workspace management waits for dirty task writes instead of discarding them', () => {
   const app = fs.readFileSync(path.resolve(import.meta.dirname, '../../v5-app.js'), 'utf8');
   assert.match(app, /async function workspaceSaveBarrier\(\)/);
-  assert.match(app, /!lsGet\(actor,'dirty'\)&&!hasPendingDeleted\(\)/);
+  assert.match(app, /!hasUnsyncedLocal\(actor\)/);
+  assert.match(app, /function hasUnsyncedLocal\(/);
+  assert.match(app, /lsGet\(uid,'dirty'\)==='1'/);
   assert.match(app, /method:'DELETE'/);
   assert.doesNotMatch(app, /clearDirty\(\);/);
 });

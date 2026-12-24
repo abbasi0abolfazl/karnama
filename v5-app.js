@@ -524,11 +524,247 @@ function lsGet(userId,key){
    محلی». Surface a persistent banner + throttled toast; cleared by the
    next successful local write. */
 let LOCAL_SAVE_FAILED=false;
+let LOCAL_SAVE_ERROR=null; // 'quota' | 'blocked' | 'remove' | 'corrupt' | null
+let LOCAL_CACHE_CORRUPT=false;
+let LOCAL_SAFE_SEQ=0;
+let SERVER_SYNCED_SEQ=0;
+let PERSISTED_DIRTY=false;
+// Each save is an immutable, identity-scoped delta before any async lock.
+// A snapshot is a compacted view of those deltas, not a competing tab's
+// full in-memory copy. Only short storage operations use the snapshot lock.
+let LOCAL_VIEW=null;
+let LOCAL_VIEW_DELETED=null;
+let LOCAL_RAW=null;
+let LOCAL_APPLIED=[];
+let LOCAL_DRAFTS=[];
+let LOCAL_DRAFT_ORDER=0;
+const localClone=x=>x===undefined?undefined:JSON.parse(JSON.stringify(x));
+const localEqual=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+function resetLocalCoordination(){
+  LOCAL_VIEW=null;LOCAL_VIEW_DELETED=null;LOCAL_RAW=null;
+  LOCAL_APPLIED=[];LOCAL_DRAFTS=[];
+}
+function rememberLocalView(){
+  LOCAL_VIEW=localClone(DB);
+  LOCAL_VIEW_DELETED=cloneDeleted(PENDING_DELETED);
+}
+// Keep references captured by existing edit forms and undo callbacks alive
+// when another tab refreshes the data. Deleted entities stay detached.
+function updateLocalRecord(target,source){
+  for(const key of Object.keys(target))if(!Object.hasOwn(source,key))delete target[key];
+  for(const [key,value] of Object.entries(source)){
+    const previous=target[key];
+    if(Array.isArray(value)&&Array.isArray(previous)&&value.concat(previous).every(x=>x&&typeof x.id==='string')){
+      const indexed=new Map(previous.map(x=>[x.id,x]));
+      target[key]=value.map(x=>{const old=indexed.get(x.id);return old?updateLocalRecord(old,x):localClone(x);});
+    }else if(value&&previous&&typeof value==='object'&&typeof previous==='object'&&!Array.isArray(value)&&!Array.isArray(previous)){
+      target[key]=updateLocalRecord(previous,value);
+    }else target[key]=localClone(value);
+  }
+  return target;
+}
+function localDelta(before,after){
+  const patch={};
+  for(const key of new Set([...Object.keys(before||{}),...Object.keys(after||{})])){
+    if(key==='taskHistory')continue;
+    const a=before?.[key],b=after?.[key];
+    if(localEqual(a,b))continue;
+    if(Array.isArray(a)&&Array.isArray(b)&&a.concat(b).every(x=>x&&typeof x.id==='string')){
+      const old=new Map(a.map(x=>[x.id,x]));
+      const next=new Map(b.map(x=>[x.id,x]));
+      patch[key]={entities:true,remove:a.filter(x=>!next.has(x.id)).map(x=>x.id),
+        put:b.filter(x=>!localEqual(old.get(x.id),x)).map(x=>({
+          id:x.id,add:!old.has(x.id),value:x,
+          fields:old.has(x.id)?Object.fromEntries(Object.entries(x).filter(([k,v])=>!localEqual(old.get(x.id)[k],v))):null,
+          unset:old.has(x.id)?Object.keys(old.get(x.id)).filter(k=>!Object.hasOwn(x,k)):[],
+        }))};
+    }else if(a&&b&&!Array.isArray(a)&&!Array.isArray(b)&&typeof a==='object'&&typeof b==='object'){
+      patch[key]={object:true,put:Object.fromEntries(Object.entries(b).filter(([k,v])=>!localEqual(a[k],v))),
+        remove:Object.keys(a).filter(k=>!Object.hasOwn(b,k))};
+    }else patch[key]={value:b};
+  }
+  return patch;
+}
+function applyLocalDelta(state,patch){
+  const next=localClone(state);
+  for(const [key,op] of Object.entries(patch||{})){
+    // Only recognized state fields are eligible for local replay.
+    if(!Object.hasOwn(next,key)||key==='taskHistory')continue;
+    if(op.entities){
+      const removed=new Set(op.remove);
+      next[key]=(next[key]||[]).filter(x=>!removed.has(x.id));
+      for(const item of op.put){
+        const i=next[key].findIndex(x=>x.id===item.id);
+        if(i>=0){
+          if(item.add||!item.fields)next[key][i]=localClone(item.value);
+          else{
+            Object.assign(next[key][i],localClone(item.fields));
+            for(const k of item.unset||[])delete next[key][i][k];
+          }
+        }
+        // An edit based on an already-deleted entity cannot resurrect it.
+        else if(item.add)next[key].unshift(localClone(item.value));
+      }
+    }else if(op.object){
+      next[key]=Object.assign({},next[key],op.put);
+      for(const k of op.remove)delete next[key][k];
+    }else next[key]=localClone(op.value);
+  }
+  return next;
+}
+function applyDeletedDelta(target,before,after){
+  const out=cloneDeleted(target);
+  for(const k of Object.keys(out)){
+    const old=new Set(before?.[k]||[]),next=new Set(after?.[k]||[]);
+    out[k]=out[k].filter(id=>!(old.has(id)&&!next.has(id)));
+    for(const id of next)if(!old.has(id)&&!out[k].includes(id))out[k].push(id);
+  }
+  return out;
+}
+function snapshotEnvelope(raw){
+  if(!raw)return null;
+  try{
+    const e=JSON.parse(raw);
+    return e&&e.__karnamaSnapshot===2&&Array.isArray(e.state?.tasks)&&Array.isArray(e.state?.workspaces)&&(!Object.hasOwn(e,'applied')||Array.isArray(e.applied))?e:null;
+  }catch(e){return null;}
+}
+function draftPrefix(uid){return storagePrefix(uid)+':mutation:';}
+function stageLocalMutation(uid){
+  if(!LOCAL_VIEW)rememberLocalView();
+  const patch=localDelta(LOCAL_VIEW,DB);
+  const before=LOCAL_VIEW_DELETED,after=cloneDeleted(PENDING_DELETED);
+  if(!Object.keys(patch).length&&localEqual(before,after))return;
+  const id=crypto.randomUUID?crypto.randomUUID():uid+'-'+Date.now()+'-'+Math.random().toString(36).slice(2);
+  const draft={id,order:LOCAL_DRAFT_ORDER=Math.max(Date.now(),LOCAL_DRAFT_ORDER+1),patch,before,after};
+  const record=localClone(draft);
+  try{
+    localStorage.setItem(draftPrefix(uid)+id,JSON.stringify(record));
+  }catch(e){
+    LOCAL_DRAFTS.push(record);
+    noteLocalSaveFailure(classifyStorageError(e));
+  }
+  rememberLocalView();
+}
+function readLocalDrafts(uid){
+  const found=new Map(LOCAL_DRAFTS.map(d=>[d.id,d]));
+  try{
+    const prefix=draftPrefix(uid);
+    for(let i=0;i<localStorage.length;i++){
+      const key=localStorage.key(i);
+      if(!key?.startsWith(prefix))continue;
+      const raw=localStorage.getItem(key);
+      if(!raw)continue;
+      const d=JSON.parse(raw);
+      if(d?.id===key.slice(prefix.length)&&d.patch&&d.before&&d.after)found.set(d.id,d);
+      else throw new Error('invalid mutation');
+    }
+  }catch(e){
+    LOCAL_SAVE_FAILED=true;LOCAL_SAVE_ERROR=e?.name==='SecurityError'?'blocked':'corrupt';
+    return null;
+  }
+  return [...found.values()].sort((a,b)=>a.order-b.order||a.id.localeCompare(b.id));
+}
+function unappliedLocalDrafts(uid){
+  const raw=lsGet(uid,'snapshot');
+  const applied=new Set(raw===LOCAL_RAW?LOCAL_APPLIED:(snapshotEnvelope(raw)?.applied||[]));
+  if(LOCAL_DRAFTS.some(d=>!applied.has(d.id)))return true;
+  try{
+    const prefix=draftPrefix(uid);
+    for(let i=0;i<localStorage.length;i++){
+      const key=localStorage.key(i);
+      if(key?.startsWith(prefix)&&!applied.has(key.slice(prefix.length)))return true;
+    }
+  }catch(e){}
+  return false;
+}
+function hasLocalDrafts(uid){
+  if(LOCAL_DRAFTS.length)return true;
+  if(!uid)return false;
+  try{
+    const prefix=draftPrefix(uid);
+    for(let i=0;i<localStorage.length;i++)if(localStorage.key(i)?.startsWith(prefix))return true;
+  }catch(e){}
+  return false;
+}
+// Under the snapshot lock: read the latest durable state and replay only
+// new drafts. Already compacted draft IDs make cleanup crash-safe.
+function reconcileLocalSnapshot(uid){
+  const raw=lsGet(uid,'snapshot'),env=snapshotEnvelope(raw);
+  if(raw&&!env){LOCAL_CACHE_CORRUPT=true;LOCAL_SAVE_FAILED=true;LOCAL_SAVE_ERROR='corrupt';return false;}
+  const drafts=readLocalDrafts(uid);
+  if(!drafts)return false;
+  const applied=new Set(raw===LOCAL_RAW?LOCAL_APPLIED:(env?.applied||[]));
+  const pending=drafts.filter(d=>!applied.has(d.id));
+  if(raw!==LOCAL_RAW&&env){
+    updateLocalRecord(DB,ensureShape(localClone(env.state)));
+    PENDING_DELETED=cloneDeleted(env.deleted);
+    SYNC_VERSION=Number(env.version)||0;
+    PERSISTED_DIRTY=!!env.dirty;
+    localChangeSeq=Math.max(localChangeSeq,Number(env.localSeq)||0);
+    if(!PERSISTED_DIRTY)SERVER_SYNCED_SEQ=localChangeSeq;
+    else SERVER_SYNCED_SEQ=Math.min(localChangeSeq,Number(env.syncedSeq)||0);
+    LOCAL_SAFE_SEQ=localChangeSeq;
+  }
+  if(pending.length){
+    for(const d of pending){
+      updateLocalRecord(DB,applyLocalDelta(DB,d.patch));
+      PENDING_DELETED=applyDeletedDelta(PENDING_DELETED,d.before,d.after);
+      applied.add(d.id);
+    }
+    for(const k of Object.keys(PENDING_DELETED)){
+      const gone=new Set(PENDING_DELETED[k]);
+      if(Array.isArray(DB[k]))DB[k]=DB[k].filter(x=>!gone.has(x.id));
+    }
+    PERSISTED_DIRTY=true;
+    localChangeSeq=Math.max(localChangeSeq,SERVER_SYNCED_SEQ+1);
+  }
+  LOCAL_RAW=raw;
+  LOCAL_APPLIED=[...applied].filter(id=>drafts.some(d=>d.id===id));
+  rememberLocalView();
+  return true;
+}
+function snapshotLock(uid,fn){
+  if(!navigator.locks?.request){
+    noteLocalSaveFailure('blocked');
+    return Promise.resolve({ok:false,atomicOk:false,errorCode:'blocked'});
+  }
+  const epoch=authEpoch;
+  return navigator.locks.request(storagePrefix(uid)+':snapshot-lock',()=>{
+    if(epoch!==authEpoch||String(CURRENT_USER?.id)!==String(uid))return {ok:false,stale:true};
+    return fn();
+  }).catch(()=>{
+    if(epoch===authEpoch)noteLocalSaveFailure('blocked');
+    return {ok:false,atomicOk:false,errorCode:'blocked'};
+  });
+}
+function refreshLocalView(){
+  if(!ui.room||!DB.workspaces.some(w=>w.id===ui.room))ui.room=(personalWs()||DB.workspaces[0]||{}).id;
+  DB.workspaces.forEach(w=>{if(ui.calVisible[w.id]===undefined)ui.calVisible[w.id]=true;});
+  // Never destroy an in-progress form merely because another tab saved.
+  if(!document.getElementById('dialogWrap')?.classList.contains('open'))render();
+}
+function compactLocalDrafts(uid){
+  const applied=new Set(LOCAL_APPLIED);
+  LOCAL_DRAFTS=LOCAL_DRAFTS.filter(d=>!applied.has(d.id));
+  for(const id of applied){
+    try{localStorage.removeItem(draftPrefix(uid)+id);}catch(e){/* recorded in snapshot; retry cleanup later */}
+  }
+}
+let LOCAL_SAVE_RETRY_FAILED=false;
+let SYNC_RETRY_BUSY=false;
 let localSaveToastAt=0;
-function noteLocalSaveFailure(){
+function classifyStorageError(e){
+  const n=e&&e.name;
+  if(n==='QuotaExceededError'||n==='NS_ERROR_DOM_QUOTA_REACHED')return 'quota';
+  if(n==='SecurityError')return 'blocked';
+  return 'blocked';
+}
+function noteLocalSaveFailure(errCode){
   LOCAL_SAVE_FAILED=true;
+  if(errCode)LOCAL_SAVE_ERROR=errCode;
+  else if(!LOCAL_SAVE_ERROR)LOCAL_SAVE_ERROR='blocked';
   const msg='ذخیره روی این دستگاه ناموفق بود (حافظهٔ مرورگر پر یا مسدود است)؛ تا همگام‌سازی موفق، برنامه را نبندید.';
-  try{setSync(msg,true);}catch(e){}
+  try{renderSyncNotice({synced:false});}catch(e){}
   const now=Date.now();
   if(now-localSaveToastAt>30000){
     localSaveToastAt=now;
@@ -539,19 +775,23 @@ function lsSet(userId,key,val){
   if(!userId)return false;
   try{
     localStorage.setItem(storagePrefix(userId)+':'+key,val);
-    if(LOCAL_SAVE_FAILED&&(key==='state'||key==='dirty')){
-      LOCAL_SAVE_FAILED=false;
-      try{setSync('ذخیرهٔ محلی انجام شد');}catch(e){}
-    }
     return true;
   }catch(e){
-    noteLocalSaveFailure();
+    // Do NOT clear LOCAL_SAVE_FAILED on a single key write; only a full
+    // coordinated snapshot (persistLocalSnapshot) may mark local storage safe.
+    noteLocalSaveFailure(classifyStorageError(e));
     return false;
   }
 }
 function lsDel(userId,key){
-  if(!userId)return;
-  try{localStorage.removeItem(storagePrefix(userId)+':'+key);}catch(e){}
+  if(!userId)return false;
+  try{
+    localStorage.removeItem(storagePrefix(userId)+':'+key);
+    return true;
+  }catch(e){
+    noteLocalSaveFailure('remove');
+    return false;
+  }
 }
 /* Offline cold start: remember which account last authenticated on this
    device (id + display fields only — never a token) so a network-down
@@ -576,7 +816,7 @@ function cachedSessionHint(){
     const raw=lsGet(id,'session');
     const user=raw?JSON.parse(raw):null;
     if(!user||String(user.id)!==String(id))return null;
-    if(!lsGet(id,'state'))return null;
+    if(!lsGet(id,'snapshot')&&!lsGet(id,'state'))return null;
     return user;
   }catch(e){return null;}
 }
@@ -588,46 +828,186 @@ function clearSessionHint(){
   }catch(e){}
   OFFLINE_BOOT=false;
 }
-function persistDeleted(){
-  if(!CURRENT_USER?.id)return;
-  if(hasPendingDeleted())lsSet(CURRENT_USER.id,'deleted',JSON.stringify(PENDING_DELETED));
-  else lsDel(CURRENT_USER.id,'deleted');
+function persistDeleted(userId){
+  const uid=userId||CURRENT_USER?.id;
+  if(!uid)return false;
+  if(hasPendingDeleted())return lsSet(uid,'deleted',JSON.stringify(PENDING_DELETED));
+  return lsDel(uid,'deleted');
+}
+function persistLocalSnapshot(userId,opts){
+  const uid=userId||CURRENT_USER?.id;
+  if(!uid)return Promise.resolve({ok:false,errorCode:'blocked'});
+  return snapshotLock(uid,()=>{
+    if(!reconcileLocalSnapshot(uid))return {ok:false,errorCode:LOCAL_SAVE_ERROR};
+    const res=writeLocalSnapshot(uid,Object.assign({},opts,{dirty:!!opts?.dirty||PERSISTED_DIRTY||hasPendingDeleted()}));
+    return res;
+  });
+}
+function writeLocalSnapshot(userId,opts){
+  const uid=userId||CURRENT_USER?.id;
+  if(!uid)return {ok:false,errorCode:'blocked',failedKey:'user',atomicOk:false};
+  const o=opts||{};
+  if(LOCAL_CACHE_CORRUPT&&!o.allowOverwriteCorrupt){
+    LOCAL_SAVE_FAILED=true;
+    LOCAL_SAVE_ERROR='corrupt';
+    return {ok:false,errorCode:'corrupt',failedKey:'snapshot',atomicOk:false};
+  }
+  const dirtyFlag=o.dirty!==undefined?Boolean(o.dirty):(PERSISTED_DIRTY||hasPendingDeleted()||localChangeSeq>SERVER_SYNCED_SEQ);
+  const verVal=(o.version!==undefined&&o.version!==null)?Number(o.version):Number(SYNC_VERSION||0);
+  // Single atomic write: state + dirty + pending deletions + version + seqs
+  // travel together in one localStorage entry so partial mirror failures
+  // can never leave a newer state without its pending-sync intent on reload.
+  const envelope={
+    __karnamaSnapshot:2,
+    state:DB,
+    dirty:dirtyFlag,
+    deleted:cloneDeleted(PENDING_DELETED),
+    version:Number.isFinite(verVal)&&verVal>=0?verVal:0,
+    localSeq:Number(localChangeSeq||0),
+    syncedSeq:Number(SERVER_SYNCED_SEQ||0),
+    updatedAt:Date.now(),
+    applied:LOCAL_APPLIED,
+  };
+  let snapOk=true,stateOk=true,dirtyOk=true,delOk=true,verOk=true;
+  let failedKey=null,errorCode=null;
+  const envelopeRaw=JSON.stringify(envelope);
+  if(!lsSet(uid,'snapshot',envelopeRaw)){
+    snapOk=false;failedKey='snapshot';errorCode=LOCAL_SAVE_ERROR||'blocked';
+    // Never write a newer legacy :state mirror when the atomic :snapshot failed,
+    // preserving the previous valid snapshot untouched.
+    LOCAL_SAVE_FAILED=true;
+    if(errorCode)LOCAL_SAVE_ERROR=errorCode;
+    return {ok:false,atomicOk:false,snapOk:false,stateOk:false,dirtyOk:false,delOk:false,verOk:false,failedKey,errorCode};
+  }
+  LOCAL_RAW=envelopeRaw;
+  rememberLocalView();
+  compactLocalDrafts(uid);
+  // Best-effort legacy mirrors for seamless rollback and inspection.
+  const stateJson=JSON.stringify(DB);
+  if(!lsSet(uid,'state',stateJson)){
+    stateOk=false;failedKey=failedKey||'state';errorCode=errorCode||LOCAL_SAVE_ERROR||'blocked';
+  }
+  if(dirtyFlag){
+    if(!lsSet(uid,'dirty','1')){
+      dirtyOk=false;failedKey=failedKey||'dirty';errorCode=errorCode||LOCAL_SAVE_ERROR||'blocked';
+    }
+  }else{
+    if(!lsDel(uid,'dirty')){
+      dirtyOk=false;failedKey=failedKey||'dirty';errorCode=errorCode||LOCAL_SAVE_ERROR||'remove';
+    }
+  }
+  if(!persistDeleted(uid)){
+    delOk=false;failedKey=failedKey||'deleted';errorCode=errorCode||LOCAL_SAVE_ERROR||'blocked';
+  }
+  if(o.version!==undefined&&o.version!==null){
+    if(!lsSet(uid,'version',String(verVal))){
+      verOk=false;failedKey=failedKey||'version';errorCode=errorCode||LOCAL_SAVE_ERROR||'blocked';
+    }
+  }
+  PERSISTED_DIRTY=dirtyFlag;
+  if(snapOk){
+    if(o.allowOverwriteCorrupt)LOCAL_CACHE_CORRUPT=false;
+    LOCAL_SAFE_SEQ=Math.max(LOCAL_SAFE_SEQ,localChangeSeq);
+  }
+  const ok=snapOk&&stateOk&&dirtyOk&&delOk&&verOk;
+  if(ok){
+    LOCAL_SAVE_FAILED=false;
+    LOCAL_SAVE_ERROR=null;
+    LOCAL_SAVE_RETRY_FAILED=false;
+  }else{
+    LOCAL_SAVE_FAILED=true;
+    if(errorCode)LOCAL_SAVE_ERROR=errorCode;
+  }
+  return {ok,atomicOk:snapOk,snapOk,failedKey,errorCode,stateOk,dirtyOk,delOk,verOk};
 }
 function trackDelete(kind,id){
   if(!id||!PENDING_DELETED[kind])return;
   if(!PENDING_DELETED[kind].includes(id))PENDING_DELETED[kind].push(id);
-  persistDeleted();
 }
 function untrackDelete(kind,id){
   if(!id||!PENDING_DELETED[kind])return;
   PENDING_DELETED[kind]=PENDING_DELETED[kind].filter(x=>x!==id);
-  persistDeleted();
 }
 function subtractDeleted(sent){
   ['tasks','blocks','habits','projects','subtasks','reports'].forEach(k=>{
     const s=new Set(sent?.[k]||[]);
     PENDING_DELETED[k]=(PENDING_DELETED[k]||[]).filter(id=>!s.has(id));
   });
-  persistDeleted();
 }
 function loadUserCache(userId){
+  resetLocalCoordination();
   DB=seed();
   PENDING_DELETED=emptyDeleted();
   SYNC_VERSION=0;
+  LOCAL_CACHE_CORRUPT=false;
+  PERSISTED_DIRTY=false;
+  localChangeSeq=0;
+  SERVER_SYNCED_SEQ=0;
+  LOCAL_SAFE_SEQ=0;
+  let stateCorrupt=false;
+  let delCorrupt=false;
+  let snapCorrupt=false;
+  let usedSnapshot=false;
   try{
-    const raw=lsGet(userId,'state');
-    if(raw){
-      const parsed=JSON.parse(raw);
-      if(parsed&&parsed.tasks&&parsed.workspaces)DB=ensureShape(parsed);
+    const snapRaw=lsGet(userId,'snapshot');
+    if(snapRaw){
+      try{
+        const env=snapshotEnvelope(snapRaw);
+        if(env){
+          DB=ensureShape(env.state);
+          if(env.deleted)PENDING_DELETED=cloneDeleted(env.deleted);
+          const ev=Number(env.version||0);
+          if(Number.isFinite(ev)&&ev>0)SYNC_VERSION=ev;
+          const lsSeq=Number(env.localSeq);
+          const ssSeq=Number(env.syncedSeq);
+          if(Number.isFinite(lsSeq)&&lsSeq>=0)localChangeSeq=lsSeq;
+          if(Number.isFinite(ssSeq)&&ssSeq>=0)SERVER_SYNCED_SEQ=ssSeq;
+          PERSISTED_DIRTY=Boolean(env.dirty)||hasPendingDeleted()||(localChangeSeq>SERVER_SYNCED_SEQ);
+          LOCAL_SAFE_SEQ=localChangeSeq;
+          usedSnapshot=true;
+        }else{
+          snapCorrupt=true;
+        }
+      }catch(e){snapCorrupt=true;}
     }
-    const delRaw=lsGet(userId,'deleted');
-    if(delRaw){
-      const dp=JSON.parse(delRaw);
-      PENDING_DELETED=cloneDeleted(dp);
+    if(!usedSnapshot){
+      const raw=lsGet(userId,'state');
+      if(raw){
+        try{
+          const parsed=JSON.parse(raw);
+          if(parsed&&parsed.tasks&&parsed.workspaces)DB=ensureShape(parsed);
+          else stateCorrupt=true;
+        }catch(e){stateCorrupt=true;}
+      }
+      const delRaw=lsGet(userId,'deleted');
+      if(delRaw){
+        try{
+          const dp=JSON.parse(delRaw);
+          PENDING_DELETED=cloneDeleted(dp);
+        }catch(e){delCorrupt=true;}
+      }
+      const ver=Number(lsGet(userId,'version')||0);
+      if(Number.isFinite(ver)&&ver>0)SYNC_VERSION=ver;
+      const legacyDirty=lsGet(userId,'dirty')==='1';
+      if(legacyDirty||hasPendingDeleted()){
+        PERSISTED_DIRTY=true;
+        localChangeSeq=1;
+        SERVER_SYNCED_SEQ=0;
+        LOCAL_SAFE_SEQ=1;
+      }
     }
-    const ver=Number(lsGet(userId,'version')||0);
-    if(Number.isFinite(ver)&&ver>0)SYNC_VERSION=ver;
-  }catch(e){DB=seed();PENDING_DELETED=emptyDeleted();}
+  }catch(e){
+    stateCorrupt=true;
+  }
+  LOCAL_RAW=lsGet(userId,'snapshot');
+  LOCAL_APPLIED=snapshotEnvelope(LOCAL_RAW)?.applied||[];
+  rememberLocalView();
+  if(!snapCorrupt&&!stateCorrupt&&!delCorrupt&&hasLocalDrafts(userId))reconcileLocalSnapshot(userId);
+  if(snapCorrupt||stateCorrupt||delCorrupt){
+    LOCAL_CACHE_CORRUPT=true;
+    LOCAL_SAVE_FAILED=true;
+    LOCAL_SAVE_ERROR='corrupt';
+  }
 }
 function ensureShape(db){
   if(!db||typeof db!=='object')return seed();
@@ -668,12 +1048,17 @@ function ensureShape(db){
 }
 function save(){
   localChangeSeq+=1;
-  if(CURRENT_USER?.id){
-    lsSet(CURRENT_USER.id,'state',JSON.stringify(DB));
-    lsSet(CURRENT_USER.id,'dirty','1');
-    persistDeleted();
-  }
-  scheduleSync();
+  const uid=CURRENT_USER?.id,epoch=authEpoch;
+  if(!uid){scheduleSync();return;}
+  stageLocalMutation(uid);
+  // Do not announce durability until compaction has completed.
+  if(!LOCAL_SAVE_FAILED)setSync('در حال ذخیره…');
+  persistLocalSnapshot(uid,{dirty:true}).then(res=>{
+    if(epoch!==authEpoch)return;
+    if(!res.ok)noteLocalSaveFailure(res.errorCode);
+    scheduleSync();
+    refreshLocalView();
+  });
 }
 /* ---- twin-field consistency ----
    Server projections carry both the short field the UI edits (done,
@@ -2563,14 +2948,15 @@ const WS_COLORS=[['#B79CFF','بنفش'],['#7CC7F2','آبی'],['#F2C46D','کهر�
 async function workspaceSaveBarrier(){
   const actor=CURRENT_USER?.id;
   if(!actor||!CSRF)return false;
-  if(lsGet(actor,'dirty')||hasPendingDeleted()||syncing)await syncNow(true);
-  return CURRENT_USER?.id===actor&&!syncing&&!lsGet(actor,'dirty')&&!hasPendingDeleted()&&!LOCAL_SAVE_FAILED;
+  if(hasUnsyncedLocal(actor)||syncing)await syncNow(true);
+  return CURRENT_USER?.id===actor&&!syncing&&!hasUnsyncedLocal(actor)&&!LOCAL_SAVE_FAILED;
 }
 function keepWorkspaceMeta(ws,userId){
   const index=DB.workspaces.findIndex(w=>w.id===ws.id);
   if(index!==-1)Object.assign(DB.workspaces[index],ws);
   else DB.workspaces.push(ws);
-  lsSet(userId,'state',JSON.stringify(DB));
+  rememberLocalView();
+  // The subsequent pull publishes the server projection under the snapshot lock.
 }
 function openWorkspaceEdit(){
   const room=DB.workspaces.find(w=>w.id===ui.room);
@@ -2637,7 +3023,7 @@ async function deleteCurrentWorkspace(){
       if(status===409){err.textContent='وضعیت فضا تغییر کرده یا وابستگی دارد. پنجره را ببندید و دوباره بررسی کنید.';return;}
       if(status!==200){err.textContent='حذف فضا تأیید نشد.';return;}
       DB.workspaces=DB.workspaces.filter(w=>w.id!==room.id);
-      lsSet(actor,'state',JSON.stringify(DB));
+      rememberLocalView();
       ui.room=null;ui.roomDetail=null;go('workspaces');toast('فضای «'+room.name+'» حذف شد.');pullState();
     }catch{err.textContent='ارتباط قطع شد؛ وضعیت حذف تأیید نشده است.';}
     finally{btn.disabled=false;}
@@ -3470,6 +3856,7 @@ document.addEventListener('click',e=>{
   const a=el.dataset.action,id=el.dataset.id;
   switch(a){
     case 'go':go(el.dataset.view);break;
+    case 'retry-sync':retrySaveOrSync();break;
     case 'go-inbox':ui.taskTab='inbox';go('tasks');break;
     case 'more':openMore();break;
     case 'voice-new':openTaskForm(null,null,{voice:true});break;
@@ -4110,13 +4497,121 @@ async function syncPushSubscription(){
 }
 /* The sidebar status is hidden on mobile/tablet, so an error also goes to
    a fixed banner that is visible at every width until sync succeeds. */
+function hasUnsyncedLocal(userId){
+  const uid=userId||CURRENT_USER?.id;
+  if(localChangeSeq>SERVER_SYNCED_SEQ)return true;
+  if(PERSISTED_DIRTY)return true;
+  if(hasPendingDeleted())return true;
+  if(uid&&unappliedLocalDrafts(uid))return true;
+  if(uid){
+    const raw=lsGet(uid,'snapshot'),env=snapshotEnvelope(raw);
+    if((raw!==LOCAL_RAW&&env?.dirty)||(!env&&lsGet(uid,'dirty')==='1'))return true;
+  }
+  return false;
+}
+function setSyncNotice(mode,title,msg,opts){
+  const o=opts||{};
+  const el=document.getElementById('syncStatus');
+  if(el)el.textContent=o.statusText||(mode==='ok'?title:title+(msg?' — '+msg:''));
+  const banner=document.getElementById('syncBanner');
+  if(!banner)return;
+  const titleEl=document.getElementById('syncBannerTitle');
+  const msgEl=document.getElementById('syncBannerMsg');
+  const retryEl=document.getElementById('syncRetry');
+  const show=o.showBanner!==undefined?Boolean(o.showBanner):mode!=='ok';
+  banner.dataset.mode=mode;
+  banner.setAttribute('role',mode==='error'?'alert':'status');
+  banner.setAttribute('aria-live',mode==='error'?'assertive':'polite');
+  if(titleEl)titleEl.textContent=title||'';
+  if(msgEl)msgEl.textContent=msg||'';
+  if(retryEl){
+    retryEl.hidden=!o.showRetry;
+    retryEl.disabled=Boolean(o.retryBusy);
+  }
+  banner.hidden=!show;
+}
+function renderSyncNotice(opts){
+  const o=opts||{};
+  const safe=!LOCAL_SAVE_FAILED&&!LOCAL_CACHE_CORRUPT&&(LOCAL_SAFE_SEQ>=localChangeSeq);
+  const synced=o.synced!==undefined?Boolean(o.synced):!hasUnsyncedLocal();
+  const suffix=(LOCAL_SAVE_RETRY_FAILED&&!safe)?' تلاش دوباره ناموفق بود.':'';
+  if(synced&&safe){
+    setSyncNotice('ok','همگام شد','آخرین تغییرات روی این دستگاه و سرور ذخیره شد.',
+      {showBanner:false,showRetry:false,statusText:'همگام شد ✓'});
+  }else if(synced&&!safe){
+    setSyncNotice('wait','روی سرور ذخیره شد',
+      'نسخهٔ آفلاین به‌روز نیست. برای دسترسی بدون اینترنت، ذخیره روی دستگاه را دوباره امتحان کنید.'+suffix,
+      {showBanner:true,showRetry:true,statusText:'روی سرور ذخیره شد — نسخهٔ آفلاین به‌روز نیست'});
+  }else if(!synced&&safe){
+    setSyncNotice('wait','روی این دستگاه ذخیره شد',
+      'با اتصال به اینترنت، تغییرات ارسال می‌شوند.',
+      {showBanner:true,showRetry:false,statusText:'روی این دستگاه ذخیره شد — در انتظار همگام‌سازی'});
+  }else{
+    setSyncNotice('error','ذخیرهٔ تغییرات کامل نشد',
+      'این صفحه را نبندید و دوباره بارگذاری نکنید. فضای دستگاه را بررسی کنید یا به اینترنت وصل شوید.'+suffix,
+      {showBanner:true,showRetry:true,statusText:'ذخیرهٔ تغییرات کامل نشد'});
+  }
+}
+/* Compatibility helper for existing callers/tests: routes errors through
+   the four approved states instead of overwriting local-save errors. */
 function setSync(t,isError){
+  if(LOCAL_SAVE_FAILED||LOCAL_CACHE_CORRUPT){
+    renderSyncNotice();
+    return;
+  }
   const el=document.getElementById('syncStatus');
   if(el)el.textContent=t;
   const banner=document.getElementById('syncBanner');
   if(banner){
-    banner.textContent=isError?t:'';
-    banner.hidden=!isError;
+    const titleEl=document.getElementById('syncBannerTitle');
+    const msgEl=document.getElementById('syncBannerMsg');
+    const retryEl=document.getElementById('syncRetry');
+    if(isError){
+      banner.dataset.mode='error';
+      banner.setAttribute('role','alert');
+      banner.setAttribute('aria-live','assertive');
+      if(titleEl)titleEl.textContent=t;
+      if(msgEl)msgEl.textContent='';
+      if(retryEl)retryEl.hidden=true;
+      banner.hidden=false;
+    }else{
+      banner.dataset.mode='ok';
+      banner.setAttribute('role','status');
+      banner.setAttribute('aria-live','polite');
+      if(titleEl)titleEl.textContent='';
+      if(msgEl)msgEl.textContent='';
+      if(retryEl)retryEl.hidden=true;
+      banner.hidden=true;
+    }
+  }
+}
+async function retrySaveOrSync(){
+  if(SYNC_RETRY_BUSY)return;
+  SYNC_RETRY_BUSY=true;
+  try{
+    if(CURRENT_USER?.id&&(LOCAL_SAVE_FAILED||LOCAL_CACHE_CORRUPT||LOCAL_SAFE_SEQ<localChangeSeq)){
+      const res=await persistLocalSnapshot(CURRENT_USER.id,{
+        dirty:hasUnsyncedLocal(),
+        version:SYNC_VERSION>0?SYNC_VERSION:undefined,
+        allowOverwriteCorrupt:false,
+      });
+      if(!res.ok){
+        LOCAL_SAVE_RETRY_FAILED=true;
+        renderSyncNotice();
+        const rb=document.getElementById('syncRetry');
+        if(rb&&!rb.hidden)rb.focus();
+      }else{
+        LOCAL_SAVE_RETRY_FAILED=false;
+        renderSyncNotice();
+      }
+    }
+    if(CSRF&&CURRENT_USER?.id&&hasUnsyncedLocal()){
+      await syncNow(true);
+    }else if(CSRF&&CURRENT_USER?.id&&LOCAL_CACHE_CORRUPT){
+      await loadState();
+    }
+  }finally{
+    SYNC_RETRY_BUSY=false;
   }
 }
 /* Repeated failure with an unchanged payload must not retry in a loop:
@@ -4164,10 +4659,15 @@ function showSyncWarnings(warnings){
 }
 function scheduleSync(){
   if(syncFailCount>=2&&localChangeSeq===syncFailedSeq){
-    setSync('همگام‌سازی ناموفق — با تغییر بعدی دوباره تلاش می‌شود',true);
+    renderSyncNotice({synced:false});
     return;
   }
-  if(!LOCAL_SAVE_FAILED)setSync('ذخیرهٔ محلی — در انتظار همگام‌سازی');
+  if(!LOCAL_SAVE_FAILED&&!LOCAL_CACHE_CORRUPT){
+    if(LOCAL_SAFE_SEQ>=localChangeSeq)renderSyncNotice({synced:false});
+    else setSync('ذخیرهٔ محلی — در انتظار همگام‌سازی');
+  }else{
+    renderSyncNotice({synced:false});
+  }
   clearTimeout(syncTimer);
   syncTimer=setTimeout(syncNow,700);
 }
@@ -4176,8 +4676,75 @@ async function syncNow(force){
   if(force){syncFailCount=0;syncFailedSeq=-1;}
   else if(syncFailCount>=2&&localChangeSeq===syncFailedSeq)return;
   if(syncing){clearTimeout(syncTimer);syncTimer=setTimeout(syncNow,350);return;}
+  const lockUser=CURRENT_USER.id,lockEpoch=authEpoch;
+  if(!navigator.locks?.request){noteLocalSaveFailure('blocked');return;}
   syncing=true;
-  if(!LOCAL_SAVE_FAILED)setSync('در حال همگام‌سازی…');
+  try{
+    await navigator.locks.request(storagePrefix(lockUser)+':sync-lock',async()=>{
+      if(lockEpoch!==authEpoch||CURRENT_USER?.id!==lockUser)return;
+      await syncNowLocked(force);
+    });
+  }catch(e){
+    if(lockEpoch===authEpoch){noteSyncFailure('همگام‌سازی ناموفق بود.');renderSyncNotice({synced:false});}
+  }finally{if(lockEpoch===authEpoch)syncing=false;}
+}
+async function syncNowLocked(force){
+  if(!CSRF||!CURRENT_USER?.id)return;
+  const uid=CURRENT_USER.id,epoch=authEpoch;
+  // Compact all same-account edits before checking the server; the sync lock
+  // serializes network writers but never blocks the short local-save lock.
+  let prepare=await snapshotLock(uid,()=>{
+    if(!reconcileLocalSnapshot(uid))return {corrupt:true};
+    if(!hasUnsyncedLocal(uid))return {idle:true};
+    if(PERSISTED_DIRTY||hasLocalDrafts(uid))writeLocalSnapshot(uid,{dirty:true,version:SYNC_VERSION});
+    return {ready:true};
+  });
+  if(epoch!==authEpoch||CURRENT_USER?.id!==uid)return;
+  if(prepare.corrupt&&LOCAL_CACHE_CORRUPT&&navigator.onLine){
+    const badRaw=lsGet(uid,'snapshot');
+    try{
+      const {status,data}=await api('/api/v5/state');
+      if(epoch!==authEpoch||CURRENT_USER?.id!==uid)return;
+      if(status===200&&data?.state){
+        prepare=await snapshotLock(uid,()=>{
+          if(lsGet(uid,'snapshot')!==badRaw)return {ready:reconcileLocalSnapshot(uid)};
+          // A dirty legacy mirror may contain edits absent from the corrupt
+          // snapshot. Preserve the evidence rather than guess its base.
+          if(lsGet(uid,'dirty')==='1')return {corrupt:true};
+          const drafts=readLocalDrafts(uid);
+          if(!drafts)return {corrupt:true};
+          // Legacy fallback is for display only when the authoritative
+          // snapshot is corrupt. A verified server projection plus explicitly
+          // recorded local mutations is safe; never upload the fallback seed.
+          DB=ensureShape(data.state);
+          PENDING_DELETED=emptyDeleted();
+          SYNC_VERSION=Number(data.version)||0;
+          for(const d of drafts){
+            DB=applyLocalDelta(DB,d.patch);
+            PENDING_DELETED=applyDeletedDelta(PENDING_DELETED,d.before,d.after);
+          }
+          for(const k of Object.keys(PENDING_DELETED)){
+            const gone=new Set(PENDING_DELETED[k]);
+            if(Array.isArray(DB[k]))DB[k]=DB[k].filter(x=>!gone.has(x.id));
+          }
+          LOCAL_APPLIED=drafts.map(d=>d.id);
+          const dirty=drafts.length>0;
+          PERSISTED_DIRTY=dirty;
+          if(dirty)localChangeSeq=Math.max(localChangeSeq,SERVER_SYNCED_SEQ+1);
+          else SERVER_SYNCED_SEQ=localChangeSeq;
+          const res=writeLocalSnapshot(uid,{dirty,version:SYNC_VERSION,allowOverwriteCorrupt:true});
+          return dirty?{ready:res.atomicOk}:{idle:true};
+        });
+        refreshLocalView();
+      }
+    }catch(e){/* retain corrupt bytes and drafts until a verified recovery */}
+  }
+  if(prepare.corrupt||!prepare.ready){
+    if(prepare.idle)renderSyncNotice();
+    else renderSyncNotice({synced:false});
+    return;
+  }
+  if(!LOCAL_SAVE_FAILED&&!LOCAL_CACHE_CORRUPT)setSync('در حال همگام‌سازی…');
   /* Conflict pre-check (no protocol change): if the server already has
      a newer version than this device's base, warn BEFORE overwriting
      instead of only reporting the loss afterwards. The sync still
@@ -4196,20 +4763,30 @@ async function syncNow(force){
       }
     }catch(e){/* offline: the sync attempt itself reports it */}
   }
-  const sentEpoch=authEpoch;
-  const sentUserId=CURRENT_USER.id;
-  const sentSeq=localChangeSeq;
-  const sentDeleted=cloneDeleted(PENDING_DELETED);
-  const sentState=normalizeSyncState(JSON.parse(JSON.stringify(DB)));
+  if(epoch!==authEpoch||CURRENT_USER?.id!==uid)return;
+  const packet=await snapshotLock(uid,()=>{
+    if(!reconcileLocalSnapshot(uid))return null;
+    if(!hasUnsyncedLocal(uid))return null;
+    // A save may have arrived while the version precheck was in flight.
+    writeLocalSnapshot(uid,{dirty:true,version:SYNC_VERSION});
+    return {seq:localChangeSeq,deleted:cloneDeleted(PENDING_DELETED),
+      state:localClone(DB),raw:LOCAL_RAW,version:SYNC_VERSION};
+  });
+  if(epoch!==authEpoch||CURRENT_USER?.id!==uid||!packet?.state)return;
+  const sentEpoch=epoch;
+  const sentUserId=uid;
+  const sentSeq=packet.seq;
+  const sentDeleted=packet.deleted;
+  const sentState=normalizeSyncState(localClone(packet.state));
   const controller=typeof AbortController!=='undefined'?new AbortController():null;
   activeSyncAbort=controller;
   try{
     const {status,data}=await api('/api/v5/sync',{
       method:'POST',
       signal:controller?controller.signal:undefined,
-      body:JSON.stringify({baseVersion:SYNC_VERSION,state:sentState,deleted:sentDeleted}),
+      body:JSON.stringify({baseVersion:packet.version,state:sentState,deleted:sentDeleted}),
     });
-    if(sentEpoch!==authEpoch||CURRENT_USER?.id!==sentUserId){syncing=false;return;}
+    if(sentEpoch!==authEpoch||CURRENT_USER?.id!==sentUserId)return;
     if(status===200){
       noteSyncSuccess();
       /* Stale overwrite: the server accepted this device's old snapshot
@@ -4224,27 +4801,38 @@ async function syncNow(force){
         ?data.warnings.filter(w=>!w||w.type!=='stale_overwrite')
         :data.warnings);
       if(staleMsg)toast(staleMsg);
-      SYNC_VERSION=data.version||SYNC_VERSION;
-      lsSet(sentUserId,'version',String(SYNC_VERSION));
-      subtractDeleted(sentDeleted);
-      if(localChangeSeq===sentSeq&&!hasPendingDeleted()){
-        if(data.state)DB=ensureShape(data.state);
-        lsDel(sentUserId,'dirty');
-        lsSet(sentUserId,'state',JSON.stringify(DB));
-        setSync('همگام شد ✓');
-        if(!ui.room||!DB.workspaces.some(w=>w.id===ui.room))ui.room=(personalWs()||DB.workspaces[0]||{}).id;
-        DB.workspaces.forEach(w=>{if(ui.calVisible[w.id]===undefined)ui.calVisible[w.id]=true;});
-        render();
-      }else{
-        // Local mutations or deletions occurred while this request was in flight:
-        // preserve local state, keep dirty flag, and immediately schedule follow-up sync.
-        lsSet(sentUserId,'state',JSON.stringify(DB));
-        lsSet(sentUserId,'dirty','1');
-        setSync('تغییرات جدید در صف همگام‌سازی…');
-        syncing=false;
+      const ack=await snapshotLock(sentUserId,()=>{
+        if(!reconcileLocalSnapshot(sentUserId))return {pending:true};
+        const newer=!localEqual(packet.state,DB)||!localEqual(sentDeleted,PENDING_DELETED);
+        const tail=localDelta(packet.state,DB);
+        const pending=cloneDeleted(PENDING_DELETED);
+        SYNC_VERSION=data.version||SYNC_VERSION;
+        subtractDeleted(sentDeleted);
+        if(data.state){
+          const server=ensureShape(data.state);
+          updateLocalRecord(DB,newer?ensureShape(applyLocalDelta(server,tail)):server);
+        }
+        if(newer){
+          // Sent deletion IDs are acknowledged; newly recorded ones remain.
+          for(const k of Object.keys(PENDING_DELETED)){
+            const old=new Set(sentDeleted[k]);
+            PENDING_DELETED[k]=pending[k].filter(id=>!old.has(id));
+          }
+          PERSISTED_DIRTY=true;
+          localChangeSeq=Math.max(localChangeSeq,sentSeq+1);
+        }else{
+          SERVER_SYNCED_SEQ=localChangeSeq;
+          PERSISTED_DIRTY=false;
+        }
+        const res=writeLocalSnapshot(sentUserId,{dirty:newer,version:SYNC_VERSION,allowOverwriteCorrupt:Boolean(data.state)});
+        return {pending:newer,ok:res.ok};
+      });
+      if(sentEpoch!==authEpoch||CURRENT_USER?.id!==sentUserId)return;
+      renderSyncNotice({synced:!ack.pending&&!hasUnsyncedLocal(sentUserId)});
+      refreshLocalView();
+      if(ack.pending||hasUnsyncedLocal(sentUserId)){
         clearTimeout(syncTimer);
         syncTimer=setTimeout(syncNow,150);
-        return;
       }
     }else if(status===401){
       resetInMemorySession();
@@ -4253,49 +4841,82 @@ async function syncNow(force){
       showAuth(true,true);
     }else{
       noteSyncFailure('همگام‌سازی ناموفق بود.',sentSeq);
+      renderSyncNotice({synced:false});
     }
   }catch(e){
     if(sentEpoch===authEpoch&&e?.name!=='AbortError'){
       noteSyncFailure('آفلاین هستید؛ همگام‌سازی انجام نشد.',sentSeq);
+      renderSyncNotice({synced:false});
     }
   }finally{
     if(activeSyncAbort===controller)activeSyncAbort=null;
-    syncing=false;
   }
 }
 window.addEventListener('online',()=>{
   // Booted offline from cache: revalidate the session first (a 401 in
-  // loadState drops to the auth screen); dirty edits then sync through
-  // the normal loadState path.
+  // loadState drops to the auth screen); dirty/in-memory edits for the
+  // same account are preserved and synced via loadState -> syncNow(true).
   if(OFFLINE_BOOT){loadState();return;}
-  if(CURRENT_USER?.id&&(lsGet(CURRENT_USER.id,'dirty')||hasPendingDeleted()))syncNow(true);
+  if(CURRENT_USER?.id&&hasUnsyncedLocal(CURRENT_USER.id))syncNow(true);
   else pullState();
 });
+window.addEventListener('storage',e=>{
+  const uid=CURRENT_USER?.id;
+  if(!uid||!e?.key)return;
+  if(e.key!==storagePrefix(uid)+':snapshot'&&!e.key.startsWith(draftPrefix(uid)))return;
+  if(e.key.startsWith(draftPrefix(uid))&&!e.newValue)return; // compaction cleanup
+  const epoch=authEpoch;
+  snapshotLock(uid,()=>{
+    if(!reconcileLocalSnapshot(uid))return {ok:false};
+    // Only compact outstanding mutations; snapshot notifications themselves
+    // must not echo a new snapshot back to the originating tab.
+    if(hasLocalDrafts(uid)&&PERSISTED_DIRTY)writeLocalSnapshot(uid,{dirty:true,version:SYNC_VERSION});
+    return {ok:true};
+  }).then(res=>{
+    if(epoch!==authEpoch)return;
+    renderSyncNotice();
+    refreshLocalView();
+    if(res.ok&&hasUnsyncedLocal(uid)&&navigator.onLine&&CSRF&&!syncing)scheduleSync();
+  });
+});
 let pulling=false;
+function acceptServerSnapshot(uid,data,expectedRaw,expectedSeq){
+  return snapshotLock(uid,()=>{
+    // A newer local snapshot or journal always wins over an older GET.
+    if(lsGet(uid,'snapshot')!==expectedRaw||localChangeSeq!==expectedSeq||hasUnsyncedLocal(uid)){
+      reconcileLocalSnapshot(uid);
+      return {superseded:true};
+    }
+    updateLocalRecord(DB,ensureShape(data.state));
+    SYNC_VERSION=data.version||SYNC_VERSION;
+    PERSISTED_DIRTY=false;
+    SERVER_SYNCED_SEQ=localChangeSeq;
+    return writeLocalSnapshot(uid,{dirty:false,version:SYNC_VERSION,allowOverwriteCorrupt:true});
+  });
+}
 async function pullState(){
   if(!CSRF||!CURRENT_USER?.id||syncing||pulling)return;
   if(document.visibilityState!=='visible')return;
-  if(lsGet(CURRENT_USER.id,'dirty')||hasPendingDeleted())return;
+  if(hasUnsyncedLocal(CURRENT_USER.id)||LOCAL_SAVE_FAILED)return;
   const dlg=document.getElementById('dialogWrap');
   if(dlg&&dlg.classList.contains('open'))return;
   const ae=document.activeElement;
   if(ae&&/INPUT|TEXTAREA|SELECT/.test(ae.tagName))return;
   pulling=true;
-  const myEpoch=authEpoch,myUser=CURRENT_USER.id;
+  const myEpoch=authEpoch,myUser=CURRENT_USER.id,mySeq=localChangeSeq,myRaw=lsGet(myUser,'snapshot');
   try{
     const {status,data}=await api('/api/v5/state?since='+encodeURIComponent(SYNC_VERSION||0));
     if(myEpoch!==authEpoch||CURRENT_USER?.id!==myUser)return;
     if(status===401){resetInMemorySession();render();showAuth(true,true);return;}
     if(status===200&&data.state&&!data.unchanged){
-      if(lsGet(myUser,'dirty')||hasPendingDeleted())return;
-      DB=ensureShape(data.state);
-      SYNC_VERSION=data.version||SYNC_VERSION;
-      lsSet(myUser,'state',JSON.stringify(DB));
-      lsSet(myUser,'version',String(SYNC_VERSION));
+      if(localChangeSeq!==mySeq||hasUnsyncedLocal(myUser)||LOCAL_SAVE_FAILED)return;
+      const pullRes=await acceptServerSnapshot(myUser,data,myRaw,mySeq);
+      if(myEpoch!==authEpoch||CURRENT_USER?.id!==myUser||pullRes.superseded)return;
       if(!ui.room||!DB.workspaces.some(w=>w.id===ui.room))ui.room=(personalWs()||DB.workspaces[0]||{}).id;
       DB.workspaces.forEach(w=>{if(ui.calVisible[w.id]===undefined)ui.calVisible[w.id]=true;});
       roomMembersCache={wsId:null,list:null,loading:false,failed:false};
-      setSync('همگام شد ✓');
+      if(pullRes.ok)LOCAL_CACHE_CORRUPT=false;
+      renderSyncNotice({synced:true});
       render();
     }
   }catch(e){/* offline: next tick retries */}
@@ -4519,8 +5140,20 @@ function resetInMemorySession(){
   CURRENT_USER=null;
   SYNC_VERSION=0;
   localChangeSeq=0;
+  LOCAL_SAVE_FAILED=false;
+  LOCAL_SAVE_ERROR=null;
+  LOCAL_CACHE_CORRUPT=false;
+  LOCAL_SAFE_SEQ=0;
+  SERVER_SYNCED_SEQ=0;
+  PERSISTED_DIRTY=false;
+  LOCAL_SAVE_RETRY_FAILED=false;
+  SYNC_RETRY_BUSY=false;
+  conflictWarnedVersion=0;
+  resetLocalCoordination();
   DB=seed();
   PENDING_DELETED=emptyDeleted();
+  const _sb=document.getElementById('syncBanner');
+  if(_sb){_sb.hidden=true;}
   ui.detailId=null;ui.taskId=null;ui.view='today';ui.prevView='today';
   ui.closeWarnTaskId=null;ui.editingSubtaskId=null;ui.reportDraft='';ui.subtaskDraft='';
   ui.room=null;ui.calVisible={};
@@ -4537,9 +5170,8 @@ async function doLogout(){
   stopLiveUpdates();
   const hadUser=CURRENT_USER?.id;
   // Preserve identity-scoped pending changes under hadUser's own key, then clear active memory.
-  if(hadUser&&(lsGet(hadUser,'dirty')||hasPendingDeleted())){
-    lsSet(hadUser,'state',JSON.stringify(DB));
-    persistDeleted();
+  if(hadUser&&hasUnsyncedLocal(hadUser)){
+    await persistLocalSnapshot(hadUser,{dirty:true});
   }
   try{await api('/workspace/logout',{method:'POST',body:'{}'});}catch(e){}
   clearSessionHint();
@@ -5185,16 +5817,18 @@ async function loadState(){
     if(myEpoch!==authEpoch)return;
     const hint=cachedSessionHint();
     if(hint&&!landingParams().invite&&!landingParams().join&&!landingParams().pair){
+      const keepOffline=String(CURRENT_USER?.id)===String(hint.id)&&(hasUnsyncedLocal(hint.id)||LOCAL_SAVE_FAILED);
       CURRENT_USER=hint;
       OFFLINE_BOOT=true;
-      loadUserCache(hint.id);
+      if(!keepOffline)loadUserCache(hint.id);
       const ai=document.getElementById('accountInfo');
       if(ai)ai.textContent=accountRoleLabel();
       if(!ui.room||!DB.workspaces.some(w=>w.id===ui.room))ui.room=(personalWs()||DB.workspaces[0]||{}).id;
       DB.workspaces.forEach(w=>{if(ui.calVisible[w.id]===undefined)ui.calVisible[w.id]=true;});
       unmountAuth();
       render();
-      setSync('آفلاین — نمایش آخرین نسخهٔ همگام‌شده',true);
+      if(LOCAL_CACHE_CORRUPT||LOCAL_SAVE_FAILED)renderSyncNotice({synced:false});
+      else setSync('آفلاین — نمایش آخرین نسخهٔ همگام‌شده',true);
       return;
     }
     showAuth(true);
@@ -5213,6 +5847,24 @@ async function loadState(){
     render();
     return;
   }
+  const prevUserId=CURRENT_USER?.id;
+  const sameUser=Boolean(prevUserId&&String(prevUserId)===String(st.data.user.id));
+  const keepInMemory=sameUser&&(hasUnsyncedLocal(prevUserId)||LOCAL_SAVE_FAILED);
+  if(prevUserId&&!sameUser){
+    resetLocalCoordination();
+    DB=seed();
+    PENDING_DELETED=emptyDeleted();
+    SYNC_VERSION=0;
+    localChangeSeq=0;
+    LOCAL_SAVE_FAILED=false;
+    LOCAL_SAVE_ERROR=null;
+    LOCAL_CACHE_CORRUPT=false;
+    LOCAL_SAFE_SEQ=0;
+    SERVER_SYNCED_SEQ=0;
+    PERSISTED_DIRTY=false;
+    LOCAL_SAVE_RETRY_FAILED=false;
+    conflictWarnedVersion=0;
+  }
   CURRENT_USER=st.data.user;
   rememberSessionHint(CURRENT_USER);
   startLiveUpdates();
@@ -5227,24 +5879,39 @@ async function loadState(){
     queueMicrotask(()=>toast('شما وارد حساب‌تان هستید؛ لینک جفت‌سازی برای دستگاه تازه است و مصرف نشد. برای افزودن دستگاه از تنظیمات ← دستگاه‌ها اقدام کنید.'));
   }
   syncPushSubscription();
-  loadUserCache(CURRENT_USER.id);
+  if(!keepInMemory)loadUserCache(CURRENT_USER.id);
   const ai=document.getElementById('accountInfo');
   if(ai)ai.textContent=accountRoleLabel();
-  if(lsGet(CURRENT_USER.id,'dirty')||hasPendingDeleted()){
-    if(!ui.room)ui.room=(personalWs()||DB.workspaces[0]||{}).id;
+  if(keepInMemory||hasUnsyncedLocal(CURRENT_USER.id)){
+    if(!ui.room||!DB.workspaces.some(w=>w.id===ui.room))ui.room=(personalWs()||DB.workspaces[0]||{}).id;
     DB.workspaces.forEach(w=>{if(ui.calVisible[w.id]===undefined)ui.calVisible[w.id]=true;});
     render();
-    await syncNow();
+    await syncNow(true);
     return;
   }
+  const stateReqSeq=localChangeSeq,stateReqRaw=lsGet(CURRENT_USER.id,'snapshot');
   const {status,data}=await api('/api/v5/state');
-  if(myEpoch!==authEpoch)return;
+  if(myEpoch!==authEpoch||CURRENT_USER?.id!==st.data.user.id)return;
+  if(localChangeSeq!==stateReqSeq||hasUnsyncedLocal(CURRENT_USER.id)){
+    if(!ui.room||!DB.workspaces.some(w=>w.id===ui.room))ui.room=(personalWs()||DB.workspaces[0]||{}).id;
+    DB.workspaces.forEach(w=>{if(ui.calVisible[w.id]===undefined)ui.calVisible[w.id]=true;});
+    render();
+    await syncNow(true);
+    return;
+  }
   if(status===200&&data.state){
-    DB=ensureShape(data.state);
-    SYNC_VERSION=data.version||0;
-    lsSet(CURRENT_USER.id,'state',JSON.stringify(DB));
-    lsSet(CURRENT_USER.id,'version',String(SYNC_VERSION));
-    setSync('همگام شد ✓');
+    const loadRes=await acceptServerSnapshot(CURRENT_USER.id,data,stateReqRaw,stateReqSeq);
+    if(myEpoch!==authEpoch||CURRENT_USER?.id!==st.data.user.id)return;
+    if(loadRes.superseded&&hasUnsyncedLocal(CURRENT_USER.id)){
+      await syncNow(true);
+      return;
+    }
+    if(loadRes.ok){
+      LOCAL_CACHE_CORRUPT=false;
+      renderSyncNotice({synced:true});
+    }else{
+      renderSyncNotice({synced:true});
+    }
   }else{
     setSync('دریافت داده از سرور ناموفق — نسخهٔ محلی نمایش داده می‌شود',true);
   }
