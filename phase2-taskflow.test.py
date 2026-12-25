@@ -77,15 +77,23 @@ try:
         raise RuntimeError("Backend did not become ready")
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=os.getenv("KARNAMA_CHROMIUM") or os.getenv("CHROMIUM_PATH"))
-        ctx = browser.new_context(viewport={"width":1440,"height":900}, locale="fa-IR",timezone_id="Asia/Tehran")
+        ctx = browser.new_context(viewport={"width":1440,"height":900}, locale=os.getenv("KARNAMA_LOCALE","fa-IR"),timezone_id="Asia/Tehran")
         page = ctx.new_page()
         page.set_default_timeout(10000)
-        errors=[]; http=[]; dialogs=[]; failed=[]
+        errors=[]; http=[]; dialogs=[]; failed=[]; expected_aborts=[]; rejections=[]
+        reloading={"active":False}
         page.on("pageerror",lambda e: errors.append(str(e)))
         page.on("console",lambda m: errors.append(m.text) if m.type=="error" else None)
         page.on("response",lambda r: http.append((r.status,r.url)) if r.status>=400 else None)
         page.on("dialog",lambda d:(dialogs.append(d.type),d.dismiss()))
-        page.on("requestfailed",lambda r: failed.append((r.url,r.failure)))
+        def request_failed(r):
+            if reloading["active"] and r.url=="http://127.0.0.1:19763/api/v5/events" and r.failure=="net::ERR_ABORTED":
+                expected_aborts.append((r.url,r.failure))
+            else:
+                failed.append((r.url,r.failure))
+        page.on("requestfailed",request_failed)
+        page.expose_function("recordUnhandledRejection",lambda msg:rejections.append(msg))
+        page.add_init_script("window.addEventListener('unhandledrejection',e=>window.recordUnhandledRejection(String(e.reason)))")
         page.goto("http://127.0.0.1:19763/")
         page.fill('#authForm [name=displayName]',"کاربر آزمایشی")
         page.fill('#authForm [name=bootstrapSecret]',BOOT_SECRET)
@@ -113,6 +121,55 @@ try:
         src=next(x for x in rows if x['title']==title)
         assert not src.get('planned') and not src.get('due'),src
         print("PASS title-only task has no implicit dates, title focus and shortcuts",flush=True)
+        # The approved V6 reminder is independent even when both task dates are empty.
+        page.locator('#main [data-action="new-task"]').first.click()
+        assert page.locator('#taskForm .time-panel').count()==0
+        assert page.locator('#tf-planned').count()==0
+        assert page.locator('#tf-rem-date').count()==1
+        page.fill('#tf-title','یادآور مستقل')
+        page.locator('[data-sc=rem]').click()
+        page.locator('#tf-hour').fill('۱۴')
+        page.locator('#tf-minute').fill('۳۰')
+        page.locator('#taskForm button[type=submit]').click()
+        assert page.locator('#tf-plan-error').is_visible() # no implicit reminder date
+        tomorrow=page.evaluate('addDays(TODAY(),1)')
+        page.locator('#tf-rem-date-day').click()
+        page.locator('#karnama-picker [data-kp-date="'+tomorrow+'"]').click()
+        page.locator('#karnama-picker [data-kp-confirm]').click()
+        page.locator('#taskForm button[type=submit]').click()
+        rows=wait_tasks(lambda rs:any(x['title']=='یادآور مستقل' for x in rs))
+        rem=next(x for x in rows if x['title']=='یادآور مستقل')
+        assert not rem.get('planned') and not rem.get('due') and rem['reminderAt']==tomorrow+'T14:30:00+03:30',rem
+        reloading["active"]=True
+        page.reload()
+        page.locator('#sideNav [data-nav=tasks]').click()
+        reloading["active"]=False
+        page.locator('#main [data-action=open-task]').filter(has_text='یادآور مستقل').first.click()
+        page.locator('[data-action=edit-task]').click()
+        page.locator('[data-sc=planned]').click()
+        page.locator('#tf-p-planned-day').click()
+        today=page.evaluate('TODAY()')
+        page.locator('#karnama-picker [data-kp-date="'+today+'"]').click()
+        page.locator('#karnama-picker [data-kp-confirm]').click()
+        page.locator('[data-sc=time]').click()
+        page.locator('#tf-p-start-hour').fill('09')
+        page.locator('#tf-p-start-minute').fill('15')
+        page.locator('#tf-p-end-hour').fill('10')
+        page.locator('#tf-p-end-minute').fill('45')
+        page.locator('#taskForm button[type=submit]').click()
+        rows=wait_tasks(lambda rs:any(x['id']==rem['id'] and x.get('planned')==today for x in rs))
+        updated=next(x for x in rows if x['id']==rem['id'])
+        assert updated['reminderAt']==rem['reminderAt'] and not updated.get('due'),updated
+        assert updated['plannedStartMin']==555 and updated['plannedEndMin']==645,updated
+        page.locator('[data-action=edit-task]').click()
+        page.locator('[data-sc=rem]').click()
+        assert page.input_value('#tf-rem-date')==tomorrow
+        page.locator('[data-action=tf-clear-time]').click()
+        page.locator('#taskForm button[type=submit]').click()
+        rows=wait_tasks(lambda rs:any(x['id']==rem['id'] and not x.get('reminderAt') for x in rs))
+        assert next(x for x in rows if x['id']==rem['id'])['plannedStartMin']==555
+        print("PASS independent reminder date/time, reload, plan edit, range, explicit clear",flush=True)
+
         nav("tasks")
         page.locator('#main [data-action="open-task"]').filter(has_text=title).first.click()
         page.select_option('#tdStatus','in_progress')
@@ -130,10 +187,20 @@ try:
         assert all(x.get('status')=='open' and not x.get('due') and not x.get('planned') for x in children)
         print("PASS two independent source-linked follow-ups persisted",flush=True)
         nav("tasks")
-        for width in (320,390,768,1440):
+        page.wait_for_function("!document.querySelector('#toastZone .toast')",timeout=20000)
+        for width in (320,390,525,768,1440):
             page.set_viewport_size({"width":width,"height":900})
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"),width
-        assert not errors and not http and not dialogs and not failed,(errors,http,dialogs,failed)
+            page.locator('[data-action=new-task]:visible').first.click()
+            assert page.locator('.task-dialog').evaluate("el=>el.scrollWidth<=el.clientWidth+1"),width
+            page.screenshot(path=os.path.join(SHOT_DIR,f'composer-{width}.png'))
+            page.locator('[data-sc=rem]').click()
+            assert page.locator('.task-dialog').evaluate("el=>el.scrollWidth<=el.clientWidth+1"),width
+            page.screenshot(path=os.path.join(SHOT_DIR,f'reminder-{width}.png'))
+            page.keyboard.press('Escape')
+            assert page.locator('#taskForm').count()==0
+        assert not errors and not http and not dialogs and not failed and not rejections,(errors,http,dialogs,failed,rejections)
+        print(f"ERROR COUNTS: console/page={len(errors)}, HTTP={len(http)}, dialogs={len(dialogs)}, requestfailed={len(failed)}, unhandledrejection={len(rejections)}, expected SSE navigation abort={len(expected_aborts)}",flush=True)
         print("PASS responsive task list and zero console/page/HTTP/dialog/request errors",flush=True)
         browser.close()
 finally:

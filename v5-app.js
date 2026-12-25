@@ -191,14 +191,39 @@ function resolveRecurrenceOnSave(selected,checkedDayIdx,existingRecurrence){
   if(prev&&prev.kind==='weekdays'&&prev.days.length)return existingRecurrence;
   return 'روزهای انتخابی';
 }
-/* When a task's planned/due date moves, its reminder (time-of-day in
-   t.reminder, full instant in the reminderAt twin) moves to the same
-   new date instead of being left behind on the old day. */
-function moveTaskReminderTo(t,newDate){
-  if(!t||!newDate||!t.reminder)return;
-  if(typeof t.reminderAt==='string'&&/^\d{4}-\d{2}-\d{2}/.test(t.reminderAt)){
-    t.reminderAt=newDate+t.reminderAt.slice(10);
+/* A task reminder is a private, independent instant. Legacy time-only
+   caches use the previously implied planned/due date until saved. */
+function taskReminderDate(t){
+  const raw=t?.reminderAt;
+  if(typeof raw==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(raw))return raw;
+  if(raw&&Number.isFinite(Date.parse(raw))){
+    const parts=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Tehran',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(raw));
+    const part=k=>parts.find(x=>x.type===k)?.value;
+    return part('year')+'-'+part('month')+'-'+part('day');
   }
+  return t?.reminder?(t.planned||t.due||dstr(0)):'';
+}
+function taskReminderText(t){
+  const date=taskReminderDate(t),clock=t.reminder?faNum(toEn(t.reminder)):'';
+  return [date?dateLabel(date):'',clock].filter(Boolean).join('، ');
+}
+function taskReminderInstant(date,time){
+  const m=parseReminder(time);
+  return date&&m?date+'T'+String(m.h).padStart(2,'0')+':'+String(m.m).padStart(2,'0')+':00+03:30':null;
+}
+function reminderSyncFields(t){
+  // An explicit full datetime is authoritative when it matches the projected
+  // clock. An old client/cache may still carry a stale twin after editing.
+  const raw=t.reminderAt;
+  if(raw&&typeof raw==='string'){
+    if(/^\d{4}-\d{2}-\d{2}$/.test(raw)&&!t.reminder){delete t.reminder;return;}
+    const a=parseReminder(t.reminder);
+    if(a&&Number.isFinite(Date.parse(raw))){
+      const hhmm=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Tehran',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(raw));
+      if(hhmm===String(a.h).padStart(2,'0')+':'+String(a.m).padStart(2,'0')){delete t.reminder;return;}
+    }
+  }
+  delete t.reminderAt;
 }
 function shiftReminderDate(reminder,deltaDays){
   if(!reminder||typeof reminder!=='string')return reminder||null;
@@ -228,6 +253,7 @@ function buildNextOccurrence(task,todayIso,newId){
     due:task.due?isoAddDays(task.due,delta):null,
     planned:task.planned?isoAddDays(task.planned,delta):(task.due?null:next),
     reminder:shiftReminderDate(task.reminder||null,delta),
+    reminderAt:shiftReminderDate(task.reminderAt||null,delta),
     recurrence:task.recurrence,sooner:!!task.sooner,blockId:null,privateNote:task.privateNote||'',
   };
 }
@@ -1190,7 +1216,8 @@ function normalizeSyncState(state){
     if(t.project===undefined&&t.projectId!==undefined)t.project=t.projectId;
     if(t.due===undefined&&t.dueDate!==undefined)t.due=t.dueDate;
     if(t.ws===undefined&&t.workspaceId!==undefined)t.ws=t.workspaceId;
-    strip(t,['projectId','dueDate','workspaceId','subtaskProgress','lastReport','reminderAt']);
+    reminderSyncFields(t);
+    strip(t,['projectId','dueDate','workspaceId','subtaskProgress','lastReport']);
   });
   (state.blocks||[]).forEach(b=>{
     if(b.start===undefined&&b.startMin!==undefined)b.start=b.startMin;
@@ -1380,7 +1407,7 @@ function taskMeta(t,opts){
   }
   if(t.planned&&(t.planned!==t.due||t.plannedEnd)&&!(opts.hidePlannedToday&&t.planned===dstr(0)&&!t.plannedEnd))bits.push('<span class="m">'+ic('lock','sm')+'برنامهٔ من: '+esc(taskPlanDateText(t))+'</span>');
   if(Number.isInteger(t.plannedStartMin))bits.push('<span class="m">'+ic('clock','sm')+esc(taskPlanTimeText(t))+'</span>');
-  if(t.reminder)bits.push('<span class="m">'+ic('bell','sm')+'یادآور '+esc(t.reminder)+'</span>');
+  if(t.reminder||t.reminderAt)bits.push('<span class="m">'+ic('bell','sm')+'یادآور '+esc(taskReminderText(t))+'</span>');
   const srcTask=readableSourceTask(t);
   if(srcTask)bits.push('<span class="m">از: '+esc(srcTask.title)+'</span>');
   if(t.recurrence)bits.push('<span class="m">'+ic('repeat','sm')+esc(t.recurrence)+'</span>');
@@ -1655,8 +1682,8 @@ function filteredTasks(){
     if(ui.timeFilter==='has_planned'&&!t.planned)return false;
     if(ui.timeFilter==='has_time'&&!Number.isInteger(t.plannedStartMin))return false;
     if(ui.timeFilter==='has_due'&&!t.due)return false;
-    if(f.reminder==='yes'&&!t.reminder)return false;
-    if(f.reminder==='no'&&t.reminder)return false;
+    if(f.reminder==='yes'&&!(t.reminder||t.reminderAt))return false;
+    if(f.reminder==='no'&&(t.reminder||t.reminderAt))return false;
     return true;
   });
   const key=t=>t.due||t.planned||'9999';
@@ -2529,6 +2556,7 @@ function projectOptions(wsId,val){
 }
 let modalParse=null;
 let modalManual={date:false,time:false};
+let parsedTemporalChange=false;
 function renderParseChips(){
   const box=$('#tf-parse-chips');if(!box)return;
   let chips='';
@@ -2555,16 +2583,14 @@ function clockError(message){
   refreshTaskSubmit();
 }
 function renderSteppers(){
-  const hasDate=!!tfVal('#tf-quickdate'),t=parseReminder(tfVal('#tf-reminder'));
+  const t=parseReminder(tfVal('#tf-reminder'));
   const hour=$('#tf-hour'),minute=$('#tf-minute');
   if(hour&&minute){
-    hour.value=hasDate&&t?faNum(String(t.h).padStart(2,'0')):'';
-    minute.value=hasDate&&t?faNum(String(t.m).padStart(2,'0')):'';
-    document.querySelectorAll('#tf-clock input,#tf-clock button,#tf-clock select').forEach(el=>el.disabled=!hasDate);
+    hour.value=t?faNum(String(t.h).padStart(2,'0')):'';
+    minute.value=t?faNum(String(t.m).padStart(2,'0')):'';
     clockError('');
   }
-  const hint=$('#tf-time-hint');
-  if(hint){hint.textContent=hasDate?'':'برای تنظیم یادآور ابتدا تاریخ را انتخاب کنید.';hint.hidden=hasDate;}
+  $('#tf-reminder')?.dispatchEvent(new Event('change',{bubbles:true}));
 }
 function markManualTime(){
   modalManual.time=true;if(modalParse)modalParse.time=null;renderParseChips();
@@ -2576,25 +2602,29 @@ function readInlineClock(){
   return {h:+h,m:+m};
 }
 function syncInlineClock(input){
-  if(!tfVal('#tf-quickdate'))return;
   markManualTime();
   const t=readInlineClock();
   if(t===false){clockError('ساعت ۰ تا ۲۳ و دقیقه ۰ تا ۵۹ باشد.');return;}
   if(t&&input?.value){const other=$(input.id==='tf-hour'?'#tf-minute':'#tf-hour');if(other&&!other.value)other.value='۰۰';}
   setTf('#tf-reminder',t?faNum(t.h)+':'+faNum(String(t.m).padStart(2,'0')):'');
   clockError('');
+  $('#tf-reminder')?.dispatchEvent(new Event('change',{bubbles:true}));
 }
 function setReminderTime(h,m){
   setTf('#tf-reminder',h==null?'':faNum(h)+':'+faNum(String(m).padStart(2,'0')));
   renderSteppers();
 }
 function setQuickDate(val){
-  setTf('#tf-quickdate',val||'');
-  const lab=$('#tf-date-val');
-  if(lab){lab.textContent=kDateDisplay(val);lab.closest('button')?.setAttribute('aria-label','تاریخ انجام، '+lab.textContent);}
-  if($('#tf-planned')&&!wsById(tfVal('#tf-ws')||'personal').shared)kSetDateField('tf-planned',val);
-  if(!val&&!tfVal('#tf-planned'))setTf('#tf-reminder','');
-  renderSteppers();
+  // Dictation remains supported; explicit date/due controls are independent.
+  const id=wsById(tfVal('#tf-ws')||'personal').shared?'tf-p-due':'tf-p-planned';
+  kSetDateField(id,val);
+  parsedTemporalChange=true;
+  try{$('#'+id)?.dispatchEvent(new Event('change',{bubbles:true}));}finally{parsedTemporalChange=false;}
+}
+function setTaskReminderDate(val){
+  kSetDateField('tf-rem-date',val);
+  parsedTemporalChange=true;
+  try{$('#tf-rem-date')?.dispatchEvent(new Event('change',{bubbles:true}));}finally{parsedTemporalChange=false;}
 }
 function destLabelText(){
   const w=wsById(tfVal('#tf-ws')||'personal');
@@ -2658,7 +2688,6 @@ function selRow(picker,icon,valId,valText,label){
 }
 function taskFormHTML(t,isEdit){
   const dest=wsById(t.ws);
-  const dateVal=dest.shared?(t.due||''):(t.planned||t.due||'');
   const proj=(t.project&&projById(t.project)&&projById(t.project).ws===t.ws)?t.project:'';
   const recBase=(t.recurrence||'').startsWith('روزهای انتخابی')?'روزهای انتخابی':(t.recurrence||'');
   const team=t.teamId?teamById(t.ws,t.teamId):null;
@@ -2675,9 +2704,8 @@ function taskFormHTML(t,isEdit){
   '<input type="hidden" id="tf-assignee" name="assignee" value="'+esc(assignee)+'">'+
   '<input type="hidden" id="tf-project" name="project" value="'+esc(proj)+'">'+
   '<input type="hidden" id="tf-recurrence" name="recurrence" value="'+esc(recBase)+'">'+
-  '<input type="hidden" id="tf-quickdate" name="quickDate" value="'+esc(dateVal)+'">'+
   '<input type="hidden" id="tf-reminder" name="reminder" value="'+esc(t.reminder||'')+'">'+
-  '<label class="tf-sr-only" for="tf-title">عنوان کار</label>'+
+  '<label class="tf-title-label" for="tf-title">عنوان کار <span aria-hidden="true">*</span></label>'+
   '<input type="text" class="sheet-title" id="tf-title" name="title" required maxlength="500" value="'+esc(t.title)+'" placeholder="عنوان کار (بنویس یا ضبط صدا بزن)" autocomplete="off">'+
   '<div class="tf-tools">'+
   '<button type="button" class="note-toggle" data-action="tf-note-toggle" aria-expanded="'+!!t.notes+'" aria-controls="tf-notes-wrap">+ یادداشت</button>'+
@@ -2686,7 +2714,6 @@ function taskFormHTML(t,isEdit){
     '<div class="tiny muted">برای کاری که زمان مشخصی ندارد ولی نباید عقب بیفتد؛ در «اگر وقت شد» امروز و بالای بخش «بدون زمان» دیده می‌شود.</div></div>'+
     '<div class="field"><label class="f" for="tf-block">اتصال به بلوک زمانی</label><select id="tf-block" name="blockId"><option value="">بدون بلوک</option>'+DB.blocks.filter(b=>b.date>=dstr(0)||b.recurrence||b.id===t.blockId).map(b=>'<option value="'+esc(b.id)+'"'+(b.id===t.blockId?' selected':'')+'>'+esc(b.title)+' · '+dateLabel(b.date)+' '+timeLabel(b.start)+(b.recurrence?' · '+esc(b.recurrence):'')+'</option>').join('')+'</select></div>'+
     '<div class="panel-sec private" style="margin-top:4px"><h3>'+ic('lock','sm')+'برنامه‌ریزی خصوصی من — فقط خودم می‌بینم</h3>'+
-      '<div class="field"><label class="f" for="tf-planned-day">تاریخ برنامه‌ریزی من</label>'+kDatePicker('tf-planned',t.planned,'planned',{label:'تاریخ برنامه‌ریزی من',clear:true,quick:'plan'})+'</div>'+
       '<div class="field" style="margin-bottom:0"><label class="f" for="tf-pnote">یادداشت خصوصی</label><textarea id="tf-pnote" name="privateNote" maxlength="5000" placeholder="فقط برای خودتان؛ هم‌تیمی‌ها هرگز نمی‌بینند.">'+esc(t.privateNote)+'</textarea></div>'+
     '</div>'+
   '</div></details>'+
@@ -2695,43 +2722,12 @@ function taskFormHTML(t,isEdit){
     '<textarea id="tf-notes" name="notes" maxlength="10000" placeholder="یادداشت…">'+esc(t.notes)+'</textarea></div>'+
   '<div class="voice-status" id="tf-voice-status" role="status" aria-live="polite"></div>'+
   '<div class="parse-chips" id="tf-parse-chips"></div>'+
-  '<div class="tf-shortcuts" role="group" aria-label="میانبرهای زمان‌بندی اختیاری">'+
-    '<button type="button" class="tf-sc" data-action="tf-sc" data-sc="planned" aria-expanded="false" aria-controls="tf-sc-planned"><span class="tf-sc-lbl">تاریخ انجام</span><span class="tf-sc-val" id="tf-sc-planned-val">'+esc(taskPlanDateText(t))+'</span></button>'+
-    '<button type="button" class="tf-sc" data-action="tf-sc" data-sc="time" aria-expanded="false" aria-controls="tf-sc-time"><span class="tf-sc-lbl">ساعت انجام</span><span class="tf-sc-val" id="tf-sc-time-val">'+esc(taskPlanTimeText(t))+'</span></button>'+
-    '<button type="button" class="tf-sc" data-action="tf-sc" data-sc="due" aria-expanded="false" aria-controls="tf-sc-due"><span class="tf-sc-lbl">سررسید</span><span class="tf-sc-val" id="tf-sc-due-val">'+(t.due?esc(dateLabel(t.due)):'تنظیم نشده')+'</span></button>'+
-    '<button type="button" class="tf-sc" data-action="tf-sc" data-sc="rem" aria-expanded="false" aria-controls="tf-sc-rem"><span class="tf-sc-lbl">یادآور</span><span class="tf-sc-val" id="tf-sc-rem-val">'+(t.reminder?esc(t.reminder):'تنظیم نشده')+'</span></button>'+
-  '</div>'+
-  '<div id="tf-plan-error" role="alert" hidden></div>'+
-  '<div class="tf-sc-panel" id="tf-sc-planned" hidden>'+
-    '<div class="grid2"><div class="field"><label class="f" for="tf-p-planned-day">شروع انجام (شمسی)</label>'+kDatePicker('tf-p-planned',t.planned||'','plannedStart',{label:'شروع انجام',clear:true,quick:'plan'})+'</div>'+
-    '<div class="field"><label class="f" for="tf-p-plannedEnd-day">پایان انجام (اختیاری)</label>'+kDatePicker('tf-p-plannedEnd',t.plannedEnd||'','plannedEnd',{label:'پایان انجام',clear:true,quick:'plan'})+'</div></div>'+
-  '</div>'+
-  '<div class="tf-sc-panel" id="tf-sc-time" hidden>'+
-    '<div class="kc-range">'+
-      '<div class="field"><label class="f" for="tf-p-start-hour">شروع (۲۴ ساعته)</label><input type="hidden" id="tf-p-start" name="plannedStart" value="'+esc(fmtPlanMin(t.plannedStartMin))+'"></div>'+
-      '<div class="field"><label class="f" for="tf-p-end-hour">پایان (اختیاری)</label><input type="hidden" id="tf-p-end" name="plannedEndTime" value="'+esc(fmtPlanMin(t.plannedEndMin))+'"></div>'+
-    '</div>'+
-    '<div class="row-clear"><span class="small muted" id="tf-p-dur">'+esc(taskPlanTimeText(t))+'</span><button type="button" class="btn ghost sm" data-action="tf-clear-plan-time">پاک کردن ساعت انجام</button></div>'+
-  '</div>'+
-  '<div class="tf-sc-panel" id="tf-sc-due" hidden>'+
-    '<div class="field"><label class="f" for="tf-p-due-day">سررسید مستقل (شمسی)</label>'+kDatePicker('tf-p-due',t.due||'','dueOverride',{label:'سررسید',clear:true,quick:'plan'})+'</div>'+
-  '</div>'+
-  '<div class="tf-sc-panel" id="tf-sc-rem" hidden>'+
-    '<p class="small muted" style="margin:0">ساعت یادآور خصوصی را از بخش پایین تنظیم کنید (کاملاً مستقل از ساعت انجام).</p>'+
-  '</div>'+
-  '<section class="time-panel" aria-label="زمان انجام کار"><h3>ساعت انجام کار <small>یادآور خصوصی و اختیاری</small></h3>'+
-    '<div class="tf-schedule-grid"><div class="sel-stack">'+
-      '<button type="button" class="sel-row" data-action="tf-date-open" aria-haspopup="dialog" aria-label="تاریخ انجام، '+esc(kDateDisplay(dateVal))+'"><span class="sel-ic">'+ic('cal')+'</span><span class="sel-val" id="tf-date-val">'+esc(kDateDisplay(dateVal))+'</span></button>'+
-      selRow('project','folder','tf-project-val',proj?projById(proj).name:'بدون پروژه','پروژه')+
-      selRow('recurrence','repeat','tf-rec-val',recBase||'بدون تکرار','تکرار')+
-      selRow('dest','user','tf-dest-val',destText,'مقصد و مسئول')+
-    '</div>'+
-    '<div id="tf-clock" class="tf-clock" role="group" aria-label="ساعت و دقیقهٔ یادآور">'+
-      '<div class="tf-clock-grid">'+
-      '<div class="tf-time-unit"><label for="tf-hour">ساعت</label><button type="button" data-action="tf-step" data-part="h" data-dir="1" aria-label="افزایش ساعت">'+ic('chevU')+'</button><input id="tf-hour" type="text" inputmode="numeric" maxlength="2" placeholder="—" dir="ltr"><button type="button" data-action="tf-step" data-part="h" data-dir="-1" aria-label="کاهش ساعت">'+ic('chevD')+'</button></div>'+
-      '<div class="tf-time-unit"><label for="tf-minute">دقیقه</label><button type="button" data-action="tf-step" data-part="m" data-dir="5" aria-label="افزایش دقیقه">'+ic('chevU')+'</button><input id="tf-minute" type="text" inputmode="numeric" maxlength="2" placeholder="—" dir="ltr"><button type="button" data-action="tf-step" data-part="m" data-dir="-5" aria-label="کاهش دقیقه">'+ic('chevD')+'</button></div>'+
-      '</div><div class="tf-clock-actions"><button type="button" class="tf-no-time" data-action="tf-clear-time">بدون ساعت</button><select id="tf-quick-time" aria-label="انتخاب ساعت سریع"><option value="">سریع</option>'+['09:00','12:00','15:00','18:00'].map(v=>'<option value="'+v+'">'+faNum(v)+'</option>').join('')+'</select></div>'+
-    '</div></div><div class="tf-picker-area">'+
+  '<section class="tf-task-properties" aria-label="مشخصات کار">'+
+    '<div class="sel-stack">'+
+      '<div class="tf-property tf-destination"><span class="small muted">فضای کاری و مسئول</span>'+selRow('dest','user','tf-dest-val',destText,'مقصد و مسئول')+'</div>'+
+      '<div class="tf-property"><span class="small muted">پروژه</span>'+selRow('project','folder','tf-project-val',proj?projById(proj).name:'بدون پروژه','پروژه')+'</div>'+
+      '<div class="tf-property"><span class="small muted">تکرار</span>'+selRow('recurrence','repeat','tf-rec-val',recBase||'بدون تکرار','تکرار')+'</div>'+
+    '</div><div class="tf-picker-area">'+
       '<div class="picker" id="picker-project" role="listbox" aria-label="انتخاب پروژه" hidden>'+projectPickerHTML(t.ws,proj)+'</div>'+
       '<div class="picker" id="picker-recurrence" role="listbox" aria-label="انتخاب تکرار" hidden>'+
         opt('recurrence','','بدون تکرار',!recBase)+
@@ -2751,8 +2747,40 @@ function taskFormHTML(t,isEdit){
           '<div id="tf-shared-note"></div>'+
         '</div>'+
       '</div>'+
-    '</div><div id="tf-clock-error" role="status" hidden></div><div class="time-hint" id="tf-time-hint" hidden></div>'+
+    '</div>'+
   '</section>'+
+  '<div class="tf-temporal"><div class="tf-temporal-title">جزئیات اختیاری</div>'+
+  '<div class="tf-shortcuts" role="group" aria-label="جزئیات اختیاری کار">'+
+    '<button type="button" class="tf-sc" data-action="tf-sc" data-sc="planned" aria-expanded="false" aria-controls="tf-sc-planned"><span class="tf-sc-lbl">'+ic('cal','sm')+'تاریخ انجام</span><span class="tf-sc-val" id="tf-sc-planned-val">'+esc(taskPlanDateText(t))+'</span></button>'+
+    '<button type="button" class="tf-sc" data-action="tf-sc" data-sc="time" aria-expanded="false" aria-controls="tf-sc-time"><span class="tf-sc-lbl">'+ic('clock','sm')+'ساعت انجام</span><span class="tf-sc-val" id="tf-sc-time-val">'+esc(taskPlanTimeText(t))+'</span></button>'+
+    '<button type="button" class="tf-sc" data-action="tf-sc" data-sc="due" aria-expanded="false" aria-controls="tf-sc-due"><span class="tf-sc-lbl">'+ic('flag','sm')+'سررسید</span><span class="tf-sc-val" id="tf-sc-due-val">'+(t.due?esc(dateLabel(t.due)):'تنظیم نشده')+'</span></button>'+
+    '<button type="button" class="tf-sc" data-action="tf-sc" data-sc="rem" aria-expanded="false" aria-controls="tf-sc-rem"><span class="tf-sc-lbl">'+ic('bell','sm')+'یادآور</span><span class="tf-sc-val" id="tf-sc-rem-val">'+((t.reminder||t.reminderAt)?esc(taskReminderText(t)):'بدون یادآور')+'</span></button>'+
+  '</div>'+
+  '<div id="tf-plan-error" role="alert" hidden></div>'+
+  '<div class="tf-sc-panel" id="tf-sc-planned" hidden>'+
+    '<div class="grid2"><div class="field"><label class="f" for="tf-p-planned-day">شروع انجام (شمسی)</label>'+kDatePicker('tf-p-planned',t.planned||'','plannedStart',{label:'شروع انجام',clear:true,quick:'plan'})+'</div>'+
+    '<div class="field"><label class="f" for="tf-p-plannedEnd-day">پایان انجام (اختیاری)</label>'+kDatePicker('tf-p-plannedEnd',t.plannedEnd||'','plannedEnd',{label:'پایان انجام',clear:true,quick:'plan'})+'</div></div>'+
+  '</div>'+
+  '<div class="tf-sc-panel" id="tf-sc-time" hidden>'+
+    '<div class="kc-range">'+
+      '<div class="field"><label class="f" for="tf-p-start-hour">شروع (۲۴ ساعته)</label><input type="hidden" id="tf-p-start" name="plannedStartTime" value="'+esc(fmtPlanMin(t.plannedStartMin))+'"></div>'+
+      '<div class="field"><label class="f" for="tf-p-end-hour">پایان (اختیاری)</label><input type="hidden" id="tf-p-end" name="plannedEndTime" value="'+esc(fmtPlanMin(t.plannedEndMin))+'"></div>'+
+    '</div>'+
+    '<div class="row-clear"><span class="small muted" id="tf-p-dur">'+esc(taskPlanTimeText(t))+'</span><button type="button" class="btn ghost sm" data-action="tf-clear-plan-time">پاک کردن ساعت انجام</button></div>'+
+  '</div>'+
+  '<div class="tf-sc-panel" id="tf-sc-due" hidden>'+
+    '<div class="field"><label class="f" for="tf-p-due-day">سررسید مستقل (شمسی)</label>'+kDatePicker('tf-p-due',t.due||'','dueOverride',{label:'سررسید',clear:true,quick:'plan'})+'</div>'+
+  '</div>'+
+  '<div class="tf-sc-panel" id="tf-sc-rem" hidden>'+
+    '<div class="field"><label class="f" for="tf-rem-date-day">تاریخ یادآور</label>'+kDatePicker('tf-rem-date',taskReminderDate(t),'reminderDate',{label:'تاریخ یادآور',clear:true,quick:'plan'})+'</div>'+
+    '<div id="tf-clock" class="tf-clock" role="group" aria-label="ساعت و دقیقهٔ یادآور">'+
+      '<div class="tf-clock-grid">'+
+      '<div class="tf-time-unit"><label for="tf-hour">ساعت</label><button type="button" data-action="tf-step" data-part="h" data-dir="1" aria-label="افزایش ساعت">'+ic('chevU')+'</button><input id="tf-hour" type="text" inputmode="numeric" maxlength="2" placeholder="—" dir="ltr"><button type="button" data-action="tf-step" data-part="h" data-dir="-1" aria-label="کاهش ساعت">'+ic('chevD')+'</button></div>'+
+      '<div class="tf-time-unit"><label for="tf-minute">دقیقه</label><button type="button" data-action="tf-step" data-part="m" data-dir="5" aria-label="افزایش دقیقه">'+ic('chevU')+'</button><input id="tf-minute" type="text" inputmode="numeric" maxlength="2" placeholder="—" dir="ltr"><button type="button" data-action="tf-step" data-part="m" data-dir="-5" aria-label="کاهش دقیقه">'+ic('chevD')+'</button></div>'+
+      '</div><div class="tf-clock-actions"><button type="button" class="tf-no-time" data-action="tf-clear-time">پاک کردن یادآور</button><select id="tf-quick-time" aria-label="انتخاب ساعت سریع"><option value="">سریع</option>'+['09:00','12:00','15:00','18:00'].map(v=>'<option value="'+v+'">'+faNum(v)+'</option>').join('')+'</select></div>'+
+    '</div><div id="tf-clock-error" role="status" hidden></div>'+
+  '</div>'+
+  '</div>'+
   '<p id="tf-target-confirm" class="small muted" aria-live="polite"></p><div class="sheet-footer">'+
     '<button type="submit" class="btn primary">'+(isEdit?'ذخیرهٔ تغییرات':'ثبت کار')+'</button>'+
     '<button type="button" class="btn mic-btn" id="tf-mic" data-action="voice-modal" aria-label="ضبط صدا و تبدیل گفتار به متن عنوان" aria-pressed="false">'+ic('mic')+'ضبط صدا</button>'+
@@ -2772,6 +2800,7 @@ function openAssigneeTaskForm(t){
   '<div class="field"><label class="check-row" for="at-sooner"><input type="checkbox" id="at-sooner"'+(t.sooner?' checked':'')+'> '+ic('flag','sm')+'بهتر است زودتر انجام شود</label></div>'+
   '<div class="panel-sec private"><h3>'+ic('lock','sm')+'برنامه‌ریزی خصوصی من — فقط خودم می‌بینم</h3>'+
     '<div class="field"><label class="f" for="at-planned-day">تاریخ برنامه‌ریزی من</label>'+kDatePicker('at-planned',t.planned,'',{label:'تاریخ برنامه‌ریزی من',clear:true,quick:'plan'})+'</div>'+
+    '<div class="field"><label class="f" for="at-rem-date-day">تاریخ یادآور</label>'+kDatePicker('at-rem-date',taskReminderDate(t),'',{label:'تاریخ یادآور',clear:true,quick:'plan'})+'</div>'+
     '<div class="field"><label class="f" for="at-reminder-hour">ساعت یادآور (اختیاری)</label><input type="hidden" id="at-reminder" value="'+esc(t.reminder||'')+'"></div>'+
     '<div class="field" style="margin-bottom:0"><label class="f" for="at-pnote">یادداشت خصوصی</label><textarea id="at-pnote" maxlength="5000" placeholder="فقط برای خودتان؛ هم‌تیمی‌ها هرگز نمی‌بینند.">'+esc(t.privateNote)+'</textarea></div>'+
   '</div>'+
@@ -2782,14 +2811,17 @@ function openAssigneeTaskForm(t){
     e.preventDefault();
     const newStatus=$('#at-status').value;
     if(newStatus==='done'&&status!=='done'&&!confirmCloseWithOpenSubtasks(t))return;
+    const planned=$('#at-planned').value||null;
+    const rem=$('#at-reminder').value||null,remDate=$('#at-rem-date').value||null;
+    const legacyDateOnly=!!remDate&&!rem&&t.reminderAt===remDate;
+    if(!!remDate!==!!rem&&!legacyDateOnly){toast('برای یادآور تاریخ و ساعت را مشخص کنید.');$('#at-rem-date-day').focus();return;}
+    const planErr=validateTaskPlanWindow(planned,t.plannedEnd||null,t.plannedStartMin??null,t.plannedEndMin??null);
+    if(planErr){toast(planErr.msg);return;}
     setTaskStatus(t,newStatus);
     t.sooner=$('#at-sooner').checked;
-    const planned=$('#at-planned').value||null;
-    const plannedChanged=planned!==(t.planned||null);
     t.planned=planned;
-    const rem=$('#at-reminder').value||null;
-    t.reminder=planned||t.due?rem:null;
-    if(plannedChanged&&planned)moveTaskReminderTo(t,planned);
+    t.reminder=rem;
+    t.reminderAt=legacyDateOnly?remDate:taskReminderInstant(remDate,rem);
     t.privateNote=$('#at-pnote').value;
     syncTaskTwins(t);save();closeDialog();render();
     toast('وضعیت و برنامهٔ خصوصی شما ذخیره شد.');
@@ -2798,31 +2830,25 @@ function openAssigneeTaskForm(t){
 function openTaskForm(existing,prefillWs,opts){
   opts=opts||{};
   const t=existing||{id:'',title:'',notes:'',ws:prefillWs||personalWsId(),teamId:null,project:'',assignee:'me',due:null,planned:null,plannedEnd:null,plannedStartMin:null,plannedEndMin:null,sourceTaskId:null,reminder:null,recurrence:'',sooner:false,blockId:null,privateNote:''};
-  // Snapshot for due/planned preservation: the picker starts at the shared
-  // due date, or the personal planned date (falling back to due).
-  const initialDateVal=existing
-    ?(wsById(t.ws).shared?(t.due||null):(t.planned||t.due||null)):null;
-  const existingDue=existing?(t.due||null):null;
-  const existingPlanned=existing?(t.planned||null):null;
   modalParse=null;
   modalManual={date:!!existing,time:!!existing};
   openDialog(taskFormHTML(t,!!existing),'task-dialog');
   // Phase 2: 24-hour kClock controls for execution start/end time (zero AM/PM)
   const planStartClk=window.kClock('tf-p-start','ساعت شروع انجام');
   const planEndClk=window.kClock('tf-p-end','ساعت پایان انجام');
-  const planTouched={planned:false,plannedEnd:false,time:false,due:false};
+  const planMinutes=(id,clock)=>tfVal(id)?clock.minutes():null;
   const updateShortcutSummaries=()=>{
     const ps=tfVal('#tf-p-planned')||null;
     const pe=tfVal('#tf-p-plannedEnd')||null;
-    const sm=planStartClk?planStartClk.minutes():null;
-    const em=planEndClk?planEndClk.minutes():null;
+    const sm=planMinutes('#tf-p-start',planStartClk);
+    const em=planMinutes('#tf-p-end',planEndClk);
     const dueO=tfVal('#tf-p-due')||null;
     const remV=tfVal('#tf-reminder')||'';
     const pEl=$('#tf-sc-planned-val');if(pEl)pEl.textContent=taskPlanDateText({planned:ps,plannedEnd:pe});
     const tEl=$('#tf-sc-time-val');if(tEl)tEl.textContent=taskPlanTimeText({planned:ps,plannedEnd:pe,plannedStartMin:Number.isFinite(sm)?sm:null,plannedEndMin:Number.isFinite(em)?em:null});
     const dEl=$('#tf-p-dur');if(dEl)dEl.textContent=tEl?tEl.textContent:'';
     const dueEl=$('#tf-sc-due-val');if(dueEl)dueEl.textContent=dueO?dateLabel(dueO):'تنظیم نشده';
-    const remEl=$('#tf-sc-rem-val');if(remEl)remEl.textContent=remV||'تنظیم نشده';
+    const remEl=$('#tf-sc-rem-val'),remDate=tfVal('#tf-rem-date');if(remEl)remEl.textContent=remDate&&remV?dateLabel(remDate)+'، '+remV:remV|| (remDate?dateLabel(remDate):'تنظیم نشده');
   };
   document.querySelectorAll('[data-action="tf-sc"]').forEach(btn=>{
     btn.addEventListener('click',()=>{
@@ -2837,27 +2863,33 @@ function openTaskForm(existing,prefillWs,opts){
     });
   });
   document.querySelector('[data-action="tf-clear-plan-time"]')?.addEventListener('click',()=>{
-    planTouched.time=true;
     ['tf-p-start','tf-p-end'].forEach(id=>{
       const h=$('#'+id);if(h)h.value='';
       const hh=$('#'+id+'-hour');if(hh)hh.value='';
       const mm=$('#'+id+'-minute');if(mm)mm.value='';
+      hh?.dispatchEvent(new Event('input',{bubbles:true}));
     });
     updateShortcutSummaries();
   });
-  ['#tf-p-planned','#tf-p-plannedEnd','#tf-p-due','#tf-p-start','#tf-p-end'].forEach(sel=>{
+  ['#tf-p-planned','#tf-p-plannedEnd','#tf-p-due','#tf-p-start','#tf-p-end','#tf-rem-date','#tf-reminder'].forEach(sel=>{
     const el=$(sel);
     if(el)el.addEventListener('change',()=>{
-      if(sel==='#tf-p-planned')planTouched.planned=true;
-      if(sel==='#tf-p-plannedEnd')planTouched.plannedEnd=true;
-      if(sel==='#tf-p-due')planTouched.due=true;
-      if(sel==='#tf-p-start'||sel==='#tf-p-end')planTouched.time=true;
+      if(sel==='#tf-p-planned'){
+        if(!el.value){
+          kSetDateField('tf-p-plannedEnd','');
+          for(const clk of [planStartClk,planEndClk]){
+            clk.inputs.forEach(i=>i.value='');clk.inputs[0].dispatchEvent(new Event('input',{bubbles:true}));
+          }
+        }
+      }
+      if(sel==='#tf-p-planned'||sel==='#tf-p-due'){if(!parsedTemporalChange){modalManual.date=true;if(modalParse)modalParse.date=null;renderParseChips();}}
+      if(sel==='#tf-rem-date'&&!parsedTemporalChange)markManualTime();
       updateShortcutSummaries();
     });
   });
   ['#tf-p-start-hour','#tf-p-start-minute','#tf-p-end-hour','#tf-p-end-minute'].forEach(sel=>{
     const el=$(sel);
-    if(el)el.addEventListener('input',()=>{planTouched.time=true;updateShortcutSummaries();});
+    if(el)el.addEventListener('input',updateShortcutSummaries);
   });
   updateShortcutSummaries();
   updateDestUI();
@@ -2869,7 +2901,7 @@ function openTaskForm(existing,prefillWs,opts){
     input.addEventListener('change',()=>{const t=readInlineClock();if(t&&input.value)input.value=faNum(String(id==='#tf-hour'?t.h:t.m).padStart(2,'0'));});
     input.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();syncInlineClock(input);input.blur();}});
   });
-  $('#tf-quick-time').addEventListener('change',e=>{const t=parseReminder(e.target.value);e.target.value='';if(!t||!tfVal('#tf-quickdate'))return;markManualTime();setReminderTime(t.h,t.m);});
+  $('#tf-quick-time').addEventListener('change',e=>{const t=parseReminder(e.target.value);e.target.value='';if(!t)return;markManualTime();setReminderTime(t.h,t.m);});
   refreshTaskSubmit();
   if(!existing){
     const titleInp=$('#tf-title');
@@ -2894,6 +2926,10 @@ function openTaskForm(existing,prefillWs,opts){
     setTf('#tf-assignee',e.target.value);
     updateDestUI();
   });
+  $('#taskForm').addEventListener('invalid',e=>{
+    const panel=e.target.closest('.tf-sc-panel');
+    if(panel?.hidden){const b=$('[aria-controls="'+panel.id+'"]');if(b)b.click();}
+  },true);
   $('#taskForm').addEventListener('submit',e=>{
     e.preventDefault();
     stopVoice(true);
@@ -2909,27 +2945,27 @@ function openTaskForm(existing,prefillWs,opts){
     const assigneeHolder={ws:ws};
     applyAssigneeValue(assigneeHolder,assigneeValue);
     const assignee=assigneeHolder.assignee;
-    const dateVal=String(fd.get('quickDate')||'')||null;
-    const plannedSel=String(fd.get('planned')||'')||null;
     const recDays=[...document.querySelectorAll('[data-action="tf-rec-day"][aria-pressed="true"]')].map(b=>+b.dataset.day);
     const recurrence=resolveRecurrenceOnSave(String(fd.get('recurrence')||''),recDays,existing?existing.recurrence:'');
     let project=String(fd.get('project')||'');
     if(project&&(!projById(project)||projById(project).ws!==ws))project='';
-    const dates=resolveTaskFormDates({isEdit:!!existing,shared:shared,
-      dateVal:dateVal,plannedSel:plannedSel,initialDateVal:initialDateVal,
-      existingDue:existingDue,existingPlanned:existingPlanned});
-    const finalPlanned=planTouched.planned?(String(fd.get('plannedStart')||'')||null):dates.planned;
-    const finalPlannedEnd=planTouched.plannedEnd?(String(fd.get('plannedEnd')||'')||null):(existing?existing.plannedEnd||null:null);
-    const finalDue=planTouched.due?(String(fd.get('dueOverride')||'')||null):dates.due;
-    const rawStartMin=planTouched.time?(planStartClk?planStartClk.minutes():null):(existing&&Number.isInteger(existing.plannedStartMin)?existing.plannedStartMin:null);
-    const rawEndMin=planTouched.time?(planEndClk?planEndClk.minutes():null):(existing&&Number.isInteger(existing.plannedEndMin)?existing.plannedEndMin:null);
-    const finalStartMin=Number.isFinite(rawStartMin)?rawStartMin:null;
-    const finalEndMin=Number.isFinite(rawEndMin)?rawEndMin:null;
+    const finalPlanned=tfVal('#tf-p-planned')||null;
+    const finalPlannedEnd=tfVal('#tf-p-plannedEnd')||null;
+    const finalDue=tfVal('#tf-p-due')||null;
+    const finalStartMin=planMinutes('#tf-p-start',planStartClk);
+    const finalEndMin=planMinutes('#tf-p-end',planEndClk);
+    const remDate=tfVal('#tf-rem-date')||null,remTime=tfVal('#tf-reminder')||null;
+    const legacyDateOnly=!!remDate&&!remTime&&existing?.reminderAt===remDate;
+    if(!!remDate!==!!remTime&&!legacyDateOnly){
+      const err=$('#tf-plan-error');err.textContent='برای یادآور هر دو تاریخ و ساعت را مشخص کنید.';err.hidden=false;
+      const b=$('[data-sc="rem"]');if(b.getAttribute('aria-expanded')!=='true')b.click();
+      $(remDate?'#tf-hour':'#tf-rem-date-day').focus();return;
+    }
     const planErr=validateTaskPlanWindow(finalPlanned,finalPlannedEnd,finalStartMin,finalEndMin);
     const errBox=$('#tf-plan-error');
     if(planErr){
       if(errBox){errBox.textContent=planErr.msg;errBox.hidden=false;}
-      const targetPanel=planErr.field.includes('start')||planErr.field.includes('end')?'time':'planned';
+      const targetPanel=['tf-p-start','tf-p-end'].includes(planErr.field)?'time':'planned';
       document.querySelectorAll('[data-action="tf-sc"]').forEach(b=>{
         const on=b.dataset.sc===targetPanel;
         b.setAttribute('aria-expanded',String(on));
@@ -2945,7 +2981,8 @@ function openTaskForm(existing,prefillWs,opts){
       due:finalDue,planned:finalPlanned,plannedEnd:finalPlannedEnd,
       plannedStartMin:finalStartMin,plannedEndMin:finalEndMin,
       sourceTaskId:existing?(existing.sourceTaskId||null):(t.sourceTaskId||null),
-      reminder:(finalDue||finalPlanned)?(String(fd.get('reminder')||'').trim()||null):null,
+      reminder:remTime,
+      reminderAt:legacyDateOnly?remDate:taskReminderInstant(remDate,remTime),
       recurrence:recurrence,sooner:fd.get('sooner')==='on',
       blockId:String(fd.get('blockId')||'')||null,privateNote:String(fd.get('privateNote')||'')};
     // Keep every block's task list in step with the authoritative
@@ -2958,9 +2995,7 @@ function openTaskForm(existing,prefillWs,opts){
       });
     };
     if(existing){
-      const remDate=data.planned||data.due;
       Object.assign(existing,data);existing.delegated=assignee!=='me';
-      if(remDate)moveTaskReminderTo(existing,remDate);
       syncTaskTwins(existing);syncBlockTaskLists(existing.id);save();closeDialog();render();toast('تغییرات کار ذخیره شد.');
     }
     else{
@@ -3000,7 +3035,7 @@ function applyDictationParse(opts){
   modalParse={date:modalManual.date?null:parsed.date,time:modalManual.time?null:parsed.time};
   if(parsed.date&&!modalManual.date)setQuickDate(parsed.date);
   if(parsed.time&&!modalManual.time){
-    if(!tfVal('#tf-quickdate'))setQuickDate(dstr(0));
+    setTaskReminderDate(parsed.date||tfVal('#tf-p-planned')||tfVal('#tf-p-due')||dstr(0));
     const pt=parseReminder(parsed.time);
     if(pt)setReminderTime(pt.h,pt.m);
   }
@@ -3734,7 +3769,7 @@ function viewTaskDetail(){
     kv('ساخته‌شده',esc(fmtDateTime(t.createdAt)))+
     (t.plannedEnd?kv('بازهٔ انجام',esc(taskPlanDateText(t))+' '+ic('lock','sm')):'')+
     (Number.isInteger(t.plannedStartMin)?kv('ساعت انجام',esc(taskPlanTimeText(t))+' '+ic('lock','sm')):'')+
-    (t.reminder?kv('یادآور خصوصی',esc(t.reminder)+' '+ic('lock','sm')):'')+
+    ((t.reminder||t.reminderAt)?kv('یادآور خصوصی',esc(taskReminderText(t))+' '+ic('lock','sm')):'')+
     (block?kv('بلوک مرتبط',esc(block.title)+' · '+esc(dateLabel(block.date))+' '+timeLabel(block.start)+' '+ic('lock','sm')):'')+
     (t.privateNote?'<div class="td-private-note"><div class="small muted">'+ic('lock','sm')+' یادداشت خصوصی من</div><div>'+esc(t.privateNote)+'</div></div>':'')+
     '</section>';
@@ -4077,7 +4112,7 @@ document.addEventListener('click',e=>{
     case 'clear-parse-modal':{
       const k=el.dataset.k;
       if(k==='date'){setQuickDate('');}
-      else{setReminderTime(null);}
+      else{setReminderTime(null);setTaskReminderDate('');}
       if(modalParse)modalParse[k]=null;
       renderParseChips();break;}
     case 'tf-picker':togglePicker(el.dataset.picker);break;
@@ -4104,18 +4139,11 @@ document.addEventListener('click',e=>{
         updateDestUI();
       }
       break;}
-    case 'tf-date-open':{
-      togglePicker('',false);
-      kOpenDate({value:tfVal('#tf-quickdate'),title:'تاریخ انجام کار',clear:true,trigger:el,onCommit:val=>{
-        if(!$('#taskForm'))return;modalManual.date=true;setQuickDate(val||'');
-        if(modalParse)modalParse.date=null;renderParseChips();
-      }});break;}
     case 'tf-step':{
-      if(!tfVal('#tf-quickdate'))break;
       markManualTime();const t=readInlineClock()||{h:9,m:0},part=el.dataset.part,limit=part==='h'?24:60;
       t[part]=(t[part]+Number(el.dataset.dir)+limit)%limit;setReminderTime(t.h,t.m);break;}
     case 'tf-clear-time':{
-      if(tfVal('#tf-quickdate')){markManualTime();setReminderTime(null,0);}break;}
+      markManualTime();setReminderTime(null,0);setTaskReminderDate('');break;}
     case 'tf-rec-day':
       el.setAttribute('aria-pressed',el.getAttribute('aria-pressed')!=='true');break;
     case 'tf-note-toggle':{
@@ -4205,7 +4233,7 @@ document.addEventListener('click',e=>{
       break;}
     case 'plan-today':{
       const t=taskById(id);if(!t)break;
-      const old=t.planned,oldRem=t.reminderAt;t.planned=dstr(0);moveTaskReminderTo(t,t.planned);save();render();
+      const old=t.planned,oldRem=t.reminderAt;t.planned=dstr(0);save();render();
       toast('«'+t.title+'» به‌صورت خصوصی برای امروز برنامه‌ریزی شد.',()=>{t.planned=old;t.reminderAt=oldRem;save();render();});
       break;}
     case 'plan-week':{
@@ -4221,7 +4249,7 @@ document.addEventListener('click',e=>{
       const inp=document.getElementById('dl-'+id);
       const val=inp?inp.value:'';
       if(!/^\d{4}-\d{2}-\d{2}$/.test(val)){toast('تاریخ سررسید را انتخاب کنید.');break;}
-      const old=t.due,oldRem=t.reminderAt;t.due=val;if(!t.planned)moveTaskReminderTo(t,val);syncTaskTwins(t);ui.deadlineFor=null;save();render();
+      const old=t.due,oldRem=t.reminderAt;t.due=val;syncTaskTwins(t);ui.deadlineFor=null;save();render();
       toast('سررسید «'+t.title+'» برای '+dateLabel(val)+' ثبت شد.',()=>{t.due=old;t.reminderAt=oldRem;syncTaskTwins(t);save();render();});
       break;}
     case 'open-filters':openFilters();break;
@@ -4323,7 +4351,7 @@ document.addEventListener('click',e=>{
          month overdue must actually leave the overdue list, not move
          from -30 to -23. */
       if(t.due)t.due=dstr(Math.max(offOf(t.due)+7,7));
-      t.planned=dstr(7);moveTaskReminderTo(t,t.planned);syncTaskTwins(t);save();render();
+      t.planned=dstr(7);syncTaskTwins(t);save();render();
       toast('«'+t.title+'» به هفتهٔ بعد منتقل شد.',()=>{t.due=oldDue;t.planned=oldPlanned;t.reminderAt=oldRem;syncTaskTwins(t);save();render();});
       break;}
     case 'close-task':{
@@ -4336,7 +4364,7 @@ document.addEventListener('click',e=>{
       break;}
     case 'plan-tomorrow':{
       const t=taskById(id);if(!t)break;
-      const old=t.planned,oldRem=t.reminderAt;t.planned=dstr(1);moveTaskReminderTo(t,t.planned);save();render();
+      const old=t.planned,oldRem=t.reminderAt;t.planned=dstr(1);save();render();
       toast('«'+t.title+'» به‌صورت خصوصی برای فردا برنامه‌ریزی شد.',()=>{t.planned=old;t.reminderAt=oldRem;save();render();});
       break;}
     case 'notif-enable':enableNotifications();break;
@@ -4745,7 +4773,7 @@ function setSyncNotice(mode,title,msg,opts){
 }
 function renderSyncNotice(opts){
   const o=opts||{};
-  const safe=!LOCAL_SAVE_FAILED&&!LOCAL_CACHE_CORRUPT&&(LOCAL_SAFE_SEQ>=localChangeSeq);
+  const safe=!LOCAL_SAVE_FAILED&&!LOCAL_CACHE_CORRUPT&&!LOCAL_DRAFTS.length&&(LOCAL_SAFE_SEQ>=localChangeSeq);
   const synced=o.synced!==undefined?Boolean(o.synced):!hasUnsyncedLocal();
   const suffix=(LOCAL_SAVE_RETRY_FAILED&&!safe)?' تلاش دوباره ناموفق بود.':'';
   if(synced&&safe){
@@ -4768,7 +4796,7 @@ function renderSyncNotice(opts){
 /* Compatibility helper for existing callers/tests: routes errors through
    the four approved states instead of overwriting local-save errors. */
 function setSync(t,isError){
-  if(LOCAL_SAVE_FAILED||LOCAL_CACHE_CORRUPT){
+  if(LOCAL_SAVE_FAILED||LOCAL_CACHE_CORRUPT||LOCAL_DRAFTS.length){
     renderSyncNotice();
     return;
   }
@@ -4802,7 +4830,7 @@ async function retrySaveOrSync(){
   if(SYNC_RETRY_BUSY)return;
   SYNC_RETRY_BUSY=true;
   try{
-    if(CURRENT_USER?.id&&(LOCAL_SAVE_FAILED||LOCAL_CACHE_CORRUPT||LOCAL_SAFE_SEQ<localChangeSeq)){
+    if(CURRENT_USER?.id&&(LOCAL_SAVE_FAILED||LOCAL_CACHE_CORRUPT||LOCAL_DRAFTS.length||LOCAL_SAFE_SEQ<localChangeSeq)){
       const res=await persistLocalSnapshot(CURRENT_USER.id,{
         dirty:hasUnsyncedLocal(),
         version:SYNC_VERSION>0?SYNC_VERSION:undefined,
@@ -5083,7 +5111,7 @@ window.addEventListener('storage',e=>{
     if(!reconcileLocalSnapshot(uid))return {ok:false};
     // Only compact outstanding mutations; snapshot notifications themselves
     // must not echo a new snapshot back to the originating tab.
-    if(hasLocalDrafts(uid)&&PERSISTED_DIRTY)writeLocalSnapshot(uid,{dirty:true,version:SYNC_VERSION});
+    if(hasLocalDrafts(uid)&&(PERSISTED_DIRTY||LOCAL_DRAFTS.length))writeLocalSnapshot(uid,{dirty:hasUnsyncedLocal(uid),version:SYNC_VERSION});
     return {ok:true};
   }).then(res=>{
     if(epoch!==authEpoch)return;

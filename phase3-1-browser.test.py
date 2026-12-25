@@ -241,6 +241,7 @@ try:
         page.unroute("**/api/v5/sync")
         page.reload()
         page.wait_for_timeout(1200)
+        page.locator("[data-nav=tasks]:visible").first.click()
         body_after_conc = page.inner_text("#main")
         check("concurrent local edit during in-flight sync not lost",
               "کار همزمان اول" in body_after_conc and "کار همزمان دوم" in body_after_conc)

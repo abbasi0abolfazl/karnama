@@ -387,7 +387,12 @@ label.f{display:block;font-size:13.5px;font-weight:700;color:var(--muted);margin
 /* Phase 2: V6 Option A compact 2x2 shortcut cards + follow-up provenance */
 .tf-shortcuts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin:6px 0 4px}
 .tf-sc{display:flex;flex-direction:column;align-items:flex-start;gap:1px;min-height:44px;padding:6px 9px;border-radius:10px;border:1px solid var(--border);background:var(--surface2);color:var(--ink);font:inherit;text-align:right;cursor:pointer;min-width:0}
-@media(max-width:700px),(max-height:620px){.tf-shortcuts{grid-template-columns:repeat(4,minmax(0,1fr));gap:3px;margin:4px 0 2px}.tf-sc{min-height:34px;padding:4px;align-items:center;text-align:center}.tf-sc-lbl{font-size:10.5px;white-space:nowrap}.tf-sc-val{display:none}}
+@media(max-width:700px){.tf-shortcuts{gap:4px;margin:4px 0 2px}.tf-sc{min-height:48px;padding:4px 8px}.tf-sc-lbl{font-size:11px}.tf-sc-val{font-size:11px}}
+.tf-temporal{border:1px solid var(--border);padding:8px;border-radius:12px;margin-top:6px}
+.tf-temporal-title,.tf-title-label{display:block;color:var(--muted);font-size:12px;font-weight:650;margin:0 0 3px}
+.tf-title-label span{color:var(--lime)}
+.tf-sc-lbl{display:flex;align-items:center;gap:4px}
+.tf-sc-lbl .ic{width:15px;height:15px}
 .tf-sc[aria-expanded="true"]{border-color:var(--lime);background:rgba(198,241,109,.1)}
 .tf-sc:focus-visible{outline:2px solid var(--lime);outline-offset:2px}
 .tf-sc-lbl{font-size:12px;font-weight:800;color:var(--muted)}
@@ -395,6 +400,15 @@ label.f{display:block;font-size:13.5px;font-weight:700;color:var(--muted);margin
 .tf-sc-val{font-size:12.5px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
 .tf-sc-panel{margin:6px 0 10px;padding:10px 12px;border-radius:12px;border:1px solid var(--border);background:var(--surface2)}
 .tf-sc-panel[hidden]{display:none}
+.tf-task-properties .sel-stack{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.tf-task-properties .sel-row{min-width:0;min-height:44px;width:100%}
+.tf-property{min-width:0}
+.tf-property > span{display:block;margin-bottom:3px;font-weight:600}
+@media(max-width:700px){.tf-task-properties .sel-stack{grid-template-columns:repeat(2,minmax(0,1fr))}.tf-destination{grid-column:1/-1}}
+
+@media(max-width:380px){.tf-task-properties .sel-row{font-size:11px;padding-inline:4px}.tf-task-properties .sel-ic{display:none}}
+#tf-sc-rem .tf-clock{max-width:300px;margin-inline:auto}
+
 .tf-sc-panel .row-clear{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px}
 #tf-plan-error{margin:6px 0;padding:8px 10px;border-radius:10px;background:#2A1D1A;border:1px solid #A35C50;color:#FFC9C0;font-size:12.5px;font-weight:700}
 #tf-plan-error[hidden]{display:none}

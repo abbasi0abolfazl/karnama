@@ -82,24 +82,32 @@ test('sync protection: local-save failure surfaced; conflict pre-check', () => {
   assert.match(source, /ذخیره روی این دستگاه ناموفق بود/);
   assert.match(source, /function persistLocalSnapshot\(/);
   assert.match(source, /function renderSyncNotice\(/);
+  assert.match(source, /const safe=!LOCAL_SAVE_FAILED&&!LOCAL_CACHE_CORRUPT&&!LOCAL_DRAFTS.length/);
+  assert.match(source, /LOCAL_CACHE_CORRUPT\|\|LOCAL_DRAFTS.length\|\|LOCAL_SAFE_SEQ<localChangeSeq/);
   assert.match(source, /if\(!LOCAL_SAVE_FAILED&&!LOCAL_CACHE_CORRUPT\)/);
   assert.match(source, /Conflict pre-check/);
   assert.match(source, /conflictWarnedVersion/);
-  // stale reminderAt twin no longer travels in sync payload
-  assert.match(source, /strip\(t,\[[^\]]*'reminderAt'\]\)/);
+  // A validated full reminder instant travels independently; stale twins are dropped.
+  assert.match(source, /reminderSyncFields\(t\);/);
 });
 
-test('reminder follows date helper moves the instant', () => {
-  const start = source.indexOf('function moveTaskReminderTo');
-  const end = source.indexOf('function shiftReminderDate');
-  const ctx = vm.createContext({});
-  vm.runInContext(source.slice(start, end) + '\nglobalThis.__m = moveTaskReminderTo;', ctx);
-  const t = {reminder: '09:00', reminderAt: '2026-12-20T09:00:00+03:30'};
-  ctx.__m(t, '2026-12-27');
-  assert.equal(t.reminderAt, '2026-12-27T09:00:00+03:30');
-  const bare = {reminder: null, reminderAt: null};
-  ctx.__m(bare, '2026-12-27');
-  assert.equal(bare.reminderAt, null);
+test('independent reminder sync retains exact instant and drops stale twins', () => {
+  const ctx=vm.createContext({Intl,Date});
+  const helpers=source.slice(source.indexOf('function taskReminderDate'),source.indexOf('function shiftReminderDate'));
+  const parser=source.slice(source.indexOf('function parseReminder'),source.indexOf('function refreshTaskSubmit'));
+  vm.runInContext("const toEn=s=>String(s).replace(/[۰-۹]/g,d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d));"+parser+helpers+";globalThis.R={taskReminderDate,taskReminderInstant,reminderSyncFields};",ctx);
+  const at='2026-12-20T09:00:00+03:30';
+  const t={reminder:'۰۹:۰۰',reminderAt:at,planned:'2026-12-27'};
+  ctx.R.reminderSyncFields(t);
+  assert.equal(t.reminderAt,at);
+  assert.equal(t.reminder,undefined);
+  const stale={reminder:'10:30',reminderAt:at};
+  ctx.R.reminderSyncFields(stale);
+  assert.equal(stale.reminderAt,undefined);
+  assert.equal(stale.reminder,'10:30');
+  assert.equal(ctx.R.taskReminderDate({reminderAt:'2026-12-20T22:00:00Z'}),'2026-12-21');
+  assert.equal(ctx.R.taskReminderInstant('2026-12-20','۱۴:۳۰'),'2026-12-20T14:30:00+03:30');
+  assert.equal(ctx.R.taskReminderInstant('2026-12-20',''),null);
 });
 
 test('owner settings: backup indicator + recovery issue wiring', () => {
@@ -107,5 +115,5 @@ test('owner settings: backup indicator + recovery issue wiring', () => {
   assert.match(source, /api\('\/site\/backup-status'\)/);
   assert.match(source, /data-action="site-user-recovery"/);
   assert.match(source, /کد بازیابی: '.*hasRecoveryCode/);
-  assert.match(sw, /karnama-v142-phase2-taskflow/);
+  assert.match(sw, /karnama-v143-phase2-taskflow/);
 });

@@ -136,7 +136,17 @@ def read_banner(page):
     }""")
 
 
+def tasks_view(page):
+    page.locator("[data-nav=tasks]:visible").first.click()
+
+
+def task_visible(page, title):
+    tasks_view(page)
+    return page.locator("#main [data-action=open-task]").filter(has_text=title).count() > 0
+
+
 def add_task(page, title):
+    tasks_view(page)
     page.locator('[data-action="new-task"]:visible').first.click()
     page.fill('#tf-title', title)
     page.locator('#taskForm [type="submit"]').click()
@@ -287,7 +297,7 @@ def main():
             page.reload(wait_until="domcontentloaded")
             page.wait_for_timeout(900)
             tracker.reloading = False
-            check("L: survives offline reload", page.evaluate("t => document.body.innerText.includes(t)", t_l))
+            check("L: survives offline reload", task_visible(page, t_l))
             tracker.offline = False
             ctx.set_offline(False)
             page.wait_for_timeout(2500)
@@ -312,12 +322,12 @@ def main():
             page.reload(wait_until="domcontentloaded")
             page.wait_for_timeout(1000)
             tracker.reloading = False
-            check("A: task visible after offline reload", page.evaluate("t => document.body.innerText.includes(t)", t_a))
+            check("A: task visible after offline reload", task_visible(page, t_a))
             tracker.offline = False
             ctx.set_offline(False)
             page.wait_for_timeout(3000)
             check("A: synced ONCE to SQLite after reconnect (NO Retry)",
-                  db_task_count(db_path, t_a) == 1 and page.evaluate("t => document.body.innerText.includes(t)", t_a))
+                  db_task_count(db_path, t_a) == 1 and task_visible(page, t_a))
             b = read_banner(page)
             check("A: final status ok", b["hidden"] is True and "همگام شد" in b["status"], str(b))
 
@@ -477,7 +487,7 @@ def main():
             add_task(page, t_m)
             page.wait_for_timeout(2500)
             check("M: concurrent tab synced without losing task",
-                  db_task_count(db_path, t_m) == 1 and tab2.evaluate("t => document.body.innerText.includes(t)", t_m))
+                  db_task_count(db_path, t_m) == 1 and task_visible(tab2, t_m))
             # --- I: a committed response is delayed while a newer edit occurs ---
             hold_fetch = """() => {
                 const orig=window.fetch;
@@ -524,7 +534,8 @@ def main():
                 tracker.reloading=False
 
             def visible(p,titles):
-                return p.evaluate("ts=>ts.every(t=>document.body.innerText.includes(t))",titles)
+                tasks_view(p)
+                return all(p.locator("#main [data-action=open-task]").filter(has_text=t).count() > 0 for t in titles)
 
             def durable(p,titles):
                 return p.evaluate("""ts=>{
@@ -617,15 +628,35 @@ def main():
             m8=["M8-خرابی","M8-سالم"]
             add_task(page,m8[0])
             page.wait_for_timeout(300)
+            assert task_visible(page,m8[0]), "M8: failed draft missing from open tab"
+            assert read_banner(page)["mode"]=="error", ("M8: failed draft not surfaced",read_banner(page))
             add_task(tab2,m8[1])
             tab2.wait_for_timeout(700)
             page.evaluate("""()=>{window.__faultKeys.clear();
                 Storage.prototype.setItem=window.__beforeMutationFault;}""")
-            # A peer can recover the snapshot between observing the retry
-            # control and clicking it. Make the visibility check and click
-            # one browser task, then assert the actual durable result.
-            page.evaluate("()=>{const b=document.getElementById('syncRetry');if(!b.hidden&&!b.disabled)b.click();}")
-            page.wait_for_timeout(900)
+            # A failed local write is not recoverable after closing a tab
+            # until the exact draft reaches durable storage. Wait on the
+            # atomic snapshot (not a fixed sleep). If a peer already
+            # compacted the draft, do not click a stale Retry button.
+            ready_js = """ts=>{
+                const key=Object.keys(localStorage).find(k=>k.endsWith(':snapshot'));
+                const env=JSON.parse(localStorage.getItem(key));
+                return env.dirty&&ts.every(t=>env.state.tasks.some(x=>x.title===t));
+            }"""
+            page.wait_for_function("""ts=>{
+                const key=Object.keys(localStorage).find(k=>k.endsWith(':snapshot'));
+                const env=JSON.parse(localStorage.getItem(key));
+                const b=document.getElementById('syncRetry');
+                return (env.dirty&&ts.every(t=>env.state.tasks.some(x=>x.title===t)))||(!b.hidden&&!b.disabled);
+            }""", arg=m8, timeout=12000)
+            page.evaluate("""ts=>{
+                const key=Object.keys(localStorage).find(k=>k.endsWith(':snapshot'));
+                const env=JSON.parse(localStorage.getItem(key));
+                if(env.dirty&&ts.every(t=>env.state.tasks.some(x=>x.title===t)))return;
+                const b=document.getElementById('syncRetry');
+                if(!b.hidden&&!b.disabled)b.click();
+            }""",m8)
+            page.wait_for_function(ready_js,arg=m8,timeout=12000)
             check("M8: recovery merges healthy and failed tab edits",durable(page,m8))
             reload_offline(page,tab2)
             reconnect()
@@ -735,7 +766,7 @@ def main():
             pp2.goto(ORIGIN + "/")
             pp2.wait_for_timeout(3000)
             check("B: dirty failure survives full browser restart & syncs once",
-                  db_task_count(db_path_b, t_b) == 1 and pp2.evaluate("t => document.body.innerText.includes(t)", t_b))
+                  db_task_count(db_path_b, t_b) == 1 and task_visible(pp2, t_b))
             check("M10: alternating writes survive browser restart",all(db_task_count(db_path_b,t)==1 for t in restart_titles))
             tracker.reloading=True
             pctx2.close()

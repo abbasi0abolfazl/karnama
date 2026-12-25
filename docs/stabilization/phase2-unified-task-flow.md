@@ -2,7 +2,7 @@
 
 - **مبنای تأییدشده:** `0395e8c3cc9bfcfc31457fb0749ea604136c3f77` (`origin/private/phase1-offline-save`، شامل ساعت ۲۴ ساعته `12326ca` و پاکت اتمیک آفلاین `:snapshot`)
 - **شاخهٔ کاری:** `private/phase2-unified-task-flow` (در worktree مجزای `/home/abolfazl/workSpace/devSpace/karnama-phase2-taskflow`؛ Checkpoint برای انتقال توسعه منتشر می‌شود؛ بدون merge یا استقرار)
-- **نسخهٔ کش Service Worker:** `karnama-v142-phase2-taskflow`
+- **نسخهٔ کش Service Worker:** `karnama-v143-phase2-taskflow`
 - **مرجع پروتوتایپ تأییدشده:** `Karnama-Phase2-Task-Composer-Shortcuts-v6.html` (`SHA-256: f0a1a2706ee987f5e4d5e138e045afe7b6b977cc2622b2c922c980c2f9c47c06`)
 
 ## ۱. مدل داده و مهاجرت افزایشی (`016_unified_task_flow.sql`)
@@ -67,3 +67,7 @@
 5. مرورگر Firefox/WebKit، موبایل واقعی، Push و OAuth زنده تأیید نشده‌اند.
 
 برای ادامه روی سیستم دیگر: شاخه private/phase2-unified-task-flow از origin را checkout کنید، AGENTS.md و همین سند را بخوانید، و قبل از release تمام gateهای متاپرامپت فاز ۲ را تکمیل و اجرا کنید.
+
+## ۶. تکمیل رفع انسداد V6
+
+گزارش اصلاحات نهایی روی Debian و شواهد QA: [phase2-v6-release-handoff.md](phase2-v6-release-handoff.md). بخش ۵ یک checkpoint تاریخی است؛ فایل اصلی هش‌شدهٔ V6 اکنون در docs/prototypes/phase2 قرار دارد. Production دست‌نخورده می‌ماند.

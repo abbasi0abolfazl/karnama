@@ -131,7 +131,7 @@ test('wiring: Today sections, tasks filters, quick actions, flag, sheet', () => 
   assert.match(source, /case 'set-deadline'/);
   assert.match(source, /case 'go-timeless'/);
   // Quick plan actions write only the private planned date.
-  assert.match(source, /t\.planned=dstr\(0\);moveTaskReminderTo\(t,t\.planned\);save\(\);render\(\);\s*\n\s*toast\('«'\+t\.title\+'» به‌صورت خصوصی برای امروز/);
+  assert.match(source, /t\.planned=dstr\(0\);save\(\);render\(\);\s*\n\s*toast\('«'\+t\.title\+'» به‌صورت خصوصی برای امروز/);
   // Sync payload coerces sooner only when present (absence preserves).
   assert.match(source, /if\(t\.sooner!==undefined\)t\.sooner=!!t\.sooner;/);
   const html = fs.readFileSync('v5.html', 'utf8');

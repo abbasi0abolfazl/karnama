@@ -84,11 +84,13 @@ try:
         page.fill("#tf-title", "کار آزمایشی فاز سه")
         page.click("button:has-text('ثبت کار')")
         page.wait_for_timeout(2000)
+        page.locator("[data-nav=tasks]:visible").first.click()
         check("task created in UI", "کار آزمایشی فاز سه" in page.inner_text("body"))
         check("sync status synced", "همگام شد" in page.inner_text("body"))
         # persistence: reload keeps session+state
         page.reload(); page.wait_for_timeout(1500)
         check("session persists after reload", page.query_selector("#authForm") is None)
+        page.locator("[data-nav=tasks]:visible").first.click()
         check("task persists after reload (server state)", "کار آزمایشی فاز سه" in page.inner_text("body"))
         browser.close()
 finally:
