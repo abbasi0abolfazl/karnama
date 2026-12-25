@@ -150,7 +150,7 @@ test('settings search: hits name their section, owner rows gated', () => {
   assert.ok(r.settingsSearchHits('كد بازيابي').length >= 1);
   // Regular user never finds owner rows.
   const regular = renderer({user: REGULAR});
-  assert.equal(regular.settingsSearchHits('دعوت به کارنامه').length, 0);
+  assert.equal(regular.settingsSearchHits('دعوت به کارنما').length, 0);
   const none = renderer({user: OWNER, query: 'چیزناموجود'}).viewSettings();
   assert.match(none, /چیزی پیدا نشد/);
 });
@@ -166,7 +166,7 @@ test('settings wiring: nav actions, search listener, refresh, reset', () => {
     'devices state cleared on session reset');
   assert.match(source, /ui\.settingsSection='google'/, 'Google return lands on Google section');
   assert.match(source, /if\(view==='settings'\)\{ui\.settingsSection=null;ui\.settingsQuery='';\}/);
-  assert.match(sw, /karnama-v141-phase1-multitab/);
+  assert.match(sw, /karnama-v142-phase2-taskflow/);
 });
 
 test('settings CSS: desktop two-pane, mobile list/page, no overflow', () => {

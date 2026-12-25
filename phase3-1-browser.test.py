@@ -101,7 +101,7 @@ try:
         page.fill("input[name=bootstrapSecret]", BOOT_SECRET)
         page.click("#authForm button[type=submit]")
         page.wait_for_timeout(1200)
-        check("A bootstrapped & title clean", page.title() == "کارنامه", page.title())
+        check("A bootstrapped & title clean", page.title() == "کارنما", page.title())
 
         # Owner bootstrap now creates a personal workspace only.
         ws1 = page.evaluate("""async () => {

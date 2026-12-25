@@ -1,4 +1,4 @@
-// Part B client: site invitation («دعوت به کارنامه») settings section
+// Part B client: site invitation («دعوت به کارنما») settings section
 // (site owner only) + dedicated #join= landing. The section renderer is
 // extracted verbatim from v5-app.js and exercised with stub state;
 // page wiring is asserted at code level (same pattern as
@@ -51,7 +51,7 @@ test('site admin section: only the site owner sees it', () => {
   const anon = sectionRenderer(null, LOADED);
   assert.equal(anon.siteAdminSectionHTML(), '');
   const owner = sectionRenderer(OWNER, LOADED);
-  assert.match(owner.siteAdminSectionHTML(), /دعوت به کارنامه/);
+  assert.match(owner.siteAdminSectionHTML(), /دعوت به کارنما/);
 });
 
 test('site admin section: invites, users, disable/enable wiring', () => {
@@ -61,7 +61,7 @@ test('site admin section: invites, users, disable/enable wiring', () => {
   assert.match(html, /data-action="site-invite-create"/);
   assert.match(html, /دعوت‌های فعال/);
   assert.match(html, /data-action="site-invite-revoke" data-id="inv-1"/);
-  assert.match(html, /کاربران کارنامه/);
+  assert.match(html, /کاربران کارنما/);
   assert.match(html, /سارا/);
   assert.match(html, /۱ فضای کاری/);
   assert.match(html, /وضعیت: فعال/);
@@ -112,7 +112,7 @@ test('join landing: #join= fragment, name-only form, info + redeem endpoints', (
   assert.ok(start >= 0 && end > start, 'dedicated join branch before workspace invite');
   const branch = source.slice(start, end);
   assert.match(branch, /mountAuth\(authJoinHTML\(landing\.join\)\)/);
-  assert.match(source, /به کارنامه دعوت شده‌اید/);
+  assert.match(source, /به کارنما دعوت شده‌اید/);
   assert.match(source, /name="joinToken"/);
   assert.match(source, /نام نمایشی شما/);
   assert.match(source, /ساخت حساب و ورود/);
@@ -125,6 +125,6 @@ test('join landing: #join= fragment, name-only form, info + redeem endpoints', (
 });
 
 test('service worker: cache bumped and /site/ treated as API', () => {
-  assert.match(sw, /karnama-v141-phase1-multitab/);
+  assert.match(sw, /karnama-v142-phase2-taskflow/);
   assert.match(sw, /p\.startsWith\('\/site\/'\)/);
 });

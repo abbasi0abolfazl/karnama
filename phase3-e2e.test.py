@@ -55,7 +55,7 @@ try:
     if not ready:
         raise RuntimeError("Backend did not become ready within timeout")
     with sync_playwright() as pw:
-        browser = pw.chromium.launch()
+        browser = pw.chromium.launch(executable_path=os.getenv('KARNAMA_CHROMIUM') or os.getenv('CHROMIUM_PATH'))
         page = browser.new_page(viewport={"width": 390, "height": 844})
         errors = []
         page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)

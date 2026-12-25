@@ -359,8 +359,8 @@ export function createCalendarService({db, config, fetchImpl = fetch}) {
         durationMin:Math.max(5, Math.min(720, block.end_min - block.start_min)),
         recurrenceRule:v5BlockRecurrenceRule(block),
         projectName:block.project_name || null,
-        note:block.visibility==='shared' ? 'بلوک مشترک کارنامه' : 'بلوک زمانی کارنامه',
-        sourceLabel:'ثبت‌شده در کارنامه', noReminders:true,
+        note:block.visibility==='shared' ? 'بلوک مشترک کارنما' : 'بلوک زمانی کارنما',
+        sourceLabel:'ثبت‌شده در کارنما', noReminders:true,
       });
       if (['created','updated'].includes(action)) synced++;
     }

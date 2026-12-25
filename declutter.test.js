@@ -20,8 +20,8 @@ test('declutter: educational subtitles and obvious labels removed', () => {
 test('declutter: logo replaces the letter tile everywhere', () => {
   assert.ok(!html.includes('>ک<'), 'no letter tile in shell');
   assert.ok(!app.includes('>ک<'), 'no letter tile in auth');
-  assert.match(html, /<img class="mark" src="\/logo-karnama\.png" alt="لوگوی کارنامه"/);
-  assert.match(app, /<img class="auth-mark" src="\/logo-karnama\.png" alt="لوگوی کارنامه"/);
+  assert.match(html, /<img class="mark" src="\/logo-karnama\.png" alt="لوگوی کارنما"/);
+  assert.match(app, /<img class="auth-mark" src="\/logo-karnama\.png" alt="لوگوی کارنما"/);
   assert.ok(sw.includes("'./logo-karnama.png'"), 'logo precached');
   assert.ok(sw.includes("'/logo-karnama.png'"), 'logo public asset');
 });
@@ -47,7 +47,7 @@ test('declutter desktop: functional sidebar, breakpoint, hover actions, shortcut
   assert.match(app, /showShortcuts/);
   assert.match(app, /title="ویرایش"/);
   assert.ok(!html.includes('نمای شخصی، خانهٔ شماست'), 'sidebar slogan removed');
-  assert.match(sw, /karnama-v141-phase1-multitab/);
+  assert.match(sw, /karnama-v142-phase2-taskflow/);
 });
 
 test('single workspace directory with preserved mobile destinations', () => {

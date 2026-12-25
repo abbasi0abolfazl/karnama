@@ -281,9 +281,55 @@ function blockOccursOn(block,isoStr){
    respecting the same workspace visibility toggles as blocks. */
 function tasksForDate(tasks,date,visibleWs){
   return (tasks||[])
-    .filter(t=>(t.due===date||t.planned===date)
-      &&(!visibleWs||visibleWs[t.ws]!==false))
-    .sort((a,b)=>(!!a.done-!!b.done)||String(a.title).localeCompare(String(b.title),'fa'));
+    .filter(t=>{
+      if(visibleWs&&visibleWs[t.ws]===false)return false;
+      if(t.due===date||t.planned===date)return true;
+      if(t.planned&&t.plannedEnd&&t.planned<=date&&t.plannedEnd>=date)return true;
+      return false;
+    })
+    .sort((a,b)=>(!!a.done-!!b.done)||((a.plannedStartMin??9999)-(b.plannedStartMin??9999))||String(a.title).localeCompare(String(b.title),'fa'));
+}
+function fmtPlanMin(min){
+  if(!Number.isInteger(min)||min<0||min>1439)return '';
+  return String(Math.floor(min/60)).padStart(2,'0')+':'+String(min%60).padStart(2,'0');
+}
+function taskPlanDateText(t){
+  if(!t||!t.planned)return 'تنظیم نشده';
+  return t.plannedEnd&&t.plannedEnd>t.planned
+    ?dateLabel(t.planned)+' تا '+dateLabel(t.plannedEnd)
+    :dateLabel(t.planned);
+}
+function taskPlanTimeText(t){
+  if(!t||!Number.isInteger(t.plannedStartMin))return 'تنظیم نشده';
+  const s=timeLabel(t.plannedStartMin);
+  if(!Number.isInteger(t.plannedEndMin))return s;
+  const e=timeLabel(t.plannedEndMin);
+  const multiDay=t.planned&&t.plannedEnd&&t.plannedEnd>t.planned;
+  if(multiDay)return s+' تا '+e;
+  const dur=t.plannedEndMin-t.plannedStartMin;
+  return dur>0?s+' تا '+e+' ('+durLabel(dur)+')':s+' تا '+e;
+}
+function readableSourceTask(t){
+  if(!t||!t.sourceTaskId)return null;
+  const src=DB.tasks.find(x=>x.id===t.sourceTaskId);
+  return src||null;
+}
+function followUpChildrenOf(taskId){
+  if(!taskId)return [];
+  return DB.tasks.filter(x=>x.sourceTaskId===taskId);
+}
+function validateTaskPlanWindow(planned,plannedEnd,startMin,endMin){
+  if(plannedEnd&&!planned)return {field:'tf-p-planned',msg:'برای تاریخ پایان، ابتدا تاریخ شروع انجام را انتخاب کنید.'};
+  if(plannedEnd&&planned&&plannedEnd<planned)return {field:'tf-p-plannedEnd',msg:'تاریخ پایان نمی‌تواند قبل از تاریخ شروع باشد.'};
+  if(startMin!==null&&!planned)return {field:'tf-p-planned',msg:'برای ثبت ساعت انجام، ابتدا تاریخ انجام را تعیین کنید.'};
+  if(endMin!==null&&startMin===null)return {field:'tf-p-start',msg:'برای ساعت پایان، ابتدا ساعت شروع را وارد کنید.'};
+  if(plannedEnd&&planned&&plannedEnd>planned&&startMin!==null&&endMin===null){
+    return {field:'tf-p-end',msg:'برای بازهٔ چندروزه با ساعت شروع، ساعت پایان را هم مشخص کنید.'};
+  }
+  if((!plannedEnd||plannedEnd===planned)&&startMin!==null&&endMin!==null&&endMin<=startMin){
+    return {field:'tf-p-end',msg:'در یک روز، ساعت پایان باید بعد از ساعت شروع باشد.'};
+  }
+  return null;
 }
 /* Task-form date resolution. The quick-date picker shows the shared due
    date, or for a personal task its planned date (falling back to due).
@@ -1179,7 +1225,7 @@ const ui={
   detailId:null,
   taskId:null, prevView:'today', detailTab:'reports',
   closeWarnTaskId:null, editingSubtaskId:null,
-  reportDraft:'', subtaskDraft:'',
+  reportDraft:'', subtaskDraft:'', followUpDraft:'',
   settingsSection:null, settingsQuery:'', inviteWs:''
 };
 /* Notification settings state (see production section for the logic):
@@ -1188,7 +1234,7 @@ const NOTIF={status:'loading',busy:false,refreshing:false,stale:true,serverConfi
 /* Google Calendar settings state: loading | unconfigured | disconnected |
    connected | error. Driven only by /calendar/status — no local switch. */
 const GCAL={status:'loading',busy:false,stale:true,email:null,lastSyncAt:null,lastError:null,configError:null};
-/* Site-owner admin («دعوت به کارنامه»): only ever populated for the site
+/* Site-owner admin («دعوت به کارنما»): only ever populated for the site
    owner; regular accounts never see the section or call the endpoints. */
 const SITE_ADMIN={invitations:null,users:null,backup:null,loading:false,failed:false,stale:true};
 /* Connected devices for the settings section (inline list + nav chip). */
@@ -1332,8 +1378,11 @@ function taskMeta(t,opts){
     const age=taskAgeDays(t,dstr(0));
     bits.push('<span class="m">'+ic('clock','sm')+(age===0?'امروز ثبت شده':age===1?'۱ روز است اینجاست':faNum(age)+' روز است اینجاست')+'</span>');
   }
-  if(t.planned&&t.planned!==t.due&&!(opts.hidePlannedToday&&t.planned===dstr(0)))bits.push('<span class="m">'+ic('lock','sm')+'برنامهٔ من: '+dateLabel(t.planned)+'</span>');
+  if(t.planned&&(t.planned!==t.due||t.plannedEnd)&&!(opts.hidePlannedToday&&t.planned===dstr(0)&&!t.plannedEnd))bits.push('<span class="m">'+ic('lock','sm')+'برنامهٔ من: '+esc(taskPlanDateText(t))+'</span>');
+  if(Number.isInteger(t.plannedStartMin))bits.push('<span class="m">'+ic('clock','sm')+esc(taskPlanTimeText(t))+'</span>');
   if(t.reminder)bits.push('<span class="m">'+ic('bell','sm')+'یادآور '+esc(t.reminder)+'</span>');
+  const srcTask=readableSourceTask(t);
+  if(srcTask)bits.push('<span class="m">از: '+esc(srcTask.title)+'</span>');
   if(t.recurrence)bits.push('<span class="m">'+ic('repeat','sm')+esc(t.recurrence)+'</span>');
   if(t.blockId&&blockById(t.blockId)){const b=blockById(t.blockId);bits.push('<span class="m">'+ic('clock','sm')+esc(b.title)+' '+timeLabel(b.start)+'</span>');}
   return bits.length?'<div class="task-meta">'+bits.join('')+'</div>':'';
@@ -1416,12 +1465,15 @@ function renderFab(){
 /* A task on the calendar: dashed chip, distinct from a time block.
    Done tasks are muted; clicking opens the task detail. */
 function calTaskChip(t,date){
-  const kind=t.due===date&&t.planned===date?'مهلت و برنامهٔ من'
+  const inPlan=t.planned===date||(t.planned&&t.plannedEnd&&t.planned<=date&&t.plannedEnd>=date);
+  const kind=t.due===date&&inPlan?'مهلت و برنامهٔ من'
     :t.due===date?'مهلت':'برنامهٔ من';
-  return '<button type="button" class="cal-task'+(t.done?' done':'')+'" data-action="open-task" data-id="'+esc(t.id)+'" aria-label="کار «'+esc(t.title)+'»، '+kind+(t.done?'، انجام‌شده':'')+'">'+
+  const timeBit=(inPlan&&Number.isInteger(t.plannedStartMin))
+    ?' · '+timeLabel(t.plannedStartMin)+(Number.isInteger(t.plannedEndMin)?'–'+timeLabel(t.plannedEndMin):''):'';
+  return '<button type="button" class="cal-task'+(t.done?' done':'')+'" data-action="open-task" data-id="'+esc(t.id)+'" aria-label="کار «'+esc(t.title)+'»، '+kind+timeBit+(t.done?'، انجام‌شده':'')+'">'+
     '<span class="dot" style="background:'+safeColor(wsById(t.ws).color)+'"></span>'+
     '<span class="ct">'+(t.done?ic('check','sm'):'')+esc(t.title)+'</span>'+
-    '<span class="cm">'+kind+'</span></button>';
+    '<span class="cm">'+kind+timeBit+'</span></button>';
 }
 function calTasksHTML(date){
   const ts=tasksForDate(DB.tasks,date,ui.calVisible);
@@ -1534,18 +1586,27 @@ function viewToday(){
     '<span class="now-val">'+(current?esc(current.title)+' <span class="now-sub">تا '+timeLabel(current.end)+'</span>':'بازهٔ آزاد'+(next?' <span class="now-sub">تا '+timeLabel(next.start)+'</span>':''))+'</span>'+
     (next?'<span class="now-sep" aria-hidden="true">·</span><span class="now-lab">بعدی '+timeLabel(next.start)+'</span><span class="now-val">'+esc(next.title)+(conf.has(next.id)?' <span style="color:var(--danger);font-weight:800">تداخل</span>':'')+'</span>':'')+
     '</section>';
-  const todays=DB.tasks.filter(t=>!t.inbox&&t.assignee==='me'&&(t.planned===today||t.due===today));
-  const open=todays.filter(t=>!t.done),done=todays.filter(t=>t.done);
-  const overdue=overdueTasks(DB.tasks,today);
+  // Phase 2: dedicated «در حال انجام» section for all accessible active
+  // in_progress tasks assigned to me (including undated, overdue, future,
+  // due-only, and multi-day ranges), deduplicated across Today sections.
+  const inProgress=DB.tasks.filter(t=>!t.inbox&&t.assignee==='me'&&taskStatusOf(t)==='in_progress');
+  const inProgressIds=new Set(inProgress.map(t=>t.id));
+  const inProgressHTML=inProgress.length?'<section aria-label="در حال انجام"><div class="sec-head"><h2 class="sec">'+ic('clock')+'در حال انجام <span class="tag">'+faNum(inProgress.length)+'</span></h2>'+
+    '<button type="button" class="more" data-action="go-in-progress">همهٔ در حال انجام</button></div>'+
+    '<div class="card" style="padding:8px 14px">'+inProgress.map(t=>taskRow(t,{hidePlannedToday:true})).join('')+'</div></section>':'';
+  const todays=DB.tasks.filter(t=>!t.inbox&&t.assignee==='me'
+    &&(t.planned===today||t.due===today||(t.planned&&t.plannedEnd&&t.planned<=today&&t.plannedEnd>=today)));
+  const open=todays.filter(t=>!t.done&&!inProgressIds.has(t.id)),done=todays.filter(t=>t.done);
+  const overdue=overdueTasks(DB.tasks,today).filter(t=>!inProgressIds.has(t.id));
   const overdueHTML=overdue.length?'<section aria-label="کارهای عقب‌افتاده"><div class="sec-head"><h2 class="sec">'+ic('alert')+'عقب‌افتاده <span class="tag">'+faNum(overdue.length)+'</span></h2>'+
     '</div>'+
     '<div class="card" style="padding:8px 14px">'+overdue.map(t=>taskRow(t,{hidePlannedToday:true})).join('')+'</div></section>':'';
-  const shownIds=new Set([...todays,...overdue].map(t=>t.id));
+  const shownIds=new Set([...todays,...overdue,...inProgress].map(t=>t.id));
   const nearDue=nearDeadlineTasks(DB.tasks,today,shownIds);
   const nearDueHTML=nearDue.length?'<section aria-label="سررسید نزدیک"><div class="sec-head"><h2 class="sec">'+ic('cal')+'سررسید نزدیک <span class="tag">'+faNum(nearDue.length)+'</span></h2>'+
     '<button type="button" class="more" data-action="go-deadline">همهٔ سررسیدها در کارها</button></div>'+
     '<div class="card" style="padding:8px 14px">'+nearDue.map(t=>taskRow(t,{countdown:true})).join('')+'</div></section>':'';
-  const ifTime=ifTimeTasks(DB.tasks,today);
+  const ifTime=ifTimeTasks(DB.tasks,today).filter(t=>!inProgressIds.has(t.id));
   const ifTimeHTML=ifTime.length?'<section aria-label="اگر وقت شد"><div class="sec-head"><h2 class="sec">'+ic('flag')+'اگر وقت شد</h2>'+
     (ifTime.length>3?'<button type="button" class="more" data-action="go-timeless">همه ('+faNum(ifTime.length)+')</button>':'')+'</div>'+
     '<div class="card" style="padding:8px 14px">'+ifTime.slice(0,3).map(t=>taskRow(t)).join('')+'</div></section>':'';
@@ -1556,16 +1617,16 @@ function viewToday(){
       '<button type="button" class="review-title" style="font-size:16px" data-action="open-task" data-id="'+esc(t.id)+'">'+esc(t.title)+'</button>'+(t.notes?'<div class="small muted">'+esc(t.notes)+'</div>':'')+
       '<div class="triage-actions"><button type="button" class="btn primary sm" data-action="accept-task" data-id="'+esc(t.id)+'">'+ic('check','sm')+'پذیرش و افزودن به کارهای من</button>'+
       '<button type="button" class="btn ghost sm" data-action="return-task" data-id="'+esc(t.id)+'">بازگرداندن برای شفاف‌سازی</button></div></div>').join('')+'</section>':'';
-  return '<div class="page-head"><div><h1>'+fullLabel(BASE)+'</h1><div class="sub">'+faNum(open.length)+' کار باز برای امروز'+(overdue.length?' · '+faNum(overdue.length)+' عقب‌افتاده':'')+'</div></div>'+
+  return '<div class="page-head"><div><h1>'+fullLabel(BASE)+'</h1><div class="sub">'+faNum(open.length)+' کار باز برای امروز'+(inProgress.length?' · '+faNum(inProgress.length)+' در حال انجام':'')+(overdue.length?' · '+faNum(overdue.length)+' عقب‌افتاده':'')+'</div></div>'+
     headActions()+'</div>'+
     nowHTML+
     '<div class="today-grid"><section aria-label="برنامهٔ زمانی امروز"><div class="sec-head"><h2 class="sec">'+ic('clock')+'برنامهٔ زمانی امروز</h2>'+
     '<button type="button" class="more" data-action="new-block">+ بلوک جدید</button></div>'+agendaHTML(today)+'</section>'+
     '<div class="col-stack">'+
-      triage+overdueHTML+
+      triage+inProgressHTML+overdueHTML+
       '<section aria-label="کارهای امروز"><div class="sec-head"><h2 class="sec">'+ic('tasks')+'کارهای امروز</h2></div>'+
       '<div class="card" style="padding:8px 14px">'+
-      (todays.length?open.map(t=>taskRow(t,{hidePlannedToday:true})).join('')+(done.length?'<div class="group-label">انجام‌شده</div>'+done.map(t=>taskRow(t,{hidePlannedToday:true})).join(''):'')
+      ((open.length||done.length)?open.map(t=>taskRow(t,{hidePlannedToday:true})).join('')+(done.length?'<div class="group-label">انجام‌شده</div>'+done.map(t=>taskRow(t,{hidePlannedToday:true})).join(''):'')
         :emptyState('کاری برای امروز برنامه‌ریزی نشده','با دکمهٔ «افزودن کار» یا ضبط صدا، اولین کار امروز را اضافه کنید.','افزودن کار','new-task'))+
       '</div></section>'+
       nearDueHTML+ifTimeHTML+
@@ -1581,6 +1642,7 @@ function filteredTasks(){
     if(ui.query&&!(t.title+' '+(t.notes||'')).includes(ui.query))return false;
     if(f.ws&&t.ws!==f.ws)return false;
     if(f.project&&t.project!==f.project)return false;
+    if(f.status==='unfinished'&&t.done)return false;
     if(f.status==='open'&&taskStatusOf(t)!=='open')return false;
     if(f.status==='in_progress'&&taskStatusOf(t)!=='in_progress')return false;
     if(f.status==='done'&&!t.done)return false;
@@ -1590,6 +1652,9 @@ function filteredTasks(){
     if(f.date==='none'&&(t.due||t.planned))return false;
     if(ui.timeFilter==='timeless'&&!isTimelessTask(t))return false;
     if(ui.timeFilter==='deadline'&&!isDeadlineOnlyTask(t))return false;
+    if(ui.timeFilter==='has_planned'&&!t.planned)return false;
+    if(ui.timeFilter==='has_time'&&!Number.isInteger(t.plannedStartMin))return false;
+    if(ui.timeFilter==='has_due'&&!t.due)return false;
     if(f.reminder==='yes'&&!t.reminder)return false;
     if(f.reminder==='no'&&t.reminder)return false;
     return true;
@@ -1609,7 +1674,7 @@ function activeFilterChips(){
   const add=(k,label)=>chips.push('<span class="fchip">'+esc(label)+'<button type="button" data-action="clear-filter" data-k="'+k+'" aria-label="حذف فیلتر '+esc(label)+'">'+ic('x','sm')+'</button></span>');
   if(f.ws)add('ws','فضا: '+wsById(f.ws).name);
   if(f.project&&projById(f.project))add('project','پروژه: '+projById(f.project).name);
-  if(f.status)add('status',{open:'فقط باز',in_progress:'در حال انجام',done:'فقط بسته'}[f.status]||f.status);
+  if(f.status)add('status',{unfinished:'ناتمام (باز و در حال انجام)',open:'فقط باز',in_progress:'در حال انجام',done:'فقط بسته'}[f.status]||f.status);
   if(f.date)add('date',{today:'امروز',week:'این هفته',overdue:'گذشته از مهلت',none:'بدون تاریخ'}[f.date]);
   if(f.reminder)add('reminder',f.reminder==='yes'?'دارای یادآور':'بدون یادآور');
   if(f.sort!=='due')add('sort','مرتب‌سازی: '+(f.sort==='title'?'عنوان':'فضای کاری'));
@@ -1679,7 +1744,7 @@ function viewTasks(){
     '</div>'+
     '<div class="toolbar" role="group" aria-label="فیلتر زمانی کارها">'+
       '<div class="segmented" role="tablist" aria-label="زمان کارها">'+
-        [['all','همهٔ کارها'],['timeless','بدون زمان'],['deadline','فقط سررسید']].map(([id,lb])=>
+        [['all','همهٔ کارها'],['timeless','بدون تاریخ و سررسید'],['deadline','فقط سررسید'],['has_planned','دارای تاریخ انجام'],['has_time','دارای ساعت انجام'],['has_due','دارای سررسید']].map(([id,lb])=>
           '<button type="button" role="tab" aria-selected="'+(ui.timeFilter===id)+'" class="'+(ui.timeFilter===id?'active':'')+'" data-action="time-filter" data-filter="'+id+'">'+lb+'</button>').join('')+
       '</div>'+
 
@@ -2118,7 +2183,7 @@ function settingsSections(){
     {id:'data',icon:'data',title:'داده‌ها',sub:'برون‌بری، وارد کردن، سطل بازیابی',group:'برنامه'},
     {id:'google',icon:'cal',title:'تقویم گوگل',sub:'اختیاری — بلوک‌های زمانی در تقویم گوگل',group:'برنامه'},
     {id:'help',icon:'key',title:'راهنما',sub:'میانبرهای کیبورد دسکتاپ',group:'برنامه'},
-    {id:'owner',icon:'users',title:'دعوت و کاربران',sub:'فقط مالک سایت — دعوت به کارنامه و حساب‌ها',group:'مالک سایت'}
+    {id:'owner',icon:'users',title:'دعوت و کاربران',sub:'فقط مالک سایت — دعوت به کارنما و حساب‌ها',group:'مالک سایت'}
   ];
   return all.filter(s=>s.id!=='owner'||CURRENT_USER?.isSiteOwner);
 }
@@ -2140,9 +2205,9 @@ const SETTINGS_INDEX=[
   ['google','اتصال به گوگل','اختیاری؛ ورود با گوگل هیچ‌وقت اجباری نیست','google تقویم اتصال'],
   ['google','همگام‌سازی اکنون','فرستادن بلوک‌های زمانی به تقویم اختصاصی گوگل','سینک sync همگام'],
   ['google','قطع اتصال گوگل','در ناحیهٔ حساس تقویم گوگل','google قطع حذف اتصال'],
-  ['owner','دعوت به کارنامه','لینک یک‌بارمصرف هفت‌روزه برای حساب مستقل','دعوت سایت لینک کاربر تازه مالک'],
+  ['owner','دعوت به کارنما','لینک یک‌بارمصرف هفت‌روزه برای حساب مستقل','دعوت سایت لینک کاربر تازه مالک'],
   ['owner','دعوت‌های فعال','تاریخ ساخت و انقضا، و لغو دعوت','لینک فعال انقضا لغو'],
-  ['owner','کاربران کارنامه','فهرست حساب‌ها، وضعیت و فعال کردن حساب','کاربر حساب ها مدیریت'],
+  ['owner','کاربران کارنما','فهرست حساب‌ها، وضعیت و فعال کردن حساب','کاربر حساب ها مدیریت'],
   ['owner','غیرفعال کردن حساب','در ناحیهٔ حساس دعوت و کاربران','مسدود بستن حساب'],
   ['help','میانبرهای کیبورد','کار جدید، جست‌وجو، نماها، راهنما و بستن','کیبورد شورتکات کلید n']
 ];
@@ -2311,7 +2376,7 @@ function settingsGoogleHTML(){
   return setCard('', '<div class="set-row" id="gcalRow">'+gcalRowInnerHTML()+'</div>')+
     '<div id="gcalDanger"'+(GCAL.status==='connected'?'':' hidden')+'>'+
     dangerZoneHTML(setRow('قطع اتصال گوگل',
-      'همگام‌سازی می‌ایستد؛ تقویم اختصاصی کارنامه در گوگل و رویدادهایش دست‌نخورده می‌مانند.',
+      'همگام‌سازی می‌ایستد؛ تقویم اختصاصی کارنما در گوگل و رویدادهایش دست‌نخورده می‌مانند.',
       btn('gcal-disconnect','قطع اتصال','danger-ghost')))+'</div>';
 }
 function settingsHelpHTML(){
@@ -2378,12 +2443,12 @@ function siteAdminSectionHTML(){
   return setCard('بکاپ سرور',
       '<div class="set-row"><div class="grow"><b>بکاپ روزانهٔ خودکار</b>'+
       '<div class="small muted">'+esc(bakTxt)+'</div></div>'+bakChip+'</div>')+
-    setCard('دعوت به کارنامه',
+    setCard('دعوت به کارنما',
       setRow('ساخت لینک دعوت',
         'لینک یک‌بارمصرف ۷روزه برای ساخت حساب مستقل، بدون دسترسی به فضاهای شما. دعوت‌شده فقط نامش را می‌دهد و حساب و فضای شخصی خودش را می‌گیرد.',
         '<div class="set-actions"><button type="button" class="btn primary" data-action="site-invite-create">ساخت لینک دعوت</button></div>',true))+
     setCard('دعوت‌های فعال <span class="small muted">('+faNum(inv.length)+')</span>',invites)+
-    setCard('کاربران کارنامه <span class="small muted">('+faNum(users.length)+')</span>',people)+
+    setCard('کاربران کارنما <span class="small muted">('+faNum(users.length)+')</span>',people)+
     dangerZoneHTML(danger);
 }
 const SETTINGS_VIEWS={
@@ -2423,7 +2488,7 @@ function openDialog(html,cls){
     dialog.removeAttribute('aria-labelledby');dialog.setAttribute('aria-label','پنجرهٔ کارنما');
   }
   $('#dialogWrap').classList.add('open');
-  const f=$('#dialogBox').querySelector('input,select,textarea,button:not(.close-x)');
+  const f=Array.from(dialog.querySelectorAll('input:not([type=hidden]),select,textarea,button:not(.close-x)')).find(el=>!el.disabled&&el.getClientRects().length);
   if(f)f.focus();
 }
 let authDialogLocked=false;
@@ -2630,6 +2695,30 @@ function taskFormHTML(t,isEdit){
     '<textarea id="tf-notes" name="notes" maxlength="10000" placeholder="یادداشت…">'+esc(t.notes)+'</textarea></div>'+
   '<div class="voice-status" id="tf-voice-status" role="status" aria-live="polite"></div>'+
   '<div class="parse-chips" id="tf-parse-chips"></div>'+
+  '<div class="tf-shortcuts" role="group" aria-label="میانبرهای زمان‌بندی اختیاری">'+
+    '<button type="button" class="tf-sc" data-action="tf-sc" data-sc="planned" aria-expanded="false" aria-controls="tf-sc-planned"><span class="tf-sc-lbl">تاریخ انجام</span><span class="tf-sc-val" id="tf-sc-planned-val">'+esc(taskPlanDateText(t))+'</span></button>'+
+    '<button type="button" class="tf-sc" data-action="tf-sc" data-sc="time" aria-expanded="false" aria-controls="tf-sc-time"><span class="tf-sc-lbl">ساعت انجام</span><span class="tf-sc-val" id="tf-sc-time-val">'+esc(taskPlanTimeText(t))+'</span></button>'+
+    '<button type="button" class="tf-sc" data-action="tf-sc" data-sc="due" aria-expanded="false" aria-controls="tf-sc-due"><span class="tf-sc-lbl">سررسید</span><span class="tf-sc-val" id="tf-sc-due-val">'+(t.due?esc(dateLabel(t.due)):'تنظیم نشده')+'</span></button>'+
+    '<button type="button" class="tf-sc" data-action="tf-sc" data-sc="rem" aria-expanded="false" aria-controls="tf-sc-rem"><span class="tf-sc-lbl">یادآور</span><span class="tf-sc-val" id="tf-sc-rem-val">'+(t.reminder?esc(t.reminder):'تنظیم نشده')+'</span></button>'+
+  '</div>'+
+  '<div id="tf-plan-error" role="alert" hidden></div>'+
+  '<div class="tf-sc-panel" id="tf-sc-planned" hidden>'+
+    '<div class="grid2"><div class="field"><label class="f" for="tf-p-planned-day">شروع انجام (شمسی)</label>'+kDatePicker('tf-p-planned',t.planned||'','plannedStart',{label:'شروع انجام',clear:true,quick:'plan'})+'</div>'+
+    '<div class="field"><label class="f" for="tf-p-plannedEnd-day">پایان انجام (اختیاری)</label>'+kDatePicker('tf-p-plannedEnd',t.plannedEnd||'','plannedEnd',{label:'پایان انجام',clear:true,quick:'plan'})+'</div></div>'+
+  '</div>'+
+  '<div class="tf-sc-panel" id="tf-sc-time" hidden>'+
+    '<div class="kc-range">'+
+      '<div class="field"><label class="f" for="tf-p-start-hour">شروع (۲۴ ساعته)</label><input type="hidden" id="tf-p-start" name="plannedStart" value="'+esc(fmtPlanMin(t.plannedStartMin))+'"></div>'+
+      '<div class="field"><label class="f" for="tf-p-end-hour">پایان (اختیاری)</label><input type="hidden" id="tf-p-end" name="plannedEndTime" value="'+esc(fmtPlanMin(t.plannedEndMin))+'"></div>'+
+    '</div>'+
+    '<div class="row-clear"><span class="small muted" id="tf-p-dur">'+esc(taskPlanTimeText(t))+'</span><button type="button" class="btn ghost sm" data-action="tf-clear-plan-time">پاک کردن ساعت انجام</button></div>'+
+  '</div>'+
+  '<div class="tf-sc-panel" id="tf-sc-due" hidden>'+
+    '<div class="field"><label class="f" for="tf-p-due-day">سررسید مستقل (شمسی)</label>'+kDatePicker('tf-p-due',t.due||'','dueOverride',{label:'سررسید',clear:true,quick:'plan'})+'</div>'+
+  '</div>'+
+  '<div class="tf-sc-panel" id="tf-sc-rem" hidden>'+
+    '<p class="small muted" style="margin:0">ساعت یادآور خصوصی را از بخش پایین تنظیم کنید (کاملاً مستقل از ساعت انجام).</p>'+
+  '</div>'+
   '<section class="time-panel" aria-label="زمان انجام کار"><h3>ساعت انجام کار <small>یادآور خصوصی و اختیاری</small></h3>'+
     '<div class="tf-schedule-grid"><div class="sel-stack">'+
       '<button type="button" class="sel-row" data-action="tf-date-open" aria-haspopup="dialog" aria-label="تاریخ انجام، '+esc(kDateDisplay(dateVal))+'"><span class="sel-ic">'+ic('cal')+'</span><span class="sel-val" id="tf-date-val">'+esc(kDateDisplay(dateVal))+'</span></button>'+
@@ -2708,7 +2797,7 @@ function openAssigneeTaskForm(t){
 }
 function openTaskForm(existing,prefillWs,opts){
   opts=opts||{};
-  const t=existing||{id:'',title:'',notes:'',ws:prefillWs||personalWsId(),teamId:null,project:'',assignee:'me',due:dstr(0),planned:dstr(0),reminder:null,recurrence:'',sooner:false,blockId:null,privateNote:''};
+  const t=existing||{id:'',title:'',notes:'',ws:prefillWs||personalWsId(),teamId:null,project:'',assignee:'me',due:null,planned:null,plannedEnd:null,plannedStartMin:null,plannedEndMin:null,sourceTaskId:null,reminder:null,recurrence:'',sooner:false,blockId:null,privateNote:''};
   // Snapshot for due/planned preservation: the picker starts at the shared
   // due date, or the personal planned date (falling back to due).
   const initialDateVal=existing
@@ -2718,6 +2807,59 @@ function openTaskForm(existing,prefillWs,opts){
   modalParse=null;
   modalManual={date:!!existing,time:!!existing};
   openDialog(taskFormHTML(t,!!existing),'task-dialog');
+  // Phase 2: 24-hour kClock controls for execution start/end time (zero AM/PM)
+  const planStartClk=window.kClock('tf-p-start','ساعت شروع انجام');
+  const planEndClk=window.kClock('tf-p-end','ساعت پایان انجام');
+  const planTouched={planned:false,plannedEnd:false,time:false,due:false};
+  const updateShortcutSummaries=()=>{
+    const ps=tfVal('#tf-p-planned')||null;
+    const pe=tfVal('#tf-p-plannedEnd')||null;
+    const sm=planStartClk?planStartClk.minutes():null;
+    const em=planEndClk?planEndClk.minutes():null;
+    const dueO=tfVal('#tf-p-due')||null;
+    const remV=tfVal('#tf-reminder')||'';
+    const pEl=$('#tf-sc-planned-val');if(pEl)pEl.textContent=taskPlanDateText({planned:ps,plannedEnd:pe});
+    const tEl=$('#tf-sc-time-val');if(tEl)tEl.textContent=taskPlanTimeText({planned:ps,plannedEnd:pe,plannedStartMin:Number.isFinite(sm)?sm:null,plannedEndMin:Number.isFinite(em)?em:null});
+    const dEl=$('#tf-p-dur');if(dEl)dEl.textContent=tEl?tEl.textContent:'';
+    const dueEl=$('#tf-sc-due-val');if(dueEl)dueEl.textContent=dueO?dateLabel(dueO):'تنظیم نشده';
+    const remEl=$('#tf-sc-rem-val');if(remEl)remEl.textContent=remV||'تنظیم نشده';
+  };
+  document.querySelectorAll('[data-action="tf-sc"]').forEach(btn=>{
+    btn.addEventListener('click',()=>{
+      const key=btn.dataset.sc;
+      const wasOpen=btn.getAttribute('aria-expanded')==='true';
+      document.querySelectorAll('[data-action="tf-sc"]').forEach(b=>{
+        const isTarget=b===btn&&!wasOpen;
+        b.setAttribute('aria-expanded',String(isTarget));
+        const panel=$('#tf-sc-'+b.dataset.sc);
+        if(panel)panel.hidden=!isTarget;
+      });
+    });
+  });
+  document.querySelector('[data-action="tf-clear-plan-time"]')?.addEventListener('click',()=>{
+    planTouched.time=true;
+    ['tf-p-start','tf-p-end'].forEach(id=>{
+      const h=$('#'+id);if(h)h.value='';
+      const hh=$('#'+id+'-hour');if(hh)hh.value='';
+      const mm=$('#'+id+'-minute');if(mm)mm.value='';
+    });
+    updateShortcutSummaries();
+  });
+  ['#tf-p-planned','#tf-p-plannedEnd','#tf-p-due','#tf-p-start','#tf-p-end'].forEach(sel=>{
+    const el=$(sel);
+    if(el)el.addEventListener('change',()=>{
+      if(sel==='#tf-p-planned')planTouched.planned=true;
+      if(sel==='#tf-p-plannedEnd')planTouched.plannedEnd=true;
+      if(sel==='#tf-p-due')planTouched.due=true;
+      if(sel==='#tf-p-start'||sel==='#tf-p-end')planTouched.time=true;
+      updateShortcutSummaries();
+    });
+  });
+  ['#tf-p-start-hour','#tf-p-start-minute','#tf-p-end-hour','#tf-p-end-minute'].forEach(sel=>{
+    const el=$(sel);
+    if(el)el.addEventListener('input',()=>{planTouched.time=true;updateShortcutSummaries();});
+  });
+  updateShortcutSummaries();
   updateDestUI();
   renderSteppers();
   $('#tf-title')?.addEventListener('input',refreshTaskSubmit);
@@ -2776,10 +2918,34 @@ function openTaskForm(existing,prefillWs,opts){
     const dates=resolveTaskFormDates({isEdit:!!existing,shared:shared,
       dateVal:dateVal,plannedSel:plannedSel,initialDateVal:initialDateVal,
       existingDue:existingDue,existingPlanned:existingPlanned});
+    const finalPlanned=planTouched.planned?(String(fd.get('plannedStart')||'')||null):dates.planned;
+    const finalPlannedEnd=planTouched.plannedEnd?(String(fd.get('plannedEnd')||'')||null):(existing?existing.plannedEnd||null:null);
+    const finalDue=planTouched.due?(String(fd.get('dueOverride')||'')||null):dates.due;
+    const rawStartMin=planTouched.time?(planStartClk?planStartClk.minutes():null):(existing&&Number.isInteger(existing.plannedStartMin)?existing.plannedStartMin:null);
+    const rawEndMin=planTouched.time?(planEndClk?planEndClk.minutes():null):(existing&&Number.isInteger(existing.plannedEndMin)?existing.plannedEndMin:null);
+    const finalStartMin=Number.isFinite(rawStartMin)?rawStartMin:null;
+    const finalEndMin=Number.isFinite(rawEndMin)?rawEndMin:null;
+    const planErr=validateTaskPlanWindow(finalPlanned,finalPlannedEnd,finalStartMin,finalEndMin);
+    const errBox=$('#tf-plan-error');
+    if(planErr){
+      if(errBox){errBox.textContent=planErr.msg;errBox.hidden=false;}
+      const targetPanel=planErr.field.includes('start')||planErr.field.includes('end')?'time':'planned';
+      document.querySelectorAll('[data-action="tf-sc"]').forEach(b=>{
+        const on=b.dataset.sc===targetPanel;
+        b.setAttribute('aria-expanded',String(on));
+        const p=$('#tf-sc-'+b.dataset.sc);if(p)p.hidden=!on;
+      });
+      const focusEl=$('#'+planErr.field+'-hour')||$('#'+planErr.field+'-day')||$('#'+planErr.field);
+      if(focusEl)focusEl.focus();
+      return;
+    }
+    if(errBox){errBox.hidden=true;errBox.textContent='';}
     const data={title:title,notes:String(fd.get('notes')||''),ws:ws,teamId:teamId,project:project,
       assignee:assignee,assigneeId:assigneeHolder.assigneeId,assigneeName:assigneeHolder.assigneeName,
-      due:dates.due,planned:dates.planned,
-      reminder:(dates.due||dates.planned)?(String(fd.get('reminder')||'').trim()||null):null,
+      due:finalDue,planned:finalPlanned,plannedEnd:finalPlannedEnd,
+      plannedStartMin:finalStartMin,plannedEndMin:finalEndMin,
+      sourceTaskId:existing?(existing.sourceTaskId||null):(t.sourceTaskId||null),
+      reminder:(finalDue||finalPlanned)?(String(fd.get('reminder')||'').trim()||null):null,
       recurrence:recurrence,sooner:fd.get('sooner')==='on',
       blockId:String(fd.get('blockId')||'')||null,privateNote:String(fd.get('privateNote')||'')};
     // Keep every block's task list in step with the authoritative
@@ -3323,7 +3489,7 @@ function openFilters(){
   '<form id="filterForm" style="margin-top:14px"><div class="grid2">'+
     sel('f-ws','فضای کاری',[['','همهٔ فضاها']].concat(DB.workspaces.map(w=>[w.id,w.name])),f.ws)+
     sel('f-project','پروژه',[['','همهٔ پروژه‌ها']].concat(visibleProjects(DB.projects).map(p=>[p.id,p.name+' — '+wsById(p.ws).name])),f.project)+
-    sel('f-status','وضعیت',[['','همهٔ وضعیت‌ها'],['open','فقط باز'],['in_progress','در حال انجام'],['done','فقط بسته']],f.status)+
+    sel('f-status','وضعیت',[['','همهٔ وضعیت‌ها'],['unfinished','ناتمام (باز و در حال انجام)'],['open','فقط باز'],['in_progress','در حال انجام'],['done','فقط بسته']],f.status)+
     sel('f-date','تاریخ',[['','همهٔ تاریخ‌ها'],['today','امروز'],['week','این هفته'],['overdue','گذشته از مهلت'],['none','بدون تاریخ']],f.date)+
     sel('f-reminder','یادآور',[['','همه'],['yes','دارای یادآور'],['no','بدون یادآور']],f.reminder)+
     sel('f-sort','مرتب‌سازی',[['due','مهلت'],['title','عنوان'],['ws','فضای کاری']],f.sort)+
@@ -3549,19 +3715,34 @@ function viewTaskDetail(){
       '<button type="button" role="tab" aria-selected="'+(ui.detailTab==='private-history')+'" data-action="detail-tab" data-tab="private-history">تاریخچهٔ خصوصی من</button>'+
     '</div>'+reportsPanel+historyPanel+privatePanel+'</section>';
 
+  const srcTask=readableSourceTask(t);
+  const children=followUpChildrenOf(t.id);
+  const sourceChip=srcTask
+    ?'<div style="margin:0 0 8px"><button type="button" class="source-chip" data-action="open-task" data-id="'+esc(srcTask.id)+'">'+ic('link','sm')+'از: '+esc(srcTask.title)+'</button></div>':'';
+  const followupCard='<section class="card td-card" aria-label="کارهای پیرو"><h2>کارهای پیرو'+
+    (children.length?'<span class="td-hint">'+faNum(children.length)+'</span>':'')+'</h2>'+
+    (children.length?children.map(ch=>'<div class="td-followup-item"><button type="button" class="td-followup-link" data-action="open-task" data-id="'+esc(ch.id)+'">'+esc(ch.title)+'</button><span class="tag">'+esc(TASK_STATUS_FA[taskStatusOf(ch)])+'</span></div>').join('')
+      :'<p class="td-empty">هنوز کار پیرویی از روی این کار ثبت نشده است.</p>')+
+    '<form class="td-followup-form" id="followUpForm" data-source-id="'+esc(t.id)+'">'+
+      '<label class="f" for="followUpInput">ثبت کار پیرو (هر خط یک کار مستقل)</label>'+
+      '<textarea id="followUpInput" maxlength="2000" placeholder="مثلاً:\nارسال صورت‌جلسه\nپیگیری تصمیم بخش دوم">'+esc(ui.followUpDraft||'')+'</textarea>'+
+      '<div style="display:flex;justify-content:flex-start;gap:8px"><button type="submit" class="btn primary sm">'+ic('plus','sm')+'ثبت کار پیرو</button></div>'+
+    '</form></section>';
   const block=t.blockId?blockById(t.blockId):null;
   const sideCard='<section class="card td-card td-side-card" aria-label="مشخصات"><h2>مشخصات</h2>'+
     (w.shared?kv('مسئول',t.assignee?person(assigneeName):'—')+kv('سازنده',person(creatorName)):'')+
     kv('ساخته‌شده',esc(fmtDateTime(t.createdAt)))+
+    (t.plannedEnd?kv('بازهٔ انجام',esc(taskPlanDateText(t))+' '+ic('lock','sm')):'')+
+    (Number.isInteger(t.plannedStartMin)?kv('ساعت انجام',esc(taskPlanTimeText(t))+' '+ic('lock','sm')):'')+
     (t.reminder?kv('یادآور خصوصی',esc(t.reminder)+' '+ic('lock','sm')):'')+
     (block?kv('بلوک مرتبط',esc(block.title)+' · '+esc(dateLabel(block.date))+' '+timeLabel(block.start)+' '+ic('lock','sm')):'')+
     (t.privateNote?'<div class="td-private-note"><div class="small muted">'+ic('lock','sm')+' یادداشت خصوصی من</div><div>'+esc(t.privateNote)+'</div></div>':'')+
     '</section>';
-  return crumbs+actions+
+  return crumbs+actions+sourceChip+
     '<h1 class="td-title'+(status==='done'?' done':'')+'">'+esc(t.title)+'</h1>'+detailsCard+
     inboxActions+closeWarn+
     '<div class="td-layout"><div class="td-main">'+
-      descCard+subsCard+activityCard+
+      descCard+subsCard+followupCard+activityCard+
     '</div><aside class="td-side">'+sideCard+'</aside></div>';
 }
 function openTaskDetail(id){
@@ -3569,7 +3750,7 @@ function openTaskDetail(id){
   if(ui.view!=='task')ui.prevView=ui.view;
   ui.view='task';ui.taskId=id;ui.detailId=id;
   ui.detailTab='reports';ui.closeWarnTaskId=null;ui.editingSubtaskId=null;
-  ui.reportDraft='';ui.subtaskDraft='';
+  ui.reportDraft='';ui.subtaskDraft='';ui.followUpDraft='';
   closeDialog();render();window.scrollTo({top:0});
 }
 function backFromTask(){
@@ -3762,6 +3943,37 @@ function render(){
     });
     const editInp=$('#subtaskEditInput');
     if(editInp){editInp.focus();editInp.setSelectionRange(editInp.value.length,editInp.value.length);}
+    const fuInput=$('#followUpInput');
+    if(fuInput)fuInput.addEventListener('input',()=>{ui.followUpDraft=fuInput.value;});
+    const fuForm=$('#followUpForm');
+    if(fuForm)fuForm.addEventListener('submit',e=>{
+      e.preventDefault();
+      const src=taskById(fuForm.dataset.sourceId);
+      const inp=$('#followUpInput');
+      if(!src||!inp)return;
+      const titles=String(inp.value||'').split(/\r?\n/).map(x=>x.trim().slice(0,500)).filter(Boolean);
+      if(!titles.length){toast('دست‌کم یک عنوان کار پیرو بنویسید.');inp.focus();return;}
+      const now=Date.now();
+      const proj=(src.project&&projById(src.project)&&projById(src.project).ws===src.ws&&!projById(src.project).archived)?src.project:'';
+      titles.forEach((ft,i)=>{
+        const child={
+          id:uid(),title:ft,notes:'',ws:src.ws,teamId:null,project:proj,
+          assignee:'me',assigneeId:CURRENT_USER?.id||null,assigneeName:null,
+          from:null,inbox:false,delegated:false,done:false,status:'open',
+          sooner:false,due:null,planned:null,plannedEnd:null,
+          plannedStartMin:null,plannedEndMin:null,
+          sourceTaskId:src.id,
+          reminder:null,recurrence:'',blockId:null,privateNote:'',
+          createdAt:now+i,updatedAt:now+i,
+          creatorId:CURRENT_USER?.id||null,creatorName:CURRENT_USER?.displayName||'من',
+        };
+        syncTaskTwins(child);
+        DB.tasks.unshift(child);
+      });
+      ui.followUpDraft='';inp.value='';
+      save();render();
+      toast(titles.length===1?'کار پیرو ثبت شد.':faNum(titles.length)+' کار پیرو ثبت شد.');
+    });
   }
   document.querySelectorAll('[data-habit-input]').forEach(inp=>{
     inp.addEventListener('change',()=>{
@@ -3985,6 +4197,7 @@ document.addEventListener('click',e=>{
     case 'time-filter':ui.timeFilter=el.dataset.filter;ui.deadlineFor=null;render();break;
     case 'go-timeless':ui.taskTab='mine';ui.timeFilter='timeless';go('tasks');break;
     case 'go-deadline':ui.taskTab='mine';ui.timeFilter='deadline';go('tasks');break;
+    case 'go-in-progress':ui.taskTab='mine';ui.timeFilter='all';ui.filters.status='in_progress';go('tasks');break;
     case 'toggle-sooner':{
       const t=taskById(id);if(!t||!canToggleSooner(t))break;
       t.sooner=!t.sooner;save();render();
@@ -4130,7 +4343,7 @@ document.addEventListener('click',e=>{
     case 'notif-disable':disableNotifications();break;
     case 'notif-test':testNotification();break;
     case 'gcal-connect':connectGcal();break;
-    case 'gcal-disconnect':{if(confirm('اتصال تقویم گوگل قطع شود؟ رویدادهای تقویم اختصاصی کارنامه در گوگل دست‌نخورده می‌مانند.'))disconnectGcal();break;}
+    case 'gcal-disconnect':{if(confirm('اتصال تقویم گوگل قطع شود؟ رویدادهای تقویم اختصاصی کارنما در گوگل دست‌نخورده می‌مانند.'))disconnectGcal();break;}
     case 'gcal-sync':syncGcalNow();break;
     case 'gcal-refresh':GCAL.stale=true;refreshGcalStatus();break;
     case 'export':{exportDataFile();break;}
@@ -4256,7 +4469,7 @@ function gcalRowInnerHTML(){
     const why=GCAL.configError==='app_origin_invalid'
       ?'تنظیم APP_ORIGIN روی سرور معتبر نیست؛ مدیر سرور باید آن را به مبدأ دقیق عمومی اصلاح کند.'
       :'تنظیمات گوگل روی سرور کامل نیست.';
-    return head+'<div class="small muted">'+why+' بدون آن هم کارنامه کامل کار می‌کند.</div></div>';
+    return head+'<div class="small muted">'+why+' بدون آن هم کارنما کامل کار می‌کند.</div></div>';
   }
   if(GCAL.status==='connected'){
     const last=GCAL.lastSyncAt
@@ -5065,7 +5278,7 @@ async function showInvitations(wsId){
     :'<p class="small muted">دعوت فعالی وجود ندارد.</p>')+
   '<div class="dialog-actions"><button type="button" class="btn primary" data-action="close-dialog">بستن</button></div>');
 }
-/* ---- Site owner admin («دعوت به کارنامه») ---- */
+/* ---- Site owner admin («دعوت به کارنما») ---- */
 async function refreshSiteAdmin(){
   if(!CURRENT_USER?.isSiteOwner||SITE_ADMIN.loading)return;
   const myId=CURRENT_USER.id,myEpoch=authEpoch;
@@ -5096,9 +5309,9 @@ async function createSiteInvite(){
   const link=joinLink(data.token);
   SITE_ADMIN.stale=true;
   refreshSiteAdmin();
-  openDialog(closeX+'<h2>دعوت به کارنامه</h2>'+
+  openDialog(closeX+'<h2>دعوت به کارنما</h2>'+
   '<p class="small muted">لینک دعوت را برای شخص بفرستید؛ با باز کردن آن فقط نامش را وارد می‌کند و حساب مستقل خودش با فضای شخصی خودش ساخته می‌شود و به فضاهای کاری شما دسترسی نخواهد داشت. لینک یک‌بارمصرف است و ۷ روز اعتبار دارد؛ آن را فقط به شخص مورد اعتماد بدهید.</p>'+
-  '<div class="field"><label class="f">لینک دعوت به کارنامه</label><input type="text" readonly dir="ltr" value="'+esc(link)+'" onclick="this.select()"></div>'+
+  '<div class="field"><label class="f">لینک دعوت به کارنما</label><input type="text" readonly dir="ltr" value="'+esc(link)+'" onclick="this.select()"></div>'+
   '<div class="dialog-actions"><button type="button" class="btn primary" data-copy="'+esc(link)+'">کپی لینک دعوت</button>'+
   '<button type="button" class="btn ghost" data-action="close-dialog">بستن</button></div>');
 }
@@ -5155,7 +5368,7 @@ function resetInMemorySession(){
   const _sb=document.getElementById('syncBanner');
   if(_sb){_sb.hidden=true;}
   ui.detailId=null;ui.taskId=null;ui.view='today';ui.prevView='today';
-  ui.closeWarnTaskId=null;ui.editingSubtaskId=null;ui.reportDraft='';ui.subtaskDraft='';
+  ui.closeWarnTaskId=null;ui.editingSubtaskId=null;ui.reportDraft='';ui.subtaskDraft='';ui.followUpDraft='';
   ui.room=null;ui.calVisible={};
   NOTIF.status='loading';NOTIF.stale=true;NOTIF.busy=false;
   GCAL.status='loading';GCAL.stale=true;GCAL.busy=false;GCAL.email=null;
@@ -5209,8 +5422,8 @@ function clearLandingParams(){
 /* == auth screen builders (pure, tested) == */
 function authBrandHTML(){
   return '<aside class="auth-brand">'+
-    '<div class="auth-brand-row"><img class="auth-mark" src="/logo-karnama.png" alt="لوگوی کارنامه" width="52" height="52">'+
-    '<span><span class="auth-wordmark">کارنامه</span><span class="auth-tagline">کابین شخصی شما</span></span></div>'+
+    '<div class="auth-brand-row"><img class="auth-mark" src="/logo-karnama.png" alt="لوگوی کارنما" width="52" height="52">'+
+    '<span><span class="auth-wordmark">کارنما</span><span class="auth-tagline">کابین شخصی شما</span></span></div>'+
     '<p class="auth-lead">کارها، زمان و عادت‌ها؛<br><span class="lime">همه در یک کابین آرام.</span></p>'+
     '<p class="auth-sub">بدون رمز عبور و بدون حساب گوگل. هر دستگاه با کد خودش وصل می‌شود و برنامهٔ خصوصی شما همیشه خصوصی می‌ماند.</p>'+
     '<ul class="auth-cabin">'+
@@ -5236,7 +5449,7 @@ function authEyeHTML(targetId,label){
 function authLoginHTML(){
   return authShellHTML(
   '<div class="auth-card"><h1>خوش برگشتید</h1>'+
-  '<p class="lede">برای ورود به کارنامه، یکی از دو کد را وارد کنید.</p>'+
+  '<p class="lede">برای ورود به کارنما، یکی از دو کد را وارد کنید.</p>'+
   '<div class="auth-seg" role="tablist" aria-label="روش ورود">'+
     '<button type="button" role="tab" data-auth-method="pair" aria-selected="true">'+ic('phone','sm')+'کد جفت‌سازی</button>'+
     '<button type="button" role="tab" data-auth-method="invite" aria-selected="false">'+ic('link','sm')+'کد دعوت</button>'+
@@ -5246,7 +5459,7 @@ function authLoginHTML(){
     '<input class="auth-code" id="authPairCode" name="pairCode" type="text" dir="ltr" maxlength="17" placeholder="XXXX-XXXX-XXXX" autocomplete="one-time-code" autocapitalize="characters" autocorrect="off" spellcheck="false" aria-describedby="authPairHint authPairErr">'+
     '<p class="auth-hint" id="authPairHint">کد ۱۲ نویسه‌ای را از دستگاه اصلی بگیرید: تنظیمات ← دستگاه‌ها ← جفت‌سازی دستگاه جدید. <span class="count" id="authPairCount"></span></p>'+
     authErrHTML('authPairErr')+'</div>'+
-    '<button class="auth-btn-primary" type="submit" data-loading="در حال بررسی کد…">ورود به کارنامه</button>'+
+    '<button class="auth-btn-primary" type="submit" data-loading="در حال بررسی کد…">ورود به کارنما</button>'+
   '</form>'+
   '<form id="authFormInvite" data-auth-kind="login-invite" novalidate hidden>'+
     '<div class="field"><label for="authInviteName">نام نمایشی شما</label>'+
@@ -5257,12 +5470,12 @@ function authLoginHTML(){
     authEyeHTML('authInviteToken','کد دعوت')+'</div>'+
     '<p class="auth-hint" id="authInviteHint">اگر لینک دعوت دارید، همان لینک را باز کنید؛ دیگر نیازی به وارد کردن کد نیست.</p>'+
     authErrHTML('authInviteTokenErr')+'</div>'+
-    '<button class="auth-btn-primary" type="submit" data-loading="در حال بررسی دعوت…">ورود به کارنامه</button>'+
+    '<button class="auth-btn-primary" type="submit" data-loading="در حال بررسی دعوت…">ورود به کارنما</button>'+
   '</form>'+
   '<div class="auth-or" aria-hidden="true">دستگاه‌تان را از دست داده‌اید؟</div>'+
   '<button type="button" class="auth-quiet" data-action="auth-recovery">'+ic('lock','sm')+'بازیابی حساب با کد بازیابی</button>'+
   '</div>',
-  'کارنامه رمز عبور ندارد؛ همین کد یک‌بارمصرف، این دستگاه را به حساب شما وصل می‌کند.');
+  'کارنما رمز عبور ندارد؛ همین کد یک‌بارمصرف، این دستگاه را به حساب شما وصل می‌کند.');
 }
 function authInviteHTML(token){
   return authShellHTML(
@@ -5300,7 +5513,7 @@ function authJoinExistingHTML(token,userName){
 }
 function authJoinHTML(token){
   return authShellHTML(
-  '<div class="auth-card"><h1>به کارنامه دعوت شده‌اید</h1>'+
+  '<div class="auth-card"><h1>به کارنما دعوت شده‌اید</h1>'+
   '<p class="lede" id="authJoinLede">فقط نام نمایشی‌تان را وارد کنید.</p>'+
   '<div id="authJoinState"><p class="auth-checking"><span class="auth-spinner on-dark" aria-hidden="true"></span>در حال بررسی دعوت…</p>'+
   '<div class="auth-skel" aria-hidden="true"><i></i><i></i></div></div>'+
@@ -5320,7 +5533,7 @@ function authJoinHTML(token){
 function authPairHTML(code){
   return authShellHTML(
   '<div class="auth-card"><h1>افزودن این دستگاه</h1>'+
-  '<p class="lede">این دستگاه به حساب کارنامهٔ شما اضافه می‌شود و از این پس بدون کد وارد می‌شوید.</p>'+
+  '<p class="lede">این دستگاه به حساب کارنمأ شما اضافه می‌شود و از این پس بدون کد وارد می‌شوید.</p>'+
   '<div class="auth-who"><span class="avatar lime-a" aria-hidden="true">'+ic('phone')+'</span>'+
   '<span><b>این دستگاه</b><span class="sub">کد جفت‌سازی از لینک خوانده شد</span><br>'+
   '<span class="auth-chip"><span class="dot lime"></span>آمادهٔ اتصال</span></span></div>'+
@@ -5354,7 +5567,7 @@ function authRecoveryHTML(){
 }
 function authBootstrapHTML(){
   return authShellHTML(
-  '<div class="auth-card"><h1>راه‌اندازی کارنامه</h1>'+
+  '<div class="auth-card"><h1>راه‌اندازی کارنما</h1>'+
   '<p class="lede">حساب مالک را بسازید. فقط فضای شخصی خصوصی شما ساخته می‌شود؛ فضای مشترک را هر وقت خواستید خودتان می‌سازید. رمز راه‌اندازی در فایل محیط سرور شما تعریف شده است.</p>'+
   '<form id="authForm" data-auth-kind="bootstrap" novalidate>'+
     '<div class="field"><label for="authName">نام شما</label>'+
@@ -5593,7 +5806,7 @@ function authInviteStateHTML(kind,status,data){
   if(status===200&&kind==='join'){
     return '<div class="auth-who"><span class="avatar lime-a" aria-hidden="true">'+ic('user')+'</span>'+
       '<span><b>حساب مستقل خودتان</b><span class="sub">با فضای شخصی خصوصی، جدا از همه</span><br>'+
-      '<span class="auth-chip"><span class="dot lime"></span>دعوت به کارنامه</span></span></div>';
+      '<span class="auth-chip"><span class="dot lime"></span>دعوت به کارنما</span></span></div>';
   }
   const msg=status===429
     ?'تلاش‌های زیادی انجام شده است؛ چند دقیقه بعد دوباره لینک را باز کنید.'
@@ -5637,7 +5850,7 @@ function showAuth(bootstrapped,force){
         state.innerHTML=authInviteStateHTML('join',status,data||{});
         if(status===200){
           const lede=document.getElementById('authJoinLede');
-          if(lede&&data.inviterName)lede.textContent=data.inviterName+' شما را به کارنامه دعوت کرده است. فقط نام نمایشی‌تان را وارد کنید.';
+          if(lede&&data.inviterName)lede.textContent=data.inviterName+' شما را به کارنما دعوت کرده است. فقط نام نمایشی‌تان را وارد کنید.';
           form.hidden=false;
           const name=document.getElementById('authName');
           if(name&&window.matchMedia('(min-width:861px)').matches)name.focus();
@@ -5873,7 +6086,7 @@ async function loadState(){
   if(landingParams().invite)showJoinExisting(landingParams().invite);
   else if(landingParams().join){
     clearLandingParams();
-    queueMicrotask(()=>toast('شما وارد حساب‌تان هستید؛ لینک دعوت به کارنامه برای ساخت حساب تازه است و مصرف نشد.'));
+    queueMicrotask(()=>toast('شما وارد حساب‌تان هستید؛ لینک دعوت به کارنما برای ساخت حساب تازه است و مصرف نشد.'));
   }else if(landingParams().pair){
     clearLandingParams();
     queueMicrotask(()=>toast('شما وارد حساب‌تان هستید؛ لینک جفت‌سازی برای دستگاه تازه است و مصرف نشد. برای افزودن دستگاه از تنظیمات ← دستگاه‌ها اقدام کنید.'));

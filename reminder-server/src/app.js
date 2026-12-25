@@ -298,7 +298,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       response.setHeader('Set-Cookie', sessionCookieHeader(res.sessionToken, { secure: isHttps }));
       return reply(201, { user: res.user, device: res.device, csrfToken: res.csrfToken });
     }
-    // Site invitation («دعوت به کارنامه»): public info/redeem mirror the
+    // Site invitation («دعوت به کارنما»): public info/redeem mirror the
     // workspace invitation endpoints above (rate-limited, generic
     // errors). Redeem creates an isolated account + personal workspace.
     if (path === '/site/invitations/info' && request.method === 'POST') {
@@ -440,7 +440,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
         }
         const res = await pushSender.sendToUser(user.id, {
           type: 'v5-test',
-          title: 'اعلان آزمایشی کارنامه',
+          title: 'اعلان آزمایشی کارنما',
           url: '/#view=settings',
         }, {deviceId: user.deviceId || null, options: {TTL: 300}});
         if (!res.devices) return reply(409, {error: 'no_subscription'});
@@ -554,7 +554,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       return reply(404, { error: 'not_found' });
     }
     if (path.startsWith('/site/')) {
-      // Site-owner administration («دعوت به کارنامه»): authenticated +
+      // Site-owner administration («دعوت به کارنما»): authenticated +
       // CSRF like /workspace/*; auth.js enforces site-owner-only (403
       // site_owner_required for every regular account).
       const user = authUser(request);

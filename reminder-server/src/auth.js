@@ -106,7 +106,7 @@ export function bootstrapOwner(db, { displayName, deviceName = 'مرورگر ا�
     const workspaceId = randomUUID();
     // The bootstrap user is the site owner (migration 013): the only
     // account that can invite people to Karnama itself («دعوت به
-    // کارنامه») and disable/enable site accounts. The partial unique
+    // کارنما») and disable/enable site accounts. The partial unique
     // index on users.is_site_owner keeps it to exactly one.
     db.prepare('INSERT INTO users (id, display_name, recovery_hash, created_at, is_site_owner) VALUES (?, ?, ?, ?, 1)').run(
       userId,
@@ -1019,7 +1019,7 @@ export function removeWorkspaceMember(db, { workspaceId, actorUserId, targetUser
 }
 
 // ---------------------------------------------------------------------------
-// Site invitation («دعوت به کارنامه») + site account management
+// Site invitation («دعوت به کارنما») + site account management
 //
 // The site owner is the bootstrap user (users.is_site_owner, migration
 // 013; exactly one, enforced by a partial unique index). Only the site
@@ -1117,7 +1117,7 @@ export function siteInvitationInfo(db, { token }) {
   }
   return {
     status: 200,
-    siteName: 'کارنامه',
+    siteName: 'کارنما',
     inviterName: inv.inviter_name || null,
     expiresAt: inv.expires_at,
   };

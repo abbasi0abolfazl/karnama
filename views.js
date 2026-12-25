@@ -54,7 +54,7 @@ function render(){
   const list=spaceInstancesOn(today);
   const doneN=list.filter(t=>t.done).length;
   document.body.classList.toggle('advisor-mode',S.tab===0);
-  const greetEl=document.getElementById('greet'),subEl=document.getElementById('sub');if(greetEl)greetEl.textContent=S.tab===0?'chika':S.tab===7?'کارها':'سلام! امروز مال توست';if(subEl)subEl.textContent=S.tab===0?fa(`${WD[wdIndex(today)]} ${jdate(today)}`):fa(`${list.length} کار برای امروز · ${doneN} انجام شده`);
+  const greetEl=document.getElementById('greet'),subEl=document.getElementById('sub');if(greetEl)greetEl.textContent=S.tab===0?'کارنما':S.tab===7?'کارها':'سلام! امروز مال توست';if(subEl)subEl.textContent=S.tab===0?fa(`${WD[wdIndex(today)]} ${jdate(today)}`):fa(`${list.length} کار برای امروز · ${doneN} انجام شده`);
   document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',+b.dataset.tab===S.tab));
   const v=document.getElementById('view');
   const showSettings=S.tab===9;
@@ -445,7 +445,7 @@ function decisionPanel(today,x=chooseNextTask(tasksInSpace(),today),advisor=fals
   const noteText=taskNoteText(t);
   const noteHtml=noteText?`<p class="decision-note task-note-toggle" data-act="toggleNote">${esc(noteText)}</p>`:'';
   return `<section class="decision-card ${advisor?'advisor-decision':''}"><div class="decision-kicker"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a7 7 0 0 0-4 12.7V18h8v-2.3A7 7 0 0 0 12 3m-3 18h6"/></svg><span>${advisor?'پیشنهاد من برای الآن':'الان چیکار کنم؟'}</span></div>
-    <div class="decision-label">${advisor?'به نظرم الآن بهتره روی این تمرکز کنی':'پیشنهاد chika'}</div><h2>${esc(t.title)}</h2>
+    <div class="decision-label">${advisor?'به نظرم الآن بهتره روی این تمرکز کنی':'پیشنهاد کارنما'}</div><h2>${esc(t.title)}</h2>
     <div class="decision-meta"><span>${taskDomainLabel(t)}${when}</span>${x.duration?`<span>${fa(x.duration)} دقیقه</span>`:''}</div>
     ${noteHtml}
     <p class="decision-reason">${esc(x.reason)}</p>
@@ -821,7 +821,7 @@ function doRestore(file){
       if(Array.isArray(d.advisorChat)){S.advisorChat=d.advisorChat.slice(-24);try{localStorage.setItem(ADVISOR_CHAT_KEY,JSON.stringify(S.advisorChat))}catch(e){}}
       save();S.cat=null;render();
       toast('بازیابی شد.',3000);
-    }catch(e){toast('این فایل پشتیبانِ chika نیست.',3500)}
+    }catch(e){toast('این فایل پشتیبانِ کارنما نیست.',3500)}
   };
   r.readAsText(file);
 }
@@ -1486,7 +1486,7 @@ function clarificationPicker(t,q,entry){
 function userMemoryPicker(){
   pk._onDismiss=null;pk.classList.remove('cat-mode');pkbx.classList.remove('cat-mode');pkbx.classList.add('memory-box');
   const items=activeUserMemories().sort((a,b)=>(b.updatedAt||'').localeCompare(a.updatedAt||''));
-  pkbx.innerHTML=`<div class="memory-head"><div><div class="clarify-kicker">حافظه محلی و خصوصی</div><h4>چیزهایی که chika درباره من یاد گرفته</h4></div><span>${fa(items.length)} مورد</span></div>
+  pkbx.innerHTML=`<div class="memory-head"><div><div class="clarify-kicker">حافظه محلی و خصوصی</div><h4>چیزهایی که کارنما درباره من یاد گرفته</h4></div><span>${fa(items.length)} مورد</span></div>
     <div class="memory-note">این اطلاعات فقط روی همین دستگاه است و برای بهترشدن پیشنهادها استفاده می‌شود.</div>
     <div class="memory-list">${items.length?items.map(m=>`<div class="memory-item"><div><span class="memory-source ${m.source}">${m.source==='explicit'?'خودت گفتی':'از چند رفتار مشابه'}</span><b>${esc(m.label)}</b><small>${m.source==='inferred'?`اطمینان ${fa(Math.round((m.confidence||0)*100))}٪ · ${fa(m.support||0)} شاهد`:'اطلاعات صریح با اعتبار بالا'}</small></div><button data-memory-delete="${esc(m.id)}" aria-label="حذف این حافظه">حذف</button></div>`).join(''):'<div class="memory-empty">هنوز الگوی قابل اتکایی یاد نگرفته‌ام.</div>'}</div>
     <button class="memory-close" data-memory-close="1">بستن</button>`;
@@ -2106,7 +2106,7 @@ function renderCalendarSettings(){
     const syncInfo=cal.lastSyncAt
       ? ' · آخرین همگام‌سازی: '+new Date(cal.lastSyncAt).toLocaleString('fa-IR',{hourCycle:'h23',hour:'2-digit',minute:'2-digit',month:'short',day:'numeric'})
       : '';
-    statusEl.textContent=`متصل به ${cal.email||'حساب گوگل'} · تقویم «chika»${syncInfo}${cal.lastError?` (${cal.lastError})`:''}`;
+    statusEl.textContent=`متصل به ${cal.email||'حساب گوگل'} · تقویم کارنما${syncInfo}${cal.lastError?` (${cal.lastError})`:''}`;
   }else{
     connectBtn.hidden=false;
     connectBtn.textContent=cal.lastError==='google_revoked'?'اتصال مجدد به Google Calendar':'اتصال به Google Calendar';
@@ -2114,7 +2114,7 @@ function renderCalendarSettings(){
     discBtn.hidden=true;
     statusEl.textContent=cal.lastError==='google_revoked'
       ?'دسترسی Google Calendar قطع شده است؛ دوباره متصل شو.'
-      :'کارهای شخصی و تیمی به‌صورت خودکار و یک‌طرفه در تقویم اختصاصی «chika» ثبت می‌شوند.';
+      :'کارهای شخصی و تیمی به‌صورت خودکار و یک‌طرفه در تقویم اختصاصی کارنما ثبت می‌شوند.';
   }
 }
 const gcalConnectBtn=document.getElementById('gcal-connect');
@@ -2499,7 +2499,7 @@ window.wsAction = async (act, arg) => {
   WS_STATE.error = '';
   try {
     if (act === 'bootstrap') {
-      const workspaceName = document.getElementById('ws-boot-name')?.value?.trim() || 'کارنامه خصوصی';
+      const workspaceName = document.getElementById('ws-boot-name')?.value?.trim() || 'کارنما خصوصی';
       const displayName = document.getElementById('ws-boot-owner')?.value?.trim() || '';
       const deviceName = document.getElementById('ws-boot-device')?.value?.trim() || 'مرورگر اصلی';
       const bootstrapSecret = document.getElementById('ws-boot-secret')?.value || '';
@@ -2557,7 +2557,7 @@ function workspaceManageView(){
         <h3>راه‌اندازی اولیه مالک فضای کاری</h3>
         <p>این فضای کاری هنوز راه‌اندازی نشده است. کارهای شخصی آفلاین شما بدون نیاز به سرور در دسترس هستند.</p>
         <div class="team-form">
-          <input id="ws-boot-name" placeholder="نام فضای کاری" value="کارنامه خصوصی">
+          <input id="ws-boot-name" placeholder="نام فضای کاری" value="کارنما خصوصی">
           <input id="ws-boot-owner" placeholder="نام نمایشی مالک">
           <input id="ws-boot-device" placeholder="نام این دستگاه" value="مرورگر اصلی">
           <input id="ws-boot-secret" type="password" placeholder="کلید راه‌اندازی (Bootstrap Secret)">
@@ -3024,7 +3024,7 @@ function syncAndroidReminders() {
     const tasks = reminderTasks();
     const times = [...tasks.keys()];
     if (testDue > Date.now() && !times.includes(testDue)) {
-      tasks.set(testDue,['آزمون یادآور chika']);
+      tasks.set(testDue,['آزمون یادآور کارنما']);
       times.push(testDue);
       times.sort((a,b) => a-b);
       times.length = Math.min(times.length, 256);

@@ -72,7 +72,7 @@ test('honesty: block recurrence needs weekday; done-task links kept', () => {
 
 test('honesty: now bar refreshes; join/pair logged-in not silent', () => {
   assert.match(source, /Now\/next bar must age with the clock/);
-  assert.match(source, /لینک دعوت به کارنامه برای ساخت حساب تازه است و مصرف نشد/);
+  assert.match(source, /لینک دعوت به کارنما برای ساخت حساب تازه است و مصرف نشد/);
   assert.match(source, /لینک جفت‌سازی برای دستگاه تازه است و مصرف نشد/);
   assert.match(source, /همهٔ سررسیدها در کارها/);
 });
@@ -107,5 +107,5 @@ test('owner settings: backup indicator + recovery issue wiring', () => {
   assert.match(source, /api\('\/site\/backup-status'\)/);
   assert.match(source, /data-action="site-user-recovery"/);
   assert.match(source, /کد بازیابی: '.*hasRecoveryCode/);
-  assert.match(sw, /karnama-v141-phase1-multitab/);
+  assert.match(sw, /karnama-v142-phase2-taskflow/);
 });

@@ -1,4 +1,4 @@
-// Part B: site invitation («دعوت به کارنامه») + account disable.
+// Part B: site invitation («دعوت به کارنما») + account disable.
 // Site owner = bootstrap user (migration 013). Redeem creates an
 // isolated account; disabling kills sessions and every way back in
 // while retaining data; re-enable + recovery code restores access.
@@ -145,7 +145,7 @@ test('SITE-JOIN: redeem creates isolated account (own personal workspace, no sha
       method: 'POST', body: {token},
     });
     assert.equal(info.status, 200, JSON.stringify(info.data));
-    assert.equal(info.data.siteName, 'کارنامه');
+    assert.equal(info.data.siteName, 'کارنما');
     assert.equal(info.data.inviterName, 'ابوالفضل');
     assert.ok(!JSON.stringify(info.data).includes('فضای محرمانهٔ مالک'));
 

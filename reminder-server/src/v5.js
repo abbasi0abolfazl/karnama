@@ -165,6 +165,32 @@ function isValidDate(value) {
   const d = new Date(`${value}T00:00:00Z`);
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
 }
+function cleanPlanMin(value, error = 'invalid_time') {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 1439) return value;
+  if (typeof value === 'string') {
+    const norm = value.trim().replace(/[۰-۹]/g, d => String(d.charCodeAt(0) - 0x06f0))
+      .replace(/[٠-٩]/g, d => String(d.charCodeAt(0) - 0x0660));
+    const m = norm.match(/^(\d{1,2}):(\d{2})$/);
+    if (!m) throw bad(error);
+    const h = Number(m[1]), mm = Number(m[2]);
+    if (h < 0 || h > 23 || mm < 0 || mm > 59) throw bad(error);
+    return h * 60 + mm;
+  }
+  throw bad(error);
+}
+function validatePrivatePlanWindow(planned, plannedEnd, startMin, endMin) {
+  if (plannedEnd && !planned) throw bad('planned_date_required');
+  if (plannedEnd && planned && plannedEnd < planned) throw bad('invalid_planned_range');
+  if (startMin !== null && !planned) throw bad('planned_date_required');
+  if (endMin !== null && startMin === null) throw bad('start_time_required');
+  if (plannedEnd && planned && plannedEnd > planned && startMin !== null && endMin === null) {
+    throw bad('end_time_required_for_range');
+  }
+  if ((!plannedEnd || plannedEnd === planned) && startMin !== null && endMin !== null && endMin <= startMin) {
+    throw bad('invalid_time_range');
+  }
+}
 function cleanDate(value, error = 'invalid_date') {
   if (value === null || value === undefined || value === '') return null;
   if (!isValidDate(value)) throw bad(error);
@@ -665,7 +691,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
   }
 
   // ---- projection ----------------------------------------------------------
-  function taskProjection(row, userId, privatePlan, projectNames, myTeamIdsSet = new Set(), userNames = null, extras = null) {
+  function taskProjection(row, userId, privatePlan, projectNames, myTeamIdsSet = new Set(), userNames = null, extras = null, visibleTaskIds = null) {
     const creatorName = userNames ? (userNames.get(row.creator_id) ?? null) : userName(row.creator_id);
     const assigneeName = row.assignee_id
       ? (userNames ? (userNames.get(row.assignee_id) ?? null) : userName(row.assignee_id))
@@ -703,6 +729,11 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       due: row.due_date ?? null,
       dueDate: row.due_date ?? null,
       planned: privatePlan?.planned_date ?? null,
+      plannedEnd: privatePlan?.planned_end_date ?? null,
+      plannedStartMin: privatePlan?.planned_start_min ?? null,
+      plannedEndMin: privatePlan?.planned_end_min ?? null,
+      sourceTaskId: (row.source_task_id && (!visibleTaskIds || visibleTaskIds.has(row.source_task_id)))
+        ? row.source_task_id : null,
       reminder: reminderTimeOfDay(storedReminder),
       reminderAt: storedReminder,
       recurrence: projectRecurrence(row.recurrence),
@@ -934,7 +965,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         creatorId: p.created_by ?? null,
       })),
       tasks: taskRows.map(row => taskProjection(
-        row, user.id, plans.get(row.id), projectNames, viewerTeamIds, uNames, detail.extras.get(row.id))),
+        row, user.id, plans.get(row.id), projectNames, viewerTeamIds, uNames, detail.extras.get(row.id), visibleTaskIds)),
       subtasks: detail.subtasks,
       reports: detail.reports,
       taskHistory: detail.taskHistory,
@@ -971,7 +1002,8 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     const projectNames = projectNamesForWorkspaces([row.workspace_id]);
     const uNames = userNamesMap([row.creator_id, row.assignee_id]);
     const detail = taskDetailCollections([row.id], userId);
-    return taskProjection(row, userId, plan, projectNames, myTeamIds(userId), uNames, detail.extras.get(row.id));
+    const visibleIds = new Set(visibleTaskRows(userId).map(t => t.id));
+    return taskProjection(row, userId, plan, projectNames, myTeamIds(userId), uNames, detail.extras.get(row.id), visibleIds);
   }
 
   // ---- shared input resolution ---------------------------------------------
@@ -1190,13 +1222,83 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
   }
   // Write the caller's private fields for a task. Only keys present in input
   // are touched; explicit null clears.
+  function resolveSourceTaskId(rawRef, taskRow, user, ws, {taskIdByClientRef = null, syncCtx = null} = {}) {
+    if (rawRef === null || rawRef === '') return null;
+    if (typeof rawRef !== 'string' || rawRef.length > 200) {
+      if (!syncCtx) throw bad('invalid_source_task');
+      warn(syncCtx, 'source_task_invalid', taskRow.id, 'پیوند به کار مبنا معتبر نبود و نادیده گرفته شد.');
+      return taskRow.source_task_id ?? null;
+    }
+    const mapped = taskIdByClientRef?.get(rawRef);
+    const source = mapped
+      ? get('SELECT * FROM tasks WHERE id = ?', mapped)
+      : findExisting('tasks', rawRef, [`task:${ws.id}`]);
+    if (!source || source.deleted_at) {
+      if (!syncCtx) throw bad('source_task_not_found');
+      warn(syncCtx, 'source_task_missing', taskRow.id, 'کار مبنا پیدا نشد یا حذف شده است.');
+      return taskRow.source_task_id ?? null;
+    }
+    if (source.id === taskRow.id) {
+      if (!syncCtx) throw bad('source_task_self');
+      warn(syncCtx, 'source_task_self', taskRow.id, 'یک کار نمی‌تواند کار پیروی خودش باشد.');
+      return taskRow.source_task_id ?? null;
+    }
+    if (source.workspace_id !== ws.id) {
+      if (!syncCtx) throw bad('source_task_cross_workspace');
+      warn(syncCtx, 'source_task_cross_workspace', taskRow.id, 'کار پیرو فقط می‌تواند در همان فضای کاری کار مبنا باشد.');
+      return taskRow.source_task_id ?? null;
+    }
+    const srcWs = workspaceById(source.workspace_id);
+    if (!canAccess(srcWs, user.id)) {
+      if (!syncCtx) throw forbidden('unauthorized_task');
+      return taskRow.source_task_id ?? null;
+    }
+    // Bounded cycle check (up to 64 hops)
+    let cur = source.source_task_id;
+    let hops = 0;
+    while (cur && hops < 64) {
+      if (cur === taskRow.id) {
+        if (!syncCtx) throw bad('source_task_cycle');
+        warn(syncCtx, 'source_task_cycle', taskRow.id, 'پیوند چرخه‌ای بین کارهای پیرو مجاز نیست.');
+        return taskRow.source_task_id ?? null;
+      }
+      const next = get('SELECT source_task_id FROM tasks WHERE id = ?', cur);
+      cur = next?.source_task_id ?? null;
+      hops += 1;
+    }
+    return source.id;
+  }
   function writePrivatePlan(op, taskId, input, user, {dueDate = null, syncCtx = null, audit = true} = {}) {
-    const keys = ['planned', 'plannedDate', 'reminder', 'reminderAt', 'privateNote', 'blockId'];
+    const keys = [
+      'planned', 'plannedDate', 'plannedEnd', 'plannedEndDate',
+      'plannedStartMin', 'plannedStart', 'plannedEndMin', 'plannedEndTime',
+      'reminder', 'reminderAt', 'privateNote', 'blockId',
+    ];
     if (!keys.some(k => has(input, k) && input[k] !== undefined)) return;
     const existing = get('SELECT * FROM private_plans WHERE task_id = ? AND user_id = ?', taskId, user.id);
     const planned = hasAlias(input, 'planned', 'plannedDate')
       ? cleanDate(pickAlias(input, 'planned', 'plannedDate'), 'invalid_planned_date')
       : (existing?.planned_date ?? null);
+    let plannedEnd = hasAlias(input, 'plannedEnd', 'plannedEndDate')
+      ? cleanDate(pickAlias(input, 'plannedEnd', 'plannedEndDate'), 'invalid_planned_end_date')
+      : (existing?.planned_end_date ?? null);
+    let startMin = hasAlias(input, 'plannedStartMin', 'plannedStart')
+      ? cleanPlanMin(pickAlias(input, 'plannedStartMin', 'plannedStart'), 'invalid_planned_start')
+      : (existing?.planned_start_min ?? null);
+    let endMin = hasAlias(input, 'plannedEndMin', 'plannedEndTime')
+      ? cleanPlanMin(pickAlias(input, 'plannedEndMin', 'plannedEndTime'), 'invalid_planned_end')
+      : (existing?.planned_end_min ?? null);
+    // Validate the combined execution window atomically.
+    try {
+      validatePrivatePlanWindow(planned, plannedEnd, startMin, endMin);
+    } catch (err) {
+      if (!syncCtx || !(err instanceof HttpError)) throw err;
+      warn(syncCtx, err.code || 'invalid_plan_window', input.id ?? taskId,
+        'بازهٔ تاریخ یا ساعت انجام این کار معتبر نبود و مقدار قبلی حفظ شد.');
+      plannedEnd = existing?.planned_end_date ?? null;
+      startMin = existing?.planned_start_min ?? null;
+      endMin = existing?.planned_end_min ?? null;
+    }
     const plannedChanged = hasAlias(input, 'planned', 'plannedDate')
       && planned !== (existing?.planned_date ?? null);
     let reminder;
@@ -1231,23 +1333,37 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     }
     const now = nowMs();
     if (!existing) {
-      if (planned === null && reminder === null && privateNote === null && blockId === null) return;
+      if (planned === null && plannedEnd === null && startMin === null && endMin === null
+        && reminder === null && privateNote === null && blockId === null) return;
       run(
-        'INSERT INTO private_plans (task_id, user_id, planned_date, reminder_at, private_note, block_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        taskId, user.id, planned, reminder, privateNote, blockId, now,
+        `INSERT INTO private_plans (task_id, user_id, planned_date, planned_end_date,
+          planned_start_min, planned_end_min, reminder_at, private_note, block_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        taskId, user.id, planned, plannedEnd, startMin, endMin, reminder, privateNote, blockId, now,
       );
       markChanged(op);
     } else if (
-      existing.planned_date !== planned || existing.reminder_at !== reminder
-      || existing.private_note !== privateNote || existing.block_id !== blockId
+      existing.planned_date !== planned
+      || (existing.planned_end_date ?? null) !== plannedEnd
+      || (existing.planned_start_min ?? null) !== startMin
+      || (existing.planned_end_min ?? null) !== endMin
+      || existing.reminder_at !== reminder
+      || existing.private_note !== privateNote
+      || existing.block_id !== blockId
     ) {
       run(
-        'UPDATE private_plans SET planned_date = ?, reminder_at = ?, private_note = ?, block_id = ?, updated_at = ? WHERE task_id = ? AND user_id = ?',
-        planned, reminder, privateNote, blockId, now, taskId, user.id,
+        `UPDATE private_plans SET planned_date = ?, planned_end_date = ?, planned_start_min = ?,
+          planned_end_min = ?, reminder_at = ?, private_note = ?, block_id = ?, updated_at = ?
+         WHERE task_id = ? AND user_id = ?`,
+        planned, plannedEnd, startMin, endMin, reminder, privateNote, blockId, now, taskId, user.id,
       );
       markChanged(op);
     }
-    const privateFields = {planned_date: planned, reminder_at: reminder, private_note: privateNote, block_id: blockId};
+    const privateFields = {
+      planned_date: planned, planned_end_date: plannedEnd,
+      planned_start_min: startMin, planned_end_min: endMin,
+      reminder_at: reminder, private_note: privateNote, block_id: blockId,
+    };
     const privateChanges = Object.keys(privateFields).filter(k => (existing?.[k] ?? null) !== privateFields[k]);
     if (audit && privateChanges.length) history(taskId, user.id, 'private_edited', JSON.stringify(privateChanges));
     // Explicit link rows only for blocks the caller owns; a shared block
@@ -2046,6 +2162,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
 
       // Tasks
       const taskIdByClientRef = new Map();
+      const pendingSourceRefs = [];
       // Tasks whose payload entry carries an explicit blockId (including
       // null): that value is authoritative for linking, so the later
       // block.tasks pass must never re-link or move them.
@@ -2138,7 +2255,35 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         if (clientId) taskIdByClientRef.set(clientId, task.id);
         taskIdByClientRef.set(task.id, task.id);
         if (has(entry, 'blockId') && entry.blockId !== undefined) explicitBlockTaskIds.add(task.id);
+        if (hasAlias(entry, 'sourceTaskId', 'source_task_id')) {
+          const canSetSource = isNewTask
+            || task.creator_id === user.id
+            || isWsOwner(workspaceById(task.workspace_id), user.id);
+          if (canSetSource) {
+            pendingSourceRefs.push({
+              taskId: task.id,
+              ws,
+              rawRef: pickAlias(entry, 'sourceTaskId', 'source_task_id'),
+              taskCtx,
+            });
+          }
+        }
         writePrivatePlan(op, task.id, entry, user, {dueDate: fields.due_date, syncCtx, audit: !isNewTask});
+      }
+      // Second pass for follow-up provenance so same-batch child-before-parent
+      // payloads resolve cleanly without losing children.
+      for (const item of pendingSourceRefs) {
+        const curTask = get('SELECT * FROM tasks WHERE id = ?', item.taskId);
+        if (!curTask || curTask.deleted_at) continue;
+        const resolvedSourceId = resolveSourceTaskId(
+          item.rawRef, curTask, user, item.ws,
+          {taskIdByClientRef, syncCtx: item.taskCtx},
+        );
+        if ((curTask.source_task_id ?? null) !== resolvedSourceId) {
+          run('UPDATE tasks SET source_task_id = ?, updated_at = ? WHERE id = ?',
+            resolvedSourceId, nowMs(), curTask.id);
+          markChanged(op, item.ws);
+        }
       }
 
       // Subtasks + progress reports (task detail). Both inherit the
@@ -2552,7 +2697,8 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         fields = normalizeTaskFields(op, body, targetWs, user, task);
       } else {
         const sharedKeys = ['title', 'notes', 'project', 'projectId', 'team', 'teamId',
-          'assignee', 'assigneeId', 'assigneeName', 'due', 'dueDate', 'recurrence', 'ws', 'workspaceId'];
+          'assignee', 'assigneeId', 'assigneeName', 'due', 'dueDate', 'recurrence', 'ws', 'workspaceId',
+          'sourceTaskId', 'source_task_id'];
         if (sharedKeys.some(k => has(body, k))) throw forbidden('assignee_read_only');
         fields = {};
         const hasDone = has(body, 'done') && body.done !== undefined;
@@ -2578,6 +2724,17 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         }
       }
       const changed = updateRow(op, 'tasks', task, fields, {ws: targetWs});
+      if (canEditShared && hasAlias(body, 'sourceTaskId', 'source_task_id')) {
+        const curTask = get('SELECT * FROM tasks WHERE id = ?', task.id);
+        const resolvedSourceId = resolveSourceTaskId(
+          pickAlias(body, 'sourceTaskId', 'source_task_id'), curTask, user, targetWs,
+        );
+        if ((curTask.source_task_id ?? null) !== resolvedSourceId) {
+          run('UPDATE tasks SET source_task_id = ?, updated_at = ? WHERE id = ?',
+            resolvedSourceId, nowMs(), curTask.id);
+          markChanged(op, targetWs);
+        }
+      }
       if (changed && onAssignment && canEditShared
         && ((fields.assignee_id !== undefined && fields.assignee_id !== task.assignee_id)
           || (fields.assignee_name !== undefined && fields.assignee_name !== task.assignee_name)

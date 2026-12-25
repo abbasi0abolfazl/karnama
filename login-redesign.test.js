@@ -29,7 +29,7 @@ test('brand shell: wordmark, tagline, cabin list on every screen', () => {
   const b = builders();
   for (const screen of [b.authLoginHTML(), b.authInviteHTML('t'), b.authJoinHTML('t'),
     b.authPairHTML('ABCD'), b.authRecoveryHTML(), b.authBootstrapHTML()]) {
-    assert.match(screen, /کارنامه/);
+    assert.match(screen, /کارنما/);
     assert.match(screen, /کابین شخصی شما/);
     assert.match(screen, /auth-brand/);
     assert.match(screen, /auth-card/);
@@ -65,7 +65,7 @@ test('invite and join landings: name only, checking state, hidden token', () => 
   assert.match(invite, /id="authForm" data-auth-kind="invite" novalidate hidden/);
   assert.equal((invite.match(/<input/g) || []).length, 2, 'hidden token + name only');
   const join = b.authJoinHTML('join-tok');
-  assert.match(join, /به کارنامه دعوت شده‌اید/);
+  assert.match(join, /به کارنما دعوت شده‌اید/);
   assert.match(join, /name="joinToken" value="join-tok"/);
   assert.match(join, /ساخت حساب و ورود/);
   assert.equal((join.match(/<input/g) || []).length, 2, 'hidden token + name only');
@@ -115,5 +115,5 @@ test('wiring: full-page mount, inert app, method/eye/code handlers', () => {
     '/site/invitations/info']) {
     assert.ok(source.includes(ep), ep + ' still called');
   }
-  assert.match(sw, /karnama-v141-phase1-multitab/);
+  assert.match(sw, /karnama-v142-phase2-taskflow/);
 });
