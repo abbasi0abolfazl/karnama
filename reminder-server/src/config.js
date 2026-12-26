@@ -33,6 +33,7 @@ export function loadConfig(env = process.env) {
     dbPath: env.REMINDER_DB || env.DB_PATH || 'karnama.sqlite',
     appOrigin: appOrigin.origin,
     appOriginValid: appOrigin.valid,
+    mcpEnabled: env.KARNAMA_MCP_ENABLED === 'true',
     bootstrapSecret: (env.WORKSPACE_BOOTSTRAP_SECRET || '').trim(),
     vapidPublicKey: (env.VAPID_PUBLIC_KEY || '').trim(),
     vapidPrivateKey: (env.VAPID_PRIVATE_KEY || '').trim(),

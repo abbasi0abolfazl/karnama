@@ -1268,6 +1268,10 @@ export function setSiteUserDisabled(db, { actorUserId, targetUserId, disabled })
       db.prepare('DELETE FROM push_devices WHERE user_id = ?').run(targetUserId);
       db.prepare('DELETE FROM calendar_oauth_states WHERE user_id = ?').run(targetUserId);
       db.prepare('DELETE FROM user_tokens WHERE user_id = ?').run(targetUserId);
+      // Disabling an account must also revoke its delegated MCP connections;
+      // re-enabling the account must not revive any old grant.
+      db.prepare('UPDATE mcp_grants SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(now, targetUserId);
+      db.prepare('DELETE FROM mcp_authorizations WHERE user_id = ?').run(targetUserId);
       audit(db, { actorUserId, eventType: 'site_user_disabled', targetId: targetUserId, now });
     } else {
       db.prepare('UPDATE users SET disabled_at = NULL WHERE id = ?').run(targetUserId);

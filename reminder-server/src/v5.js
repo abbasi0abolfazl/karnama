@@ -3544,5 +3544,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
   // Controls for app.js auth/membership routes (see notifyUsers above).
   handler.notifyUsers = notifyUsers;
   handler.closeStreams = closeStreams;
+  // MCP uses the same permission checks, private projections, audit history and SSE notifications.
+  handler.mcpDomain = Object.freeze({projection, createTask, patchTask});
   return handler;
 }

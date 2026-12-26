@@ -1,4 +1,4 @@
-const C = 'karnama-v148-mobile-nav-v2';
+const C = 'karnama-v149-mcp-account-access';
 const FILES = ['./', './v5.html', './v5-app.js', './picker.js', './picker.css', './qr.js', './core.js', './manifest.json', './icon-192.png', './icon-512.png', './icon-maskable.png', './logo-karnama.png', './index.html', './core.js?v=114', './memory.js?v=114', './behavior.js?v=114', './study.js?v=114', './graph.js?v=114', './decision.js?v=114', './clarify.js?v=114', './team.js?v=114', './views.js?v=114', './style.css?v=114', './manifest.json?v=114', './icon-192.png?v=114', './icon-512.png?v=114', './icon-maskable.png?v=114', './logo-karnama.png?v=114'];
 const PUBLIC_ASSET_PATHS = new Set(['/', '/v5.html', '/v5-app.js', '/picker.js', '/picker.css', '/qr.js', '/index.html', '/core.js', '/memory.js', '/behavior.js', '/study.js', '/graph.js', '/decision.js', '/clarify.js', '/team.js', '/views.js', '/style.css', '/manifest.json', '/icon-192.png', '/icon-512.png', '/icon-maskable.png', '/logo-karnama.png']);
 self.addEventListener('install', e => {
@@ -10,7 +10,7 @@ self.addEventListener('activate', e => {
 function isApiRequest(url, request) {
   if (request.headers && typeof request.headers.has === 'function' && request.headers.has('Authorization')) return true;
   const p = url.pathname;
-  return p.startsWith('/api/') || p.startsWith('/team/') || p === '/team' || p.startsWith('/calendar/') || p === '/calendar' || p.startsWith('/workspace/') || p === '/workspace' || p.startsWith('/site/') || p === '/site' || p.startsWith('/ai/') || p === '/schedule' || p === '/key' || p === '/health' || p === '/ready';
+  return p === '/mcp' || p.startsWith('/mcp/') || ['/authorize','/token','/register','/revoke'].includes(p) || p.startsWith('/.well-known/oauth-') || p.startsWith('/api/') || p.startsWith('/team/') || p === '/team' || p.startsWith('/calendar/') || p === '/calendar' || p.startsWith('/workspace/') || p === '/workspace' || p.startsWith('/site/') || p === '/site' || p.startsWith('/ai/') || p === '/schedule' || p === '/key' || p === '/health' || p === '/ready';
 }
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET') return;

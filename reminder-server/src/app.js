@@ -7,6 +7,7 @@ import {saveReminderSchedule, scheduleStatus, validSubscription} from './reminde
 import {createPushSender, vapidStatus, vapidWarning} from './reminders/push.js';
 import {queueAssignmentNotifications} from './reminders/v5-notifications.js';
 import {createV5Handler} from './v5.js';
+import {createKarnamaMcp} from './mcp.js';
 import {
   isWorkspaceBootstrapped,
   bootstrapOwner,
@@ -93,6 +94,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
     // no-op when calendar is unconfigured or the user is not connected.
     onSync: userId => calendar.syncUser(userId),
   });
+  const mcp = createKarnamaMcp({db,config,domain:v5Handler.mcpDomain,clientKey});
   // Auth/membership changes bump sync versions inside auth.js; push the
   // new versions over SSE immediately so members see invite/membership
   // changes live instead of on the 60s safety pull.
@@ -213,6 +215,8 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       response.writeHead(status, {'Content-Type': 'application/json', 'Cache-Control': 'no-store'});
       response.end(JSON.stringify(data));
     };
+
+    if (mcp?.matches(path)) return mcp.handle(request,response);
 
     if (path === '/health' && request.method === 'GET') return reply(200, {ok: true});
     if (path === '/ready' && request.method === 'GET') {

@@ -166,7 +166,7 @@ test('settings wiring: nav actions, search listener, refresh, reset', () => {
     'devices state cleared on session reset');
   assert.match(source, /ui\.settingsSection='google'/, 'Google return lands on Google section');
   assert.match(source, /if\(view==='settings'\)\{ui\.settingsSection=null;ui\.settingsQuery='';\}/);
-  assert.match(sw, /karnama-v148-mobile-nav-v2/);
+  assert.match(sw, /karnama-v149-mcp-account-access/);
 });
 
 test('settings CSS: desktop two-pane, mobile list/page, no overflow', () => {

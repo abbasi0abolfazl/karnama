@@ -43,5 +43,5 @@ test('completed scheduled tasks remain visible on timeline when showDone is enab
 
 test('dead legacy blockId projection removed from taskMeta and SW bumped to v148', () => {
   assert.ok(!app.includes('t.blockId&&blockById(t.blockId)'), 'dead legacy blockId badge removed');
-  assert.match(sw, /karnama-v148-mobile-nav-v2/);
+  assert.match(sw, /karnama-v149-mcp-account-access/);
 });

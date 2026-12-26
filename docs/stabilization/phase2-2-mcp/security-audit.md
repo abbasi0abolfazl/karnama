@@ -1,0 +1,18 @@
+# MCP security and release review — 2026-12-26
+
+## Scope and threat model
+Manual source review and adversarial tests of the new public OAuth/Streamable HTTP surface, authorization boundary, SQLite persistence, service worker and reverse proxy. This is not an external penetration-test certification.
+Owner-approved scope: read authorized workspaces/projects/tasks/calendar/habits; create/update/complete ordinary tasks; no delete, membership/admin, assignments or workspace moves. Recurring completion intentionally requires the app.
+
+## Findings and remediation
+- Public registration rate limits behind reverse proxies: use existing trusted-proxy client-key policy, cap per-IP request budgets before body parsing, bound request bodies; SDK's duplicate socket-level rate limits disabled in favor of explicit buckets. Unauthenticated spoofed forwarding headers do not bypass the direct-server limit. Abandoned client records and expired pending authorizations are cleaned, per-user pending authorizations capped. Distributed registration exhaustion remains a residual availability risk; feature can be disabled. No claim of DDoS immunity.
+- OAuth: PKCE S256 via SDK, exact resource binding, validated callback (HTTPS or RFC8252 loopback), single-use code tied to current active browser session, explicit cookie+CSRF approval, no-store and no-referrer headers, exact callback form-action CSP. No token passthrough; access token hashing and rotation, absolute 30-day refresh expiry, replay revocation, revoke and disable/enable isolation. Public DCR only; actual ChatGPT registration still needs live owner validation.
+- App authorization: scope-gated strict tool schemas, canonical V5 projection and mutations; live workspace permission checks, no generic SQL/API access, own private plans/habits only. Existing membership-removal, version conflict, cross-account admin revoke, invalid callback and scope escalation adversarial tests. No delete tool, no habit writes.
+- Proxy: inner Nginx explicit route forwarding, no caching, OAuth URLs excluded from access logs. Outer TLS proxy must also disable access logs on these endpoints before public enablement; retain existing redirects, certificates and all unrelated configuration. Feature disabled by default.
+- Client: new cache v149 excludes all MCP/OAuth endpoints. Refresh the application after deployment before opening OAuth so v148's service worker cannot strip authorization query parameters.
+- Persistence: additive migration 018, isolated 017-to-018 upgrade, actual backup.sh + restore.sh rehearsal and integrity/FK checks passed. Runtime dependencies npm audit --omit=dev reported zero known vulnerabilities, not proof of absence.
+- Tests: historical v148 -> MCP first browser batch had a follow-up persistence timeout, independent rerun passed, final batch and extra repetitions are release gates; retain original failure evidence, never mark the first run as green.
+- Prototype references restored from exact original owner-approved Library bytes. Hash manifest and mandatory Node integrity check included. Preserve original blank-line whitespace; narrow .gitattributes prevents accidental EOL normalization and whitespace warnings on immutable artifacts.
+
+## Release gate
+Require final full Node, all browser suites (including dedicated consent), repeat taskflow checks, Docker/nginx real OAuth/tool/revoke smoke, backups, git diff checks, exact remote SHA and TLS health. Owner has authorized commit/push/deployment only if all succeed. No authenticated writes to production data without actual owner consent. Test real ChatGPT connection after public endpoint is reachable and owner signs in.
