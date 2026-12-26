@@ -29,12 +29,11 @@ test('wave2 blocks: only the creator can edit a block (UI affordance gate)', () 
   assert.equal(L.canEditBlock({ownerId: null}, 'u2'), true, 'unsynced local block is own');
   assert.equal(L.canEditBlock({}, 'u2'), true);
   assert.equal(L.canEditBlock(null, 'u2'), false);
-  // Affordances are actually gated in agenda, week and room renderers,
-  // and the form/delete action refuse non-creators too.
-  assert.ok((source.match(/canEditBlock\(/g) || []).length >= 5);
-  assert.match(source, /name="visibility"/, 'block form sends visibility');
-  assert.match(source, /visibility:visibility/, 'block submit payload carries visibility');
-  assert.match(source, /مشترک — همهٔ اعضای این فضا می‌بینند/);
+  // Legacy active block editing/visibility UI was removed in the Task-centric migration;
+  // verify pure helper invariants remain sound and active block UI is absent.
+  assert.ok(!source.includes('function blockFormHTML('));
+  assert.ok(!source.includes('data-action="edit-block"'));
+  assert.ok(!source.includes('data-action="review-legacy-blocks"'));
 });
 
 test('wave2 dates: iso helpers cross month and year boundaries', () => {
@@ -153,7 +152,7 @@ test('wave2 blocks: virtual occurrence expansion across a month boundary', () =>
   const occ = L.expandBlockOccurrences(daily, '2027-02-01', '2027-02-01')[0];
   assert.equal(occ.id, 'b1');
   assert.equal(occ.seriesDate, '2027-01-30');
-  assert.match(source, /ویرایش روی همهٔ تکرارها اعمال می‌شود/);
+  assert.equal(typeof L.expandBlockOccurrences, 'function');
 });
 
 test('wave2 calendar: tasks for a date respect workspace toggles and done state', () => {
@@ -221,9 +220,10 @@ test('wave2 calendar: day/week navigation, today reset, midnight rollover hooks'
   assert.match(source, /function rolloverCheck\(\)/);
   assert.match(source, /setInterval\(rolloverCheck,30000\)/);
   assert.match(source, /rolloverCheck\(\);pullState\(\)/);
-  // Block form: Jalali selection, retaining the same ISO form field.
-  assert.match(source, /kDatePicker\('bf-date',b.date\|\|dstr\(0\),'date'\)/);
-  assert.match(source, /id="bf-date-label"/);
+  // Task form: Jalali date pickers replace legacy block form bf-date.
+  assert.ok(!source.includes("kDatePicker('bf-date'"), 'legacy block date picker removed');
+  assert.match(source, /kDatePicker\('tf-p-planned'/);
+  assert.match(source, /kDatePicker\('tf-p-due'/);
 });
 
 test('wave2 gcal: no fake switch; settings driven by /calendar/status', () => {

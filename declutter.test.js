@@ -47,7 +47,7 @@ test('declutter desktop: functional sidebar, breakpoint, hover actions, shortcut
   assert.match(app, /showShortcuts/);
   assert.match(app, /title="ویرایش"/);
   assert.ok(!html.includes('نمای شخصی، خانهٔ شماست'), 'sidebar slogan removed');
-  assert.match(sw, /karnama-v143-phase2-taskflow/);
+  assert.match(sw, /karnama-v146-phase2-1-task-centric/);
 });
 
 test('single workspace directory with preserved mobile destinations', () => {
@@ -56,7 +56,7 @@ test('single workspace directory with preserved mobile destinations', () => {
   assert.match(app, /const main=\[NAV\[0\],NAV\[1\],NAV\[2\],NAV\[3\],NAV\[5\]\]/);
   assert.match(app, /data-action="new-workspace"/);
   assert.match(app, /data-action="new-task-room"/);
-  assert.match(app, /data-action="new-block-room"/);
+  assert.match(app, /case 'new-block-room':\s*openTaskForm\(null,ui\.room\);/);
   assert.match(app, /data-action="new-team"/);
   assert.match(app, /membersListHTML\(room\)/);
 });
@@ -73,9 +73,10 @@ test('overflow: habit strip and meta cannot expand/clip the page', () => {
   assert.ok(!html.includes('.task-meta{flex-wrap:nowrap'), 'meta clipping removed');
 });
 
-test('block reserve: shared default on ws switch, visible after save', () => {
-  assert.match(app, /if\(shared&&!existing&&!visTouched&&visSel\)visSel\.value='shared'/);
-  assert.match(app, /ui\.calVisible\[blk\.ws\]=true/);
-  assert.match(app, /ui\.calWeekOffset=Math\.floor\(\(off\+dowIdx\(BASE\)\)\/7\)/);
-  assert.match(app, /بلوک زمانی برای '\+dateLabel\(blk\.date\)\+' رزرو شد/);
+test('task-centric workspace: scheduling redirects to task composer and workspace shows scheduled tasks', () => {
+  assert.match(app, /case 'new-block':\s*openTaskForm/);
+  assert.match(app, /case 'reserve-gap':[\s\S]*openTaskForm/);
+  assert.ok(!app.includes('function blockFormHTML('), 'legacy block form removed');
+  assert.ok(!app.includes('function openBlockForm('), 'legacy block opener removed');
+  assert.ok(!app.includes('id="tf-block"'), 'legacy task-to-block selector removed');
 });

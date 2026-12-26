@@ -1,0 +1,88 @@
+{
+  "baseline_sha": "2f17ffbe5132c364980306b631a1753135073030",
+  "branch": "private/phase2-1-uiux-audit-remediation",
+  "worktree": "/home/abolfazl/workSpace/devSpace/karnama-phase2-1-uiux",
+  "service_worker": "karnama-v146-phase2-1-task-centric",
+  "migration_added_dev_only": "017_legacy_block_conversion.sql",
+  "worktree_manifest_sha256": "f4b693b80f04e0f9b4b55246bd93a82279c2a890bed95c281b3dcfae741da39d",
+  "worktree_files_count": 251,
+  "reference_hashes": {
+    "calendar_final_v1": "4b181cc25dbc8a0146d6f2d23a1d839a85645db20770272387f7e10be7a41de1",
+    "desktop_v4": "61fc33bf9fa257c4a3aec6b8f939f8d544d645dadbf14af82697926edb100325",
+    "mobile_v2": "70f279f9dbea69af3f94993063ff0bd92511e022927c0f2455c925289ed90646",
+    "audit_md": "c6076d247ddcf886ff82bd53c0d33b587fb97900816846355446fc9fe5fcd2ac",
+    "composer_v6": "f0a1a2706ee987f5e4d5e138e045afe7b6b977cc2622b2c922c980c2f9c47c06"
+  },
+  "audit_findings_total": 24,
+  "resolved_count": 22,
+  "owner_deferred_count": 2,
+  "partially_resolved_count": 0,
+  "already_fixed_phase2": [
+    "U01",
+    "U07",
+    "U19",
+    "U24"
+  ],
+  "resolved_phase2_1": [
+    "U02",
+    "U03",
+    "U04",
+    "U05",
+    "U06",
+    "U08",
+    "U09",
+    "U10",
+    "U11",
+    "U12",
+    "U13",
+    "U14",
+    "U16",
+    "U17",
+    "U18",
+    "U20",
+    "U21",
+    "U22"
+  ],
+  "owner_deferred_mobile_freeze": [
+    "U15",
+    "U23"
+  ],
+  "backend_tests": {
+    "runtime": "node v24.24.0",
+    "passed": 304,
+    "total": 304,
+    "failed": 0,
+    "skipped": 0,
+    "cancelled": 0
+  },
+  "backup_script_test": "PASS",
+  "backup_restore_rehearsal": "PASS",
+  "m8_repetitions": {
+    "passed": 5,
+    "total": 5,
+    "per_run_assertions": 66
+  },
+  "browser_tests": {
+    "engine": "Google Chrome 153.0.8010.47",
+    "playwright": "1.66.1",
+    "total_passed": 17,
+    "total_suites": 17,
+    "failed": 0
+  },
+  "unavailable_browser_engines": [
+    "firefox",
+    "webkit"
+  ],
+  "mobile_non_calendar_freeze": "PRESERVED",
+  "legacy_ui_block_workflows_removed": true,
+  "today_default_execution_date_scoped": true,
+  "commit_performed": false,
+  "push_performed": false,
+  "merge_performed": false,
+  "deploy_performed": false,
+  "production_modified": false,
+  "main_modified": false,
+  "upstream_modified": false,
+  "owner_approval_required": true,
+  "verdict": "AWAITING INTERACTIVE OWNER ACCEPTANCE"
+}

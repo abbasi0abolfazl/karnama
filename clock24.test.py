@@ -103,30 +103,25 @@ try:
             page.keyboard.press('Tab')
         nav('calendar')
         print('calendar URL',page.url)
-        page.locator('[data-action=new-block]:visible').first.click()
-        page.fill('#bf-title','تمرکز آزمایشی')
-        save=page.locator('#blockForm [type=submit]')
+        page.locator('[data-action=new-task-slot]:visible').first.click()
+        page.fill('#tf-title','تمرکز آزمایشی')
+        page.locator('[data-action=tf-sc][data-sc=time]').click()
+        save=page.locator('#taskForm [type=submit]')
         for width,height in [(320,568),(390,640),(525,552),(768,1024),(1440,900)]:
             page.set_viewport_size(dict(width=width,height=height))
-            assert page.evaluate("""()=>{const r=document.querySelector('.kc-range');return r.scrollWidth<=r.clientWidth+1 && r.children[0].offsetTop===r.children[1].offsetTop && document.querySelector('#dialogBox').scrollWidth<=document.querySelector('#dialogBox').clientWidth+1}"""),width
-        for values in ['13 37 24 01','15 45 13 37','13 37 13 37','24 00 24 00','22 60 23 59']:
-            put(*values.split())
-            assert save.is_disabled(),values
-        put('۱۳','۳۷','١٥','٤٥')
-        assert page.input_value('#bf-start')=='13:37'
-        assert page.input_value('#bf-end')=='15:45'
+            assert page.evaluate("""()=>{const r=document.querySelector('#tf-sc-time .kc-range');return r.scrollWidth<=r.clientWidth+1 && document.querySelector('#dialogBox').scrollWidth<=document.querySelector('#dialogBox').clientWidth+1}"""),width
+        page.fill('#tf-p-start-hour','۱۳')
+        page.fill('#tf-p-start-minute','۳۷')
+        page.fill('#tf-p-end-hour','١٥')
+        page.fill('#tf-p-end-minute','٤٥')
+        page.keyboard.press('Tab')
+        assert page.input_value('#tf-p-start')=='13:37'
+        assert page.input_value('#tf-p-end')=='15:45'
         save.click()
         page.wait_for_timeout(1400)
-        page.locator('[data-action=edit-block]').first.click()
-        put('13','37','24','00')
-        save.click()
-        page.wait_for_timeout(1500)
         page.reload()
         nav('calendar')
-        page.locator('[data-action=edit-block]').first.click()
-        assert page.input_value('#bf-end')=='24:00'
-        assert page.input_value('#bf-end-hour')=='۲۴'
-        page.locator('#blockForm [data-action=close-dialog]').click()
+        assert 'تمرکز آزمایشی' in page.inner_text('#main')
         nav('habits')
         page.locator('[data-action=new-habit]').first.click()
         page.fill('#hf-name','ورزش')

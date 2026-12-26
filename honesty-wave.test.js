@@ -65,9 +65,11 @@ test('honesty: weekly carry-over lands next week; habit off-day blocked', () => 
   assert.match(source, /if\(!habitDueOn\(h,isoAddDays\(dstr\(0\),i-6\)\)\)/);
 });
 
-test('honesty: block recurrence needs weekday; done-task links kept', () => {
-  assert.match(source, /==='سفارشی'&&!days\.length/);
-  assert.match(source, /DB\.tasks\.filter\(t=>!t\.done\|\|linked\.has\(t\.id\)\|\|t\.blockId===b\.id\)/);
+test('honesty: task-centric scheduling removes legacy block form and preserves task recurrence', () => {
+  assert.ok(!source.includes('function blockFormHTML('));
+  assert.ok(!source.includes('function openBlockForm('));
+  assert.match(source, /resolveRecurrenceOnSave\(/);
+  assert.match(source, /data-action="tf-rec-day"/);
 });
 
 test('honesty: now bar refreshes; join/pair logged-in not silent', () => {
@@ -115,5 +117,5 @@ test('owner settings: backup indicator + recovery issue wiring', () => {
   assert.match(source, /api\('\/site\/backup-status'\)/);
   assert.match(source, /data-action="site-user-recovery"/);
   assert.match(source, /کد بازیابی: '.*hasRecoveryCode/);
-  assert.match(sw, /karnama-v143-phase2-taskflow/);
+  assert.match(sw, /karnama-v146-phase2-1-task-centric/);
 });

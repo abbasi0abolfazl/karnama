@@ -882,6 +882,24 @@ kbd{font-family:ui-monospace,Consolas,monospace;background:var(--surface2);borde
 .task-dialog .voice-privacy{margin:4px 0 0;font-size:10.5px;line-height:1.4;text-align:center}
 @media(max-width:700px){.dialog.task-dialog{padding:9px 13px calc(7px + max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px)));max-height:calc(100dvh - 6px);border-radius:18px 18px 0 0}}
 @media(max-width:380px){.dialog.task-dialog{padding-inline:9px}.task-dialog .time-panel{padding-inline:6px}.tf-schedule-grid{grid-template-columns:minmax(0,1.02fr) minmax(0,1fr);gap:5px}.tf-clock-grid{gap:4px}.tf-time-unit{padding-inline:0}.task-dialog .sel-row{padding-inline:6px;gap:4px;font-size:12px}.task-dialog .tf-clock-actions button,.task-dialog .tf-clock-actions select{font-size:10px}.task-dialog .sheet-title{font-size:13px}.task-dialog .voice-privacy{font-size:10px}}
+button.more-ev{background:none;border:0;padding:2px 0;font:inherit;color:var(--sky);cursor:pointer;text-align:start;width:100%}
+button.more-ev:hover,button.more-ev:focus-visible{text-decoration:underline;outline:2px solid var(--lime);outline-offset:1px;border-radius:4px}
+/* Phase 2.1: Desktop V4 refinements strictly scoped >=768px (mobile <768px frozen) */
+@media(min-width:768px){
+  .list-card{background:var(--surface);border:1px solid var(--border);border-radius:13px}
+  .task-row:hover,.task-row:focus-within{background:#1a1d23}
+  .task-row .row-actions{opacity:1}
+  .task-row .row-actions button{border-radius:8px;color:#bac0c8;min-width:34px;min-height:34px}
+  .task-row .row-actions button:hover,.task-row .row-actions button:focus-visible{background:var(--surface3);color:var(--text)}
+  .task-row .row-actions button:focus-visible{outline:2px solid var(--lime);outline-offset:2px}
+  .task-row.is-done .task-title{color:var(--muted)}
+  .toolbar .segmented button[aria-selected="true"]{color:var(--lime-ink);background:var(--lime)}
+  .today-grid .card,.detail .card{border-radius:13px;border-color:var(--border);background:var(--surface)}
+  .today-grid .sec-head{min-height:36px;margin-bottom:8px}
+  .today-grid .sec-head h2{font-size:16px;font-weight:700}
+  .search .input:focus-visible,.toolbar button:focus-visible{outline:2px solid var(--lime);outline-offset:2px}
+  .task-main:focus-visible{outline:2px solid var(--lime);outline-offset:-2px;border-radius:8px}
+}
 </style>
 </head>
 <body>
