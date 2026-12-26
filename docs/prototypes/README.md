@@ -1,0 +1,4 @@
+# Owner-approved design references
+These HTML prototypes are immutable references, not runtime assets. Keep originals under version control. Verify hashes before implementing or reviewing UI changes. Any future approved replacement must be stored as a new version with its own checksum and owner decision, not overwritten.
+- phase2/: Task Composer Shortcuts V6 (f0a1a2706ee987f5e4d5e138e045afe7b6b977cc2622b2c922c980c2f9c47c06)
+- phase2-1/: Desktop Visual V4, Compact MobileFirst V2 and Unified Task Calendar Final V1. All three recovered byte-identically from the owner's saved originals; see SHA256SUMS. Mobile V2 remains reference for the navigation and non-calendar mobile freeze. Calendar Final V1 is the task-centric calendar reference; later owner-approved removal of legacy blocks supersedes only the obsolete legacy conversion flow.
