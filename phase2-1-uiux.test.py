@@ -80,7 +80,7 @@ def start_stack(tmp):
             self.wfile.write(data)
 
         def do_GET(self):
-            if self.path.startswith(("/api/", "/workspace/", "/calendar/", "/health", "/ready", "/push/")):
+            if self.path.startswith(("/api/", "/workspace/", "/calendar/", "/health", "/ready", "/push/", "/site/", "/auth/")):
                 return self._proxy()
             if self.path == "/" or self.path.startswith(("/today", "/tasks", "/calendar", "/habits", "/projects", "/spaces", "/review", "/settings")):
                 self.path = "/v5.html"
@@ -203,12 +203,42 @@ def main():
             more_btn = page.locator('#bottomNav [data-action="more"]')
             assert more_btn.get_attribute("aria-haspopup") == "dialog", "U14: aria-haspopup missing"
             assert more_btn.get_attribute("aria-expanded") in ("true", "false"), "U14: aria-expanded missing"
-            print("PASS U14 mobile nav ARIA & 390px zero overflow")
+            for width in [320,390,700,767]:
+                page.set_viewport_size({"width":width,"height":844})
+                assert page.locator('#bottomNav').is_visible()
+                assert not page.locator('.sidebar').is_visible()
+                buttons=page.locator('#bottomNav > button')
+                assert [b.locator('span:not(.badge):not(.quick-add-icon)').last.inner_text() for b in buttons.all()]==['امروز','کارها','افزودن','تقویم','بیشتر']
+                assert all(b.bounding_box()['width']>=44 and b.bounding_box()['height']>=44 for b in buttons.all())
+                assert page.locator('#bottomNav .quick-add-icon').is_visible()
+                assert page.locator('#fabPair').count()==0
+                assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+            page.set_viewport_size({"width":390,"height":844})
+            for dest in ['habits','workspaces','projects','review','settings']:
+                more_btn.click()
+                assert more_btn.get_attribute('aria-expanded')=='true'
+                assert page.locator('#dialogBox [data-action=voice-new]').is_visible()
+                page.locator('#dialogBox [data-action=go][data-view='+dest+']').click()
+                page.locator('#dialogWrap').wait_for(state='hidden')
+                assert more_btn.get_attribute('aria-current')=='page'
+                assert more_btn.get_attribute('aria-expanded')=='false'
+            more_btn.click()
+            page.keyboard.press('Escape')
+            page.locator('#dialogWrap').wait_for(state='hidden')
+            assert more_btn.get_attribute('aria-expanded')=='false'
+            page.locator('#bottomNav [data-action=new-task]').click()
+            page.locator('#taskForm').wait_for(state='visible')
+            page.keyboard.press('Escape')
+            page.locator('#dialogWrap').wait_for(state='hidden')
+            page.set_viewport_size({"width":768,"height":844})
+            assert not page.locator('#bottomNav').is_visible()
+            assert page.locator('#sideNav').is_visible()
+            print("PASS Mobile V2 navigation order, touch targets, More destinations, add composer, desktop boundary, ARIA and overflow")
 
             # Check strict error counters
             errors["rej"] = page.evaluate("window.__rej")
             assert not errors["page"], f"pageerror: {errors['page']}"
-            assert not errors["console"], f"console.error: {errors['console']}"
+            assert not errors["console"], f"console.error: {errors['console']}; HTTP: {errors['http']}"
             assert not errors["rej"], f"unhandledrejection: {errors['rej']}"
             assert not errors["http"], f"http>=400: {errors['http']}"
             assert not errors["req"], f"requestfailed: {errors['req']}"

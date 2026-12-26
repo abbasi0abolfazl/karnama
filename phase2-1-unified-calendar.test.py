@@ -131,7 +131,7 @@ def main():
             print("PASS weekly default view & zero legacy block controls")
 
             # 2. U20 dirty-state protection & absence of tf-block selector
-            page.locator('[data-action="new-task-slot"]').first.click()
+            page.locator('.week-grid [data-action="new-task-slot"], .cal-day-card [data-action="new-task-slot"]').first.click()
             page.wait_for_selector('#tf-title')
             assert page.locator('#tf-block').count() == 0, "tf-block must be removed"
             page.fill('#tf-title', 'پیش‌نویس ذخیره‌نشده')
@@ -244,14 +244,14 @@ def main():
             # Today composer defaults planned=today, but clears implicit planned if user sets independent due date
             today_iso = page.evaluate('TODAY()')
             tomorrow_iso = page.evaluate('addDays(TODAY(), 1)')
-            page.locator('#main [data-action="new-task"]').first.click()
+            page.locator('#sideNav [data-action="new-task"]').first.click()
             page.wait_for_selector('#tf-title')
             assert page.input_value('#tf-p-planned') == today_iso
             page.fill('#tf-title', 'کار پیش‌فرض امروز')
             page.click('#taskForm button[type=submit]')
             page.locator('#dialogWrap').wait_for(state="hidden")
 
-            page.locator('#main [data-action="new-task"]').first.click()
+            page.locator('#sideNav [data-action="new-task"]').first.click()
             page.wait_for_selector('#tf-title')
             assert page.input_value('#tf-p-planned') == today_iso
             page.fill('#tf-title', 'کار سررسید مستقل')
@@ -265,7 +265,7 @@ def main():
 
             # Tasks view composer still opens with empty planned date
             page.click('[data-nav="tasks"]')
-            page.locator('#main [data-action="new-task"]').first.click()
+            page.locator('#sideNav [data-action="new-task"]').first.click()
             page.wait_for_selector('#tf-title')
             assert page.input_value('#tf-p-planned') == ''
             page.keyboard.press('Escape')

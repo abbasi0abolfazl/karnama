@@ -1,0 +1,35 @@
+{
+  "phase": "2.1-final-verification-gate",
+  "baseCommit": "ad4098054a7476303975f207679f2baee5545621",
+  "branch": "private/phase2-1-production-uiux-correction",
+  "worktree": "/home/abolfazl/workSpace/devSpace/karnama-phase2-1-uiux",
+  "serviceWorkerCache": "karnama-v147-phase2-1-uiux-correction",
+  "sha256": {
+    "v5.html": "8776e1b24a4140bbb39eb9ee5eebdaa34dae86d76841cd75e49b5692d864b0bc",
+    "v5-app.js": "80503007bf20158f112875823d7698c970e010dea0a292966f47e8c949be619f",
+    "sw.js": "92509922d5ae018a1514e812346625452339d54409bf72160caea93e48473a01"
+  },
+  "preview": {
+    "webUrl": "http://127.0.0.1:38410/",
+    "apiUrl": "http://127.0.0.1:38411/",
+    "dbPath": "/tmp/karnama-p21-correction-preview/dev.sqlite",
+    "health": "ok"
+  },
+  "tests": {
+    "node24": { "total": 316, "pass": 316, "fail": 0 },
+    "playwrightSuites": { "total": 17, "pass": 17, "fail": 0 },
+    "m8Repetitions": { "total": 5, "pass": 5, "checksPerRun": 66, "durationsSec": [203, 206, 207, 200, 206] },
+    "backupScheduled": "PASS",
+    "backupRestoreRehearsal": "PASS",
+    "sqliteIntegrity": "ok",
+    "sqliteForeignKeyViolations": 0,
+    "gitDiffCheck": "PASS"
+  },
+  "limitations": [
+    "Firefox/WebKit Playwright engines not installed on Debian host",
+    "Three historical HTML prototypes (Desktop V4, Mobile V2, Calendar Final V1) not present on Debian host"
+  ],
+  "prohibitedActionsPerformed": false,
+  "productionModified": false,
+  "verdict": "READY FOR FINAL OWNER ACCEPTANCE"
+}

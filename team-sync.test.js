@@ -886,7 +886,7 @@ test('ensureTeamSync skips fetch when lastSync is within maxAgeMs and syncs when
   assert.equal(fetchCount, 4);
 });
 
-test('sw.js uses karnama-v146-phase2-1-task-centric cache and handles team-joined push payloads + team-sync broadcast', async () => {
+test('sw.js uses karnama-v148-mobile-nav-v2 cache and handles team-joined push payloads + team-sync broadcast', async () => {
   const handlers = {};
   const notifications = [];
   const posted = [];
@@ -917,7 +917,7 @@ test('sw.js uses karnama-v146-phase2-1-task-centric cache and handles team-joine
   });
   vm.runInContext(fs.readFileSync('sw.js', 'utf8'), context);
 
-  assert.equal(vm.runInContext('C', context), 'karnama-v146-phase2-1-task-centric');
+  assert.equal(vm.runInContext('C', context), 'karnama-v148-mobile-nav-v2');
   const files = JSON.parse(vm.runInContext('JSON.stringify(FILES)', context));
   assert.ok(files.some(f => f === './team.js?v=114'));
   assert.ok(files.includes('./picker.js') && files.includes('./picker.css'));

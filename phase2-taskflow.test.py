@@ -110,7 +110,7 @@ try:
                 page.wait_for_timeout(250)
             raise AssertionError("Server state did not converge: "+str(rows))
         nav("tasks")
-        page.locator('#main [data-action="new-task"]').first.click()
+        page.locator('#sideNav [data-action="new-task"]').first.click()
         assert page.evaluate("document.activeElement.id")=="tf-title"
         assert page.locator('.tf-shortcuts [data-action="tf-sc"]').count()==4
         assert page.input_value('#tf-p-planned')=='' and page.input_value('#tf-p-due')==''
@@ -122,7 +122,7 @@ try:
         assert not src.get('planned') and not src.get('due'),src
         print("PASS title-only task has no implicit dates, title focus and shortcuts",flush=True)
         # The approved V6 reminder is independent even when both task dates are empty.
-        page.locator('#main [data-action="new-task"]').first.click()
+        page.locator('#sideNav [data-action="new-task"]').first.click()
         assert page.locator('#taskForm .time-panel').count()==0
         assert page.locator('#tf-planned').count()==0
         assert page.locator('#tf-rem-date').count()==1

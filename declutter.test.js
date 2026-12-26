@@ -47,13 +47,16 @@ test('declutter desktop: functional sidebar, breakpoint, hover actions, shortcut
   assert.match(app, /showShortcuts/);
   assert.match(app, /title="ویرایش"/);
   assert.ok(!html.includes('نمای شخصی، خانهٔ شماست'), 'sidebar slogan removed');
-  assert.match(sw, /karnama-v146-phase2-1-task-centric/);
+  assert.match(sw, /karnama-v148-mobile-nav-v2/);
 });
 
 test('single workspace directory with preserved mobile destinations', () => {
   assert.match(app, /function viewWorkspaceList\(\)/);
   assert.match(app, /workspaces:viewWorkspaceList,workspace:viewWorkspace/);
-  assert.match(app, /const main=\[NAV\[0\],NAV\[1\],NAV\[2\],NAV\[3\],NAV\[5\]\]/);
+  assert.match(app, /const main=\[NAV\[0\],NAV\[1\],null,NAV\[2\]\]/);
+  assert.match(app, /class="quick-add" data-action="new-task"/);
+  assert.match(app, /\['habits','عادت‌ها','habit'\],\['workspaces','فضاها','room'\]/);
+  assert.match(app, /class="sheet-item" data-action="voice-new"/);
   assert.match(app, /data-action="new-workspace"/);
   assert.match(app, /data-action="new-task-room"/);
   assert.match(app, /case 'new-block-room':\s*openTaskForm\(null,ui\.room\);/);

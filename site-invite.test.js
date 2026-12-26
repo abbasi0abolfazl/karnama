@@ -125,6 +125,6 @@ test('join landing: #join= fragment, name-only form, info + redeem endpoints', (
 });
 
 test('service worker: cache bumped and /site/ treated as API', () => {
-  assert.match(sw, /karnama-v146-phase2-1-task-centric/);
+  assert.match(sw, /karnama-v148-mobile-nav-v2/);
   assert.match(sw, /p\.startsWith\('\/site\/'\)/);
 });

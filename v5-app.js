@@ -1118,8 +1118,10 @@ function ensureShape(db){
     if(!Array.isArray(h.history)||h.history.length!==7)h.history=[0,0,0,0,0,0,Number(h.value||0)];});
   return db;
 }
-function save(){
+let lastSaveSilentPending=false;
+function save(opts){
   localChangeSeq+=1;
+  lastSaveSilentPending=Boolean(opts&&opts.silentPending);
   const uid=CURRENT_USER?.id,epoch=authEpoch;
   if(!uid){scheduleSync();return;}
   stageLocalMutation(uid);
@@ -1316,23 +1318,39 @@ const inboxTasks=()=>DB.tasks.filter(t=>t.inbox&&!t.done);
 /* Canonical Task-centric calendar projection (zero DB.blocks scheduling).
    Returns active scheduled tasks whose execution range covers `date` and
    whose workspace is visible. */
-function taskIntervalOn(t,date){
-  if(!t||t.done||!Number.isInteger(t.plannedStartMin))return null;
+function taskCoversDate(t,date){
+  if(!t||!date)return false;
+  if(t.planned===date||t.due===date)return true;
+  if(t.planned&&t.plannedEnd&&t.planned<=date&&t.plannedEnd>=date)return true;
+  return false;
+}
+function isTodayEligible(t){
+  if(!t||t.inbox)return false;
+  if(t.assignee==='me')return true;
+  // Tasks explicitly assigned to another member do not belong in my Today list.
+  if(t.assignee&&t.assignee!=='me')return false;
+  // Unassigned shared-workspace task: include when privately planned by me or created/owned by me.
+  return Boolean(t.planned)||isTaskCreatorOrOwner(t);
+}
+function taskIntervalOn(t,date,opts){
+  const includeDone=Boolean(opts&&opts.includeDone);
+  if(!t||(!includeDone&&t.done)||!Number.isInteger(t.plannedStartMin))return null;
   const start=t.plannedStartMin;
   if(!Number.isInteger(t.plannedEndMin))return null;
   const isSameDay=!t.plannedEnd||t.plannedEnd===t.planned;
   if(isSameDay){
-    if(t.plannedEndMin>start)return {start:start,end:t.plannedEndMin};
+    if(t.plannedEndMin>start)return {start:start,end:t.plannedEndMin,contPrev:false,contNext:false,multiDay:false};
     return null;
   }
-  // Multi-day range clipped to `date`
+  // Multi-day range clipped to `date` with explicit continuation flags
   const s=t.planned===date?start:0;
   const e=t.plannedEnd===date?t.plannedEndMin:1440;
-  return e>s?{start:s,end:e}:null;
+  return e>s?{start:s,end:e,contPrev:Boolean(t.planned&&t.planned<date),contNext:Boolean(t.plannedEnd&&t.plannedEnd>date),multiDay:true}:null;
 }
-function scheduledTasksOn(date){
+function scheduledTasksOn(date,opts){
+  const includeDone=Boolean(opts&&opts.includeDone);
   return DB.tasks
-    .filter(t=>!t.inbox&&!t.done&&ui.calVisible[t.ws]!==false&&Number.isInteger(t.plannedStartMin)
+    .filter(t=>!t.inbox&&(includeDone||!t.done)&&ui.calVisible[t.ws]!==false&&Number.isInteger(t.plannedStartMin)
       &&(t.planned===date||(t.planned&&t.plannedEnd&&t.planned<=date&&t.plannedEnd>=date)))
     .sort((a,b)=>a.plannedStartMin-b.plannedStartMin);
 }
@@ -1383,13 +1401,15 @@ function renderNav(){
       '<button type="button" class="btn mic-btn side-mic" data-action="voice-new" aria-label="ضبط صدا و افزودن کار با گفتار" title="ضبط صدا">'+ic('mic','sm')+'</button>'+
     '</div>'+
     NAV.map(item).join('');
-  // Keep every existing mobile destination, notably Habits, in its original place.
-  const main=[NAV[0],NAV[1],NAV[2],NAV[3],NAV[5]];
-  const moreActive=['projects','review','settings'].includes(activeView);
-  $('#bottomNav').innerHTML=main.map(n=>
+  // Mobile V2: Today, Tasks, central Add, Calendar, More (RTL).
+  const main=[NAV[0],NAV[1],null,NAV[2]];
+  const moreActive=['habits','projects','workspaces','review','settings'].includes(activeView);
+  const moreOpen=$('#dialogWrap').classList.contains('open')&&$('#dialogBox').classList.contains('mobile-more-dialog');
+  $('#bottomNav').innerHTML=main.map(n=>n?
     '<button type="button" class="'+(activeView===n.id?'active':'')+'" data-nav="'+n.id+'" '+(activeView===n.id?'aria-current="page"':'')+'>'+ic(n.icon)+'<span>'+n.label+'</span>'+
-    (n.id==='tasks'&&inbox?'<span class="badge">'+faNum(inbox)+'</span>':'')+'</button>'
-  ).join('')+'<button type="button" class="'+(moreActive?'active':'')+'" data-action="more" aria-haspopup="dialog" aria-expanded="'+($('#dialogWrap').classList.contains('open')&&moreActive?'true':'false')+'" '+(moreActive?'aria-current="page"':'')+'>'+ic('dots')+'<span>بیشتر</span></button>';
+    (n.id==='tasks'&&inbox?'<span class="badge" aria-label="'+faNum(inbox)+' کار دریافتی">'+faNum(inbox)+'</span>':'')+'</button>'
+    :'<button type="button" class="quick-add" data-action="new-task" aria-label="افزودن کار"><span class="quick-add-icon" aria-hidden="true">'+ic('plus')+'</span><span>افزودن</span></button>'
+  ).join('')+'<button type="button" class="'+(moreActive?'active':'')+'" data-action="more" aria-haspopup="dialog" aria-controls="dialogBox" aria-expanded="'+moreOpen+'" '+(moreActive?'aria-current="page"':'')+'>'+ic('dots')+'<span>بیشتر</span></button>';
 }
 function wsTag(wsId){
   const w=wsById(wsId);
@@ -1432,7 +1452,6 @@ function taskMeta(t,opts){
   const srcTask=readableSourceTask(t);
   if(srcTask)bits.push('<span class="m">از: '+esc(srcTask.title)+'</span>');
   if(t.recurrence)bits.push('<span class="m">'+ic('repeat','sm')+esc(t.recurrence)+'</span>');
-  if(t.blockId&&blockById(t.blockId)){const b=blockById(t.blockId);bits.push('<span class="m">'+ic('clock','sm')+esc(b.title)+' '+timeLabel(b.start)+'</span>');}
   return bits.length?'<div class="task-meta">'+bits.join('')+'</div>':'';
 }
 /* Who may flip «بهتر است زودتر»: creator / workspace owner / assignee
@@ -1495,22 +1514,11 @@ function parseCapture(text){
   return {date,time,recurrence:null,title:clean.replace(/\s+/g,' ').trim()};
 }
 window.__karnamaV5Parse=parseCapture;
-/* ---- compact header actions + mobile FAB pair ---- */
+/* ---- compact header actions ---- */
 function headActions(){
   return '<div class="head-actions">'+
     '<button type="button" class="btn mic-btn" data-action="voice-new" aria-label="ضبط صدا و افزودن کار با گفتار">'+ic('mic','sm')+'ضبط صدا</button>'+
     '<button type="button" class="btn primary" data-action="new-task">'+ic('plus','sm')+'افزودن کار</button></div>';
-}
-function renderFab(){
-  let fab=document.getElementById('fabPair');
-  const show=(ui.view==='today'||ui.view==='tasks');
-  if(!show){if(fab)fab.remove();return;}
-  if(!fab){
-    fab=document.createElement('div');fab.id='fabPair';fab.className='fab-pair';
-    document.body.appendChild(fab);
-  }
-  fab.innerHTML='<button type="button" class="fab-mic" data-action="voice-new" aria-label="ضبط صدا و افزودن کار با گفتار">'+ic('mic')+'</button>'+
-    '<button type="button" class="fab-add" data-action="new-task" aria-label="افزودن کار">'+ic('plus')+'</button>';
 }
 
 /* A task on the calendar: dashed/accented chip, done tasks are muted,
@@ -1521,12 +1529,14 @@ function calTaskChip(t,date){
   const inPlan=t.planned===date||(t.planned&&t.plannedEnd&&t.planned<=date&&t.plannedEnd>=date);
   const kind=t.due===date&&inPlan?'مهلت و برنامهٔ من'
     :t.due===date?'مهلت':'برنامهٔ من';
-  const timeBit=(inPlan&&Number.isInteger(t.plannedStartMin))
-    ?' · '+timeLabel(t.plannedStartMin)+(Number.isInteger(t.plannedEndMin)?'–'+timeLabel(t.plannedEndMin):''):'';
-  return '<button type="button" class="cal-task'+(t.done?' done':'')+(hasConf?' conf':'')+'" data-action="open-task" data-id="'+esc(t.id)+'" aria-label="کار «'+esc(t.title)+'»، '+kind+timeBit+(t.done?'، انجام‌شده':'')+(hasConf?'، دارای تداخل':'')+'">'+
+  const timeText=(inPlan&&Number.isInteger(t.plannedStartMin))
+    ?timeLabel(t.plannedStartMin)+(Number.isInteger(t.plannedEndMin)?'–'+timeLabel(t.plannedEndMin):''):'';
+  const timeAria=timeText?' · '+timeText:'';
+  const timeSpan=timeText?'<span class="cal-time" dir="ltr">'+timeText+'</span>':'';
+  return '<button type="button" class="cal-task'+(t.done?' done':'')+(hasConf?' conf':'')+'" data-action="open-task" data-id="'+esc(t.id)+'" title="'+esc(t.title)+(timeAria)+'" aria-label="کار «'+esc(t.title)+'»، '+kind+timeAria+(t.done?'، انجام‌شده':'')+(hasConf?'، دارای تداخل':'')+'">'+
     '<span class="dot" style="background:'+safeColor(wsById(t.ws).color)+'"></span>'+
     '<span class="ct">'+(t.done?ic('check','sm'):'')+esc(t.title)+(hasConf?' <span class="conflict-tag">'+ic('alert','sm')+'تداخل</span>':'')+'</span>'+
-    '<span class="cm">'+kind+timeBit+'</span></button>';
+    '<span class="cm">'+timeSpan+'<span>'+kind+'</span></span></button>';
 }
 function calTasksHTML(date){
   const ts=tasksForDate(DB.tasks,date,ui.calVisible).filter(t=>ui.calShowDone!==false||!t.done);
@@ -1535,47 +1545,71 @@ function calTasksHTML(date){
     ts.map(t=>calTaskChip(t,date)).join('')+'</div>';
 }
 
-/* ---- agenda (canonical scheduled Tasks + free gaps) ---- */
+/* ---- agenda (canonical scheduled Tasks + free gaps + real time axis) ---- */
 function agendaHTML(date,opts){
   opts=opts||{};
   const conf=conflictsFor(date);
-  const allTimed=scheduledTasksOn(date);
-  const timed=(ui.view==='calendar'&&ui.calShowDone===false)?allTimed.filter(t=>!t.done):allTimed;
+  const showDone=ui.calShowDone!==false;
+  const allTimed=scheduledTasksOn(date,{includeDone:true});
+  const timed=showDone?allTimed:allTimed.filter(t=>!t.done);
   const tasksHTML=opts.tasks?calTasksHTML(date):'';
-  if(!timed.length)return tasksHTML+emptyState('برای این روز کار زمان‌بندی‌شده‌ای نیست','با افزودن کار ساعت‌دار، برنامهٔ این روز را اینجا ببینید.','افزودن کار','new-task-slot');
   const DAY_START=8*60,DAY_END=22*60;
-  let rows='',cursor=DAY_START;
   const gapRow=(from,to)=>{
     if(to-from<30)return '';
     return '<div class="ag-row"><div class="ag-time"><span class="t">'+timeLabel(from)+' – '+timeLabel(to)+'</span></div>'+
       '<div class="ag-rail"><span class="node"></span><span class="line"></span></div>'+
-      '<div class="ag-body"><button type="button" class="free-gap" data-action="new-task-slot" data-date="'+date+'" data-start="'+from+'" data-end="'+Math.min(to,from+120)+'" aria-label="افزودن کار در بازهٔ '+timeLabel(from)+' تا '+timeLabel(to)+'">'+ic('plus','sm')+'<span><b>آزاد</b> · '+durLabel(to-from)+'</span><span style="margin-inline-start:auto;color:var(--lime);font-weight:700">افزودن کار در این بازه</span></button></div></div>';
+      '<div class="ag-body"><button type="button" class="free-gap" data-action="new-task-slot" data-date="'+date+'" data-start="'+from+'" data-end="'+Math.min(to,from+120)+'" aria-label="افزودن کار در بازهٔ '+timeLabel(from)+' تا '+timeLabel(to)+'">'+ic('plus','sm')+'<span class="free-gap-label"><b>آزاد</b><span class="free-gap-dur" dir="auto">'+durLabel(to-from)+'</span></span><span style="margin-inline-start:auto;color:var(--lime);font-weight:700">افزودن کار در این بازه</span></button></div></div>';
   };
+  if(!timed.length){
+    const emptyAxis=[
+      [8*60,12*60],
+      [12*60,16*60],
+      [16*60,20*60],
+      [20*60,22*60]
+    ].map(([s,e])=>gapRow(s,e)).join('');
+    const hiddenDone=allTimed.filter(t=>t.done).length;
+    const note=hiddenDone
+      ?'<div class="agenda-empty-note" role="status">'+faNum(hiddenDone)+' کار انجام‌شدهٔ زمان‌بندی‌شده پنهان است. برای مشاهده، «نمایش انجام‌شده‌ها» را فعال کنید.</div>'
+      :'<div class="agenda-empty-note" role="status">برای این روز کار زمان‌بندی‌شده‌ای ثبت نشده؛ می‌توانید از بازه‌های آزاد زیر کار ساعت‌دار اضافه کنید.</div>';
+    return tasksHTML+note+'<div class="agenda agenda-empty-axis" aria-label="محور زمانی آزاد">'+emptyAxis+'</div>';
+  }
+  let rows='',cursor=DAY_START;
   timed.forEach(t=>{
-    const iv=taskIntervalOn(t,date);
+    const iv=taskIntervalOn(t,date,{includeDone:true});
     const start=iv?iv.start:t.plannedStartMin;
     if(iv&&start>cursor)rows+=gapRow(cursor,Math.min(start,DAY_END));
     if(iv)cursor=Math.max(cursor,iv.end);
     const w=wsById(t.ws);
     const p=projById(t.project);
-    const tColor=safeColor((p&&p.color)||w.color,'#A8AFBB');
+    const tColor=t.done?'var(--faint)':safeColor((p&&p.color)||w.color,'#A8AFBB');
     const timeCol=iv
-      ?'<span class="t">'+timeLabel(iv.start)+' – '+timeLabel(iv.end)+'</span><br>'+durLabel(iv.end-iv.start)
+      ?(iv.multiDay
+        ?(iv.contPrev&&iv.contNext?'<span class="t">کل روز</span><br>چندروزه'
+          :iv.contNext?'<span class="t">از '+timeLabel(iv.start)+'</span><br>ادامه تا روز بعد'
+          :'<span class="t">تا '+timeLabel(iv.end)+'</span><br>ادامه از روز قبل')
+        :'<span class="t">'+timeLabel(iv.start)+' – '+timeLabel(iv.end)+'</span><br>'+durLabel(iv.end-iv.start))
       :'<span class="t">ساعت '+timeLabel(start)+'</span>';
-    const cardInner='<span class="bt">'+esc(t.title)+(conf.has(t.id)?'<span class="conflict-tag">'+ic('alert','sm')+'تداخل</span>':'')+'</span>'+
-      '<span class="bm"><span>'+esc(w.name)+(w.shared?' · مشترک':' · خصوصی')+'</span>'+(p?'<span>'+ic('folder','sm')+' پروژهٔ '+esc(p.name)+'</span>':'')+(t.recurrence?'<span>'+esc(t.recurrence)+'</span>':'')+'</span>';
-    rows+='<div class="ag-row"><div class="ag-time">'+timeCol+'</div>'+
+    const contBit=(iv&&iv.multiDay)?'<span>'+esc(taskPlanDateText(t))+(iv.contPrev&&iv.contNext?' · ادامه از روز قبل و تا روز بعد':iv.contNext?' · ادامه تا روز بعد':' · ادامه از روز قبل')+'</span>':'';
+    const showConf=!t.done&&conf.has(t.id);
+    const cardInner='<span class="bt">'+(t.done?ic('check','sm'):'')+esc(t.title)+(showConf?'<span class="conflict-tag">'+ic('alert','sm')+'تداخل</span>':'')+'</span>'+
+      '<span class="bm"><span>'+esc(w.name)+(w.shared?' · مشترک':' · خصوصی')+'</span>'+contBit+(t.done?'<span>انجام‌شده</span>':'')+(p?'<span>'+ic('folder','sm')+' پروژهٔ '+esc(p.name)+'</span>':'')+(t.recurrence?'<span>'+esc(t.recurrence)+'</span>':'')+'</span>';
+    rows+='<div class="ag-row'+(t.done?' is-done':'')+'"><div class="ag-time">'+timeCol+'</div>'+
       '<div class="ag-rail"><span class="node" style="border-color:'+tColor+'"></span><span class="line"></span></div>'+
-      '<div class="ag-body"><button type="button" class="block-card" style="border-inline-start-color:'+tColor+'" data-action="open-task" data-id="'+esc(t.id)+'" aria-label="کار «'+esc(t.title)+'»">'+cardInner+'</button></div></div>';
+      '<div class="ag-body"><button type="button" class="block-card'+(t.done?' is-done':'')+'" style="border-inline-start-color:'+tColor+'" data-action="open-task" data-id="'+esc(t.id)+'" aria-label="کار «'+esc(t.title)+'»'+(t.done?'، انجام‌شده':'')+'">'+cardInner+'</button></div></div>';
   });
   if(cursor<DAY_END)rows+=gapRow(cursor,DAY_END);
-  let busy=0,mergedEnd=-1;
+  let busy=0,mergedEnd=-1,doneCount=0,activeCount=0;
   timed.forEach(t=>{
+    if(t.done){doneCount++;return;}
+    activeCount++;
     const iv=taskIntervalOn(t,date);if(!iv)return;
     const s=Math.max(iv.start,mergedEnd);if(iv.end>s)busy+=iv.end-s;mergedEnd=Math.max(mergedEnd,iv.end);
   });
+  const summary=activeCount
+    ?(busy?durLabel(busy)+' کار زمان‌بندی‌شده در امروز.':'کار ساعت‌دار برای امروز ثبت شده است.')+(doneCount?' ('+faNum(doneCount)+' انجام‌شده)':'')
+    :faNum(doneCount)+' کار انجام‌شده در برنامهٔ زمانی امروز ثبت شده است.';
   return tasksHTML+'<div class="agenda">'+rows+'</div>'+
-    '<p class="small muted" style="margin-top:4px">'+(busy?durLabel(busy)+' کار زمان‌بندی‌شده در امروز.':'کار ساعت‌دار برای امروز ثبت شده است.')+(conf.size?' <span style="color:var(--danger);font-weight:700">تداخل زمانی بین کارها وجود دارد.</span>':'')+'</p>';
+    '<p class="small muted" style="margin-top:4px">'+summary+(conf.size?' <span style="color:var(--danger);font-weight:700">تداخل زمانی بین کارها وجود دارد.</span>':'')+'</p>';
 }
 
 /* ---- habit row ---- */
@@ -1639,13 +1673,12 @@ function viewToday(){
   // Phase 2: dedicated «در حال انجام» section for all accessible active
   // in_progress tasks assigned to me (including undated, overdue, future,
   // due-only, and multi-day ranges), deduplicated across Today sections.
-  const inProgress=DB.tasks.filter(t=>!t.inbox&&t.assignee==='me'&&taskStatusOf(t)==='in_progress');
+  const inProgress=DB.tasks.filter(t=>isTodayEligible(t)&&taskStatusOf(t)==='in_progress');
   const inProgressIds=new Set(inProgress.map(t=>t.id));
   const inProgressHTML=inProgress.length?'<section aria-label="در حال انجام"><div class="sec-head"><h2 class="sec">'+ic('clock')+'در حال انجام <span class="tag">'+faNum(inProgress.length)+'</span></h2>'+
     '<button type="button" class="more" data-action="go-in-progress">همهٔ در حال انجام</button></div>'+
     '<div class="card" style="padding:8px 14px">'+inProgress.map(t=>taskRow(t,{hidePlannedToday:true})).join('')+'</div></section>':'';
-  const todays=DB.tasks.filter(t=>!t.inbox&&t.assignee==='me'
-    &&(t.planned===today||t.due===today||(t.planned&&t.plannedEnd&&t.planned<=today&&t.plannedEnd>=today)));
+  const todays=DB.tasks.filter(t=>isTodayEligible(t)&&taskCoversDate(t,today));
   const open=todays.filter(t=>!t.done&&!inProgressIds.has(t.id)),done=todays.filter(t=>t.done);
   const overdue=overdueTasks(DB.tasks,today).filter(t=>!inProgressIds.has(t.id));
   const overdueHTML=overdue.length?'<section aria-label="کارهای عقب‌افتاده"><div class="sec-head"><h2 class="sec">'+ic('alert')+'عقب‌افتاده <span class="tag">'+faNum(overdue.length)+'</span></h2>'+
@@ -1667,11 +1700,12 @@ function viewToday(){
       '<button type="button" class="review-title" style="font-size:16px" data-action="open-task" data-id="'+esc(t.id)+'">'+esc(t.title)+'</button>'+(t.notes?'<div class="small muted">'+esc(t.notes)+'</div>':'')+
       '<div class="triage-actions"><button type="button" class="btn primary sm" data-action="accept-task" data-id="'+esc(t.id)+'">'+ic('check','sm')+'پذیرش و افزودن به کارهای من</button>'+
       '<button type="button" class="btn ghost sm" data-action="return-task" data-id="'+esc(t.id)+'">بازگرداندن برای شفاف‌سازی</button></div></div>').join('')+'</section>':'';
-  return '<div class="page-head"><div><h1>'+fullLabel(BASE)+'</h1><div class="sub">'+faNum(open.length)+' کار باز برای امروز'+(inProgress.length?' · '+faNum(inProgress.length)+' در حال انجام':'')+(overdue.length?' · '+faNum(overdue.length)+' عقب‌افتاده':'')+'</div></div>'+
-    headActions()+'</div>'+
+  const timedDoneToday=scheduledTasksOn(today,{includeDone:true}).some(t=>t.done);
+  const doneToggleToday=timedDoneToday?'<button type="button" class="ws-toggle" data-action="cal-toggle-done" aria-pressed="'+(ui.calShowDone!==false)+'" style="min-height:32px;padding:3px 10px;font-size:12px">انجام‌شده‌ها</button>':'';
+  return '<div class="page-head"><div><h1>'+fullLabel(BASE)+'</h1><div class="sub">'+faNum(open.length)+' کار باز برای امروز'+(inProgress.length?' · '+faNum(inProgress.length)+' در حال انجام':'')+(overdue.length?' · '+faNum(overdue.length)+' عقب‌افتاده':'')+'</div></div></div>'+
     nowHTML+
     '<div class="today-grid"><section aria-label="برنامهٔ زمانی امروز"><div class="sec-head"><h2 class="sec">'+ic('clock')+'برنامهٔ زمانی امروز</h2>'+
-    '<button type="button" class="more" data-action="new-task-slot" data-date="'+today+'">+ کار جدید</button></div>'+agendaHTML(today)+'</section>'+
+    '<div style="display:flex;gap:8px;align-items:center">'+doneToggleToday+'<button type="button" class="more" data-action="new-task-slot" data-date="'+today+'">+ کار جدید</button></div></div>'+agendaHTML(today)+'</section>'+
     '<div class="col-stack">'+
       triage+inProgressHTML+overdueHTML+
       '<section aria-label="کارهای امروز"><div class="sec-head"><h2 class="sec">'+ic('tasks')+'کارهای امروز</h2></div>'+
@@ -1803,8 +1837,7 @@ function viewTasks(){
     body='<div class="list-card">'+open.map(rowHTML).join('')+
       (done.length?'<div class="group-label">انجام‌شده ('+faNum(done.length)+')</div>'+done.map(t=>taskRow(t,rowOpts)).join(''):'')+'</div>';
   }
-  return '<div class="page-head"><div><h1>کارها</h1></div>'+
-    headActions()+'</div>'+
+  return '<div class="page-head"><div><h1>کارها</h1></div></div>'+
     '<div class="toolbar" role="group" aria-label="نمای اصلی کارها">'+
       '<div class="segmented" role="tablist" aria-label="دستهٔ کارها">'+
         '<button type="button" role="tab" aria-selected="'+(ui.taskTab==='mine')+'" class="'+(ui.taskTab==='mine'?'active':'')+'" data-action="task-tab" data-tab="mine">کارهای من <span class="cnt">'+faNum(mine)+'</span></button>'+
@@ -1933,7 +1966,7 @@ function viewCalendar(){
       navBtns('month',ui.calMonthOffset||0,'ماه قبل','ماه بعد')+'</div><div class="month-grid">'+cells+'</div>';
   }
   return '<div class="page-head"><div><h1>تقویم یکپارچه</h1></div>'+
-    '<button type="button" class="btn primary" data-action="new-task-slot" data-date="'+dstr(ui.calDayOffset||0)+'">'+ic('plus','sm')+'افزودن کار</button></div>'+
+    '<div class="cal-head-actions"><button type="button" class="btn primary" data-action="new-task-slot" data-date="'+dstr(ui.calDayOffset||0)+'">'+ic('plus','sm')+'افزودن کار</button></div></div>'+
     '<div class="cal-bar">'+tabs+toggles+'</div>'+body;
 }
 
@@ -2545,6 +2578,7 @@ function openDialog(html,cls){
     dialog.removeAttribute('aria-labelledby');dialog.setAttribute('aria-label','پنجرهٔ کارنما');
   }
   $('#dialogWrap').classList.add('open');
+  $('#bottomNav [data-action="more"]')?.setAttribute('aria-expanded',String(dialog.classList.contains('mobile-more-dialog')));
   const f=Array.from(dialog.querySelectorAll('input:not([type=hidden]),select,textarea,button:not(.close-x)')).find(el=>!el.disabled&&el.getClientRects().length);
   if(f)f.focus();
 }
@@ -2575,6 +2609,7 @@ function closeDialog(force){
   dialogDirtyCheck=null;
   if(typeof stopVoice==='function')stopVoice(true);
   $('#dialogWrap').classList.remove('open');
+  $('#bottomNav [data-action="more"]')?.setAttribute('aria-expanded','false');
   $('#dialogBox').innerHTML='';
   if(lastFocus?.isConnected)lastFocus.focus();else $('#main')?.focus();
 }
@@ -3486,8 +3521,9 @@ function openFilters(){
 }
 function openMore(){
   openDialog(closeX+'<h2>بیشتر</h2><div style="margin-top:10px">'+
-    [['projects','پروژه‌ها','proj'],['review','مرور هفتگی','review'],['settings','تنظیمات','settings']]
-    .map(([v,l,i])=>'<button type="button" class="sheet-item" data-action="go" data-view="'+v+'">'+ic(i)+l+'</button>').join('')+'</div>');
+    [['habits','عادت‌ها','habit'],['workspaces','فضاها','room'],['projects','پروژه‌ها','proj'],['review','مرور هفتگی','review'],['settings','تنظیمات','settings']]
+    .map(([v,l,i])=>'<button type="button" class="sheet-item" data-action="go" data-view="'+v+'">'+ic(i)+l+'</button>').join('')+
+    '<button type="button" class="sheet-item" data-action="voice-new">'+ic('mic')+'ضبط صدا</button></div>','mobile-more-dialog');
 }
 
 /* ================= task detail page =================
@@ -3894,7 +3930,6 @@ function render(){
   if(ui.view==='settings'&&GCAL.stale)queueMicrotask(()=>refreshGcalStatus());
   if(ui.view==='settings'&&CURRENT_USER?.isSiteOwner&&SITE_ADMIN.stale)queueMicrotask(()=>refreshSiteAdmin());
   if(ui.view==='settings'&&DEVICES.stale)queueMicrotask(()=>refreshDevices());
-  renderFab();
   const rs=$('#room-search'),rf=$('#room-filter');
   if(rs)rs.addEventListener('input',()=>{ui.roomQuery=rs.value;$('#room-directory').innerHTML=workspaceDirectoryRows();});
   if(rf)rf.addEventListener('change',()=>{ui.roomFilter=rf.value;$('#room-directory').innerHTML=workspaceDirectoryRows();});
@@ -3972,7 +4007,7 @@ function render(){
       const h=DB.habits.find(x=>x.id===inp.dataset.habitInput);if(!h)return;
       h.value=Math.max(0,+toEn(inp.value)||0);
       h.history[6]=h.value;
-      h.weeklyDone=habitWeeklyProgress(h,dstr(0)).done;save();render();
+      h.weeklyDone=habitWeeklyProgress(h,dstr(0)).done;save({silentPending:true});render();
     });
   });
 }
@@ -4313,7 +4348,7 @@ document.addEventListener('click',e=>{
       if(idx<0||j<0||j>=act.length)break;
       [act[idx],act[j]]=[act[j],act[idx]];
       act.forEach((h,k)=>{h.sortOrder=k;});
-      save();render();break;}
+      save({silentPending:true});render();break;}
     case 'habit-day':{
       const h=DB.habits.find(x=>x.id===id);if(!h)break;
       const i=Math.min(6,Math.max(0,+el.dataset.i||0));
@@ -4322,7 +4357,7 @@ document.addEventListener('click',e=>{
         h.history[i]=h.history[i]?0:1;
         if(i===6)h.value=h.history[6];
         h.weeklyDone=habitWeeklyProgress(h,dstr(0)).done;
-        save();render();
+        save({silentPending:true});render();
       }else openHabitDayForm(h,i);
       break;}
     case 'delete-habit':{
@@ -4341,13 +4376,13 @@ document.addEventListener('click',e=>{
       const h=DB.habits.find(x=>x.id===id);if(!h)break;
       h.value=h.value?0:1;h.history[6]=h.value;
       h.weeklyDone=habitWeeklyProgress(h,dstr(0)).done;
-      save();render();break;}
+      save({silentPending:true});render();break;}
     case 'habit-step':{
       const h=DB.habits.find(x=>x.id===id);if(!h)break;
       h.value=Math.max(0,h.value+(+el.dataset.d));
       h.history[6]=h.value;
       h.weeklyDone=habitWeeklyProgress(h,dstr(0)).done;
-      save();render();break;}
+      save({silentPending:true});render();break;}
     case 'open-project':
       ui.taskTab='mine';ui.filters.project=id;go('tasks');break;
     case 'new-project':openProjectForm(id||null,null);break;
@@ -4833,9 +4868,10 @@ function renderSyncNotice(opts){
       'نسخهٔ آفلاین به‌روز نیست. برای دسترسی بدون اینترنت، ذخیره روی دستگاه را دوباره امتحان کنید.'+suffix,
       {showBanner:true,showRetry:true,statusText:'روی سرور ذخیره شد — نسخهٔ آفلاین به‌روز نیست'});
   }else if(!synced&&safe){
+    const onlinePending=lastSaveSilentPending&&(typeof navigator==='undefined'||navigator.onLine!==false)&&syncFailCount===0;
     setSyncNotice('wait','روی این دستگاه ذخیره شد',
       'با اتصال به اینترنت، تغییرات ارسال می‌شوند.',
-      {showBanner:true,showRetry:false,statusText:'روی این دستگاه ذخیره شد — در انتظار همگام‌سازی'});
+      {showBanner:!onlinePending,showRetry:false,statusText:onlinePending?'در انتظار همگام‌سازی…':'روی این دستگاه ذخیره شد — در انتظار همگام‌سازی'});
   }else{
     setSyncNotice('error','ذخیرهٔ تغییرات کامل نشد',
       'این صفحه را نبندید و دوباره بارگذاری نکنید. فضای دستگاه را بررسی کنید یا به اینترنت وصل شوید.'+suffix,

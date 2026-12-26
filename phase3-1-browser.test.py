@@ -175,8 +175,8 @@ try:
 
         # Canonical timed Task created from calendar slot -> sync -> reload -> delete -> sync -> reload
         page.click("[data-nav=calendar]")
-        page.wait_for_selector("[data-action=new-task-slot]")
-        page.locator("[data-action=new-task-slot]").first.click()
+        page.wait_for_selector(".week-grid [data-action=new-task-slot], .cal-day-card [data-action=new-task-slot]")
+        page.locator(".week-grid [data-action=new-task-slot], .cal-day-card [data-action=new-task-slot]").first.click()
         page.wait_for_selector("#tf-title")
         page.fill("#tf-title", "کار زمان‌دار موقت حذف")
         page.click("#taskForm button[type=submit]")

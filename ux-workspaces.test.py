@@ -87,14 +87,18 @@ try:
         main=page.locator('#main')
         dlg=page.locator('#dialogBox')
         def nav(id, width):
-            page.locator(('#sideNav' if width>700 else '#bottomNav')+' [data-nav='+id+']').click()
+            if width<768 and id not in ['today','tasks','calendar']:
+                page.locator('#bottomNav [data-action=more]').click()
+                dlg.locator('[data-action=go][data-view='+id+']').click()
+            else:
+                page.locator(('#sideNav' if width>=768 else '#bottomNav')+' [data-nav='+id+']').click()
         for width in [1440,768,390,320]:
             page.set_viewport_size({'width':width,'height':850})
             for id in ['today','tasks','calendar','habits','workspaces']:
                 nav(id,width)
                 expect(main.locator('h1')).to_be_visible()
                 assert page.evaluate('document.documentElement.scrollWidth<=innerWidth'), (width,id)
-            assert page.locator('#bottomNav [data-nav=habits]').count()==1
+            assert page.locator('#bottomNav [data-nav=habits]').count()==0
         page.set_viewport_size({'width':1440,'height':850})
         nav('workspaces',1440)
         main.locator('[data-action=new-workspace]').click()
@@ -240,7 +244,7 @@ try:
         main.locator('[data-nav=workspaces]').click()
         expect(main.locator('#room-search')).to_have_value('محصول')
         nav('calendar',1440)
-        main.locator('[data-action=new-task-slot]').first.click()
+        main.locator('.week-grid [data-action=new-task-slot], .cal-day-card [data-action=new-task-slot]').first.click()
         dlg.locator('[data-action=tf-sc][data-sc=planned]').click()
         dlg.locator('#tf-p-planned-day').click()
         picker.locator('#kp-year').select_option('1403')
@@ -263,7 +267,7 @@ try:
         # The picker is served as a cached public asset when offline; it is
         # not an API response and must not require a connection to choose a date.
         page.wait_for_function("!!navigator.serviceWorker.controller")
-        page.wait_for_function("async()=>{const c=await caches.open('karnama-v146-phase2-1-task-centric');return !!(await c.match('/picker.js')) && !!(await c.match('/picker.css'))}")
+        page.wait_for_function("async()=>{const c=await caches.open('karnama-v147-phase2-1-uiux-correction');return !!(await c.match('/picker.js')) && !!(await c.match('/picker.css'))}")
         expecting_offline['on']=True
         ctx.set_offline(True)
         cached=page.evaluate("async()=>{const j=await fetch('/picker.js'),c=await fetch('/picker.css');return j.ok&&c.ok&&(await j.text()).includes('openDate')&&(await c.text()).includes('.kp-dialog')}")

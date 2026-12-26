@@ -1,0 +1,29 @@
+{
+  "phase": "2.1-production-uiux-correction",
+  "baseCommit": "ad4098054a7476303975f207679f2baee5545621",
+  "branch": "private/phase2-1-production-uiux-correction",
+  "worktree": "/home/abolfazl/workSpace/devSpace/karnama-phase2-1-uiux",
+  "serviceWorkerCache": "karnama-v147-phase2-1-uiux-correction",
+  "preview": {
+    "webUrl": "http://127.0.0.1:38410/",
+    "apiUrl": "http://127.0.0.1:38411/",
+    "dbPath": "/tmp/karnama-p21-correction-preview/dev.sqlite"
+  },
+  "tests": {
+    "node24": { "total": 309, "pass": 309, "fail": 0 },
+    "backupScheduled": "PASS",
+    "gitDiffCheck": "PASS",
+    "sqliteIntegrity": "ok",
+    "sqliteForeignKeyViolations": 0,
+    "playwrightSuites": "BLOCKED_ENV_MISSING_PYTHON_PLAYWRIGHT",
+    "m8Repetitions": "BLOCKED_ENV_MISSING_PYTHON_PLAYWRIGHT"
+  },
+  "prototypes": {
+    "composerV6": "PRESENT_HASH_VERIFIED",
+    "desktopV4": "MISSING_ON_HOST",
+    "mobileV2": "MISSING_ON_HOST",
+    "calendarFinalV1": "MISSING_ON_HOST"
+  },
+  "prohibitedActionsPerformed": false,
+  "verdict": "PARTIAL_VERIFICATION_READY_FOR_OWNER_INSPECTION"
+}
