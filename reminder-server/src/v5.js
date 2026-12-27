@@ -572,7 +572,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       try { return fn(...args); } finally { mcpWriteDepth--; }
     };
   }
-  function bumpVersions(userIds) {
+  function bumpVersions(userIds, {fence = false} = {}) {
     const now = nowMs();
     for (const id of userIds) {
       run(
@@ -581,7 +581,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         id, now,
       );
       recordSyncVersion(db, id, now);
-      if (mcpWriteDepth) run('UPDATE v5_sync_state SET last_mcp_version = version WHERE user_id = ?', id);
+      if (mcpWriteDepth || fence) run('UPDATE v5_sync_state SET last_mcp_version = version WHERE user_id = ?', id);
     }
     queueNotify(userIds);
   }
@@ -597,7 +597,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     }
   }
   function finishOp(op) {
-    if (op.changed) bumpVersions(op.affected);
+    if (op.changed) bumpVersions(op.affected, {fence: op.workspaceMove === true});
   }
 
   function ensurePersonal(userId) {
@@ -1402,6 +1402,13 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
   // ---- entity input normalization ------------------------------------------
   function findExisting(table, clientId, scopes = []) {
     if (!clientId) return null;
+    // A moved task retains its original deterministic ID. Its actual
+    // workspace (not the historical ID prefix) controls lookup, but only
+    // when the caller supplied that exact workspace scope.
+    if (table === 'tasks' && clientId.startsWith('v5:task:')) {
+      const exact = get('SELECT * FROM tasks WHERE id = ?', clientId);
+      if (exact && scopes.includes('task:' + exact.workspace_id)) return exact;
+    }
     // Foreign deterministic ids never resolve to the raw row: only the
     // caller's own scoped mapping is considered (see serverIdFor).
     const rawAllowed = !clientId.startsWith('v5:')
@@ -2190,6 +2197,18 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         if (!ws) { skipDeletedWs(entry); continue; }
         const clientId = cleanId(entry.id);
         let task = findExisting('tasks', clientId, [`task:${ws.id}`]);
+        // Cross-workspace edits by the creator/owner are already supported
+        // for UUIDs. Resolve a legacy task's exact ID only with the same
+        // authority over its actual source workspace. Never merge two rows.
+        if (clientId?.startsWith('v5:task:')) {
+          const exact = get('SELECT * FROM tasks WHERE id = ?', clientId);
+          const source = exact && workspaceById(exact.workspace_id);
+          if (exact && source && canAccess(source, user.id)
+              && (exact.creator_id === user.id || isWsOwner(source, user.id))) {
+            if (task && task.id !== exact.id) throw new HttpError(409, 'task_identity_conflict');
+            task = exact;
+          }
+        }
         if (task && !canAccess(workspaceById(task.workspace_id), user.id)) {
           throw forbidden('unauthorized_workspace');
         }
@@ -2252,7 +2271,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
           const changedShared = updateRow(op, 'tasks', task, applied, {ws});
           if (changedShared) {
             taskEditHistory(task, applied, user.id);
-            if (sourceWs.id !== ws.id) markChanged(op, sourceWs);
+            if (sourceWs.id !== ws.id) { markChanged(op, sourceWs); op.workspaceMove = true; }
             if (applied.status && applied.status !== task.status) {
               statusHistory(task.id, user.id, task.status, applied.status);
             }
@@ -2760,7 +2779,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       }
       if (changed) {
         taskEditHistory(task, fields, user.id);
-        if (targetWs.id !== ws.id) markChanged(op, ws);
+        if (targetWs.id !== ws.id) { markChanged(op, ws); op.workspaceMove = true; }
         if (fields.status && fields.status !== task.status) {
           statusHistory(task.id, user.id, task.status, fields.status);
         }

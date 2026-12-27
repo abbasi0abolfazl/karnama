@@ -411,3 +411,43 @@ test('Strict sync base guard rejects stale snapshot before any mutation', async 
     assert.equal(fresh.data.state.tasks.filter(t=>t.title==='server-only').length,1);
   } finally {await srv.close();db.close();}
 });
+
+test('MOVE: legacy scoped task keeps identity, private plan, provenance and fences stale writes', async () => {
+  const db=openDatabase(':memory:');
+  const srv=await startServer(db);
+  try {
+    const owner=await bootstrap(srv);
+    const target=await sharedWs(srv,owner,'مقصد');
+    const unrelated=await sharedWs(srv,owner,'دیگر');
+    const outsider=await inviteAndRedeem(srv,owner,unrelated,'عضو دیگر');
+    const initial=await sync(srv,owner,{tasks:[
+      {id:'legacy-parent',ws:owner.workspaceId,title:'مبنا',planned:'2026-12-27',plannedStartMin:600,plannedEndMin:660},
+      {id:'legacy-child',ws:owner.workspaceId,title:'پیرو',sourceTaskId:'legacy-parent'}
+    ]});
+    assert.equal(initial.status,200);
+    const p=initial.data.state.tasks.find(t=>t.title==='مبنا');
+    const c=initial.data.state.tasks.find(t=>t.title==='پیرو');
+    assert.ok(p.id.startsWith('v5:task:')); assert.equal(c.sourceTaskId,p.id);
+    const move=await sync(srv,owner,{baseVersion:initial.data.version,requireBaseVersion:true,tasks:[
+      {id:p.id,ws:target,project:null},{id:c.id,ws:target,project:null,sourceTaskId:p.id}
+    ]});
+    assert.equal(move.status,200,JSON.stringify(move.data));
+    assert.equal(db.prepare('SELECT count(*) n FROM tasks').get().n,2);
+    const moved=move.data.state.tasks.find(t=>t.id===p.id);
+    assert.equal(moved.ws,target);
+    assert.equal(moved.planned,'2026-12-27');
+    assert.equal(moved.plannedStartMin,600);
+    assert.equal(move.data.state.tasks.find(t=>t.id===c.id).sourceTaskId,p.id);
+    const stale=await sync(srv,owner,{baseVersion:initial.data.version,tasks:[{id:p.id,ws:owner.workspaceId,title:'کهنه'}]});
+    assert.equal(stale.status,409);
+    const edit=await sync(srv,owner,{baseVersion:move.data.version,tasks:[{id:p.id,ws:target,title:'ویرایش بعد از انتقال'}]});
+    assert.equal(edit.status,200,JSON.stringify(edit.data));
+    assert.equal(db.prepare('SELECT count(*) n FROM tasks').get().n,2);
+    assert.equal(db.prepare('SELECT workspace_id FROM tasks WHERE id=?').get(p.id).workspace_id,target);
+    const outsiderState=await req(srv.baseUrl,'/api/v5/state',{cookie:outsider.cookie});
+    const attempt=await sync(srv,outsider,{baseVersion:outsiderState.data.version,tasks:[{id:p.id,ws:unrelated,title:'تلاش غیرمجاز'}]});
+    assert.equal(attempt.status,200);
+    assert.equal(db.prepare('SELECT title FROM tasks WHERE id=?').get(p.id).title,'ویرایش بعد از انتقال');
+    assert.equal(db.prepare('SELECT workspace_id FROM tasks WHERE id=?').get(p.id).workspace_id,target);
+  } finally {await srv.close();db.close();}
+});
