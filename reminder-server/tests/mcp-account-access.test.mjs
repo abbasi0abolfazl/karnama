@@ -8,7 +8,7 @@ import {loadConfig} from '../src/config.js';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
-test('MCP: real OAuth PKCE consent, scoped task tools, account isolation, revocation and rotation', async t=>{
+for (const callback of ['http://127.0.0.1:9999/callback','https://chatgpt.com/connector/oauth/qa-test']) test('MCP: OAuth PKCE, scopes, isolation and revocation — '+callback, async t=>{
   const db=openDatabase(':memory:');
   let app;
   const srv=createServer((req,res)=>app(req,res));
@@ -31,7 +31,7 @@ test('MCP: real OAuth PKCE consent, scoped task tools, account isolation, revoca
   assert.equal(boot.status,201,JSON.stringify(boot.data));const ca=boot.cookie,csrf=boot.data.csrfToken;
   const s=await req('/api/v5/state',{cookie:ca});assert.equal(s.status,200);
   const personal=s.data.workspaces[0].id;
-  const reg=await req('/register',{method:'POST',body:{client_name:'MCP QA',redirect_uris:['http://127.0.0.1:9999/callback'],token_endpoint_auth_method:'none',grant_types:['authorization_code','refresh_token'],response_types:['code']}});
+  const reg=await req('/register',{method:'POST',body:{client_name:'MCP QA',redirect_uris:[callback],token_endpoint_auth_method:'none',grant_types:['authorization_code','refresh_token'],response_types:['code']}});
   assert.equal(reg.status,201,JSON.stringify(reg.data));const clientId=reg.data.client_id;
   assert.equal((await req('/mcp',{method:'POST',body:{}})).status,401);
   const metadata=await req('/.well-known/oauth-protected-resource/mcp');assert.equal(metadata.data.resource,resource);
@@ -44,7 +44,7 @@ test('MCP: real OAuth PKCE consent, scoped task tools, account isolation, revoca
     const nonce=p.data.match(/name="nonce" value="([^"]+)"/)[1],ct=p.data.match(/name="csrf" value="([^"]+)"/)[1];
     let res=await req('/mcp/consent',{method:'POST',cookie,form:{nonce,csrf:'incorrect',decision:'approve'}});assert.equal(res.status,403);
     res=await req('/mcp/consent',{method:'POST',cookie,form:{nonce,csrf:ct,decision:'approve'}});assert.equal(res.status,303,JSON.stringify(res.data));
-    const cb=new URL(res.headers.get('location'));assert.equal(cb.searchParams.get('state'),'qa-state');
+    const cb=new URL(res.headers.get('location'));assert.equal(cb.origin,new URL(redirectUri).origin);assert.equal(cb.pathname,new URL(redirectUri).pathname);assert.equal(cb.searchParams.get('state'),'qa-state');
     const code=cb.searchParams.get('code');
     const form={grant_type:'authorization_code',client_id:clientId,code,code_verifier:verifier,redirect_uri:redirectUri,resource};
     const wrong=await req('/token',{method:'POST',form:{...form,code_verifier:randomBytes(32).toString('base64url')}});assert.equal(wrong.status,400);

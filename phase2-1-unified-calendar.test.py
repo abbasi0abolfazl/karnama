@@ -223,6 +223,26 @@ def main():
             page.wait_for_timeout(200)
             print("PASS completed-task visibility toggle")
 
+            # Optional desktop Gantt: retain original month view and preserve mobile month view.
+            page.click('[data-action="cal-tab"][data-tab="month"]')
+            page.wait_for_selector('.month-grid')
+            page.click('[data-action="cal-gantt-toggle"]')
+            page.wait_for_selector('.gantt-scroll')
+            assert not page.locator('.month-grid').is_visible()
+            assert page.locator('.gantt-row', has_text='پیش‌نویس برای تایم‌لاین').locator('.gantt-bar').count() == 1
+            assert page.locator('.gantt-row.gantt-done', has_text='کار هم‌پوشان').count() == 1
+            page.click('[data-action="cal-toggle-done"]')
+            assert page.locator('.gantt-row', has_text='کار هم‌پوشان').count() == 0
+            page.click('[data-action="cal-toggle-done"]')
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            page.set_viewport_size({"width": 390, "height": 844})
+            assert page.locator('.month-grid').is_visible()
+            assert not page.locator('.gantt-scroll').is_visible()
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.click('[data-action="cal-gantt-toggle"]')
+            assert page.locator('.month-grid').is_visible()
+            print("PASS desktop Gantt toggle, completed filter and frozen mobile month")
+
             # 4. Month view mobile task indicators (U04) & clickable day drill-down (U05)
             page.set_viewport_size({"width": 390, "height": 844})
             page.click('[data-action="cal-tab"][data-tab="month"]')
@@ -271,6 +291,20 @@ def main():
             page.keyboard.press('Escape')
             page.locator('#dialogWrap').wait_for(state="hidden")
             print("PASS desktop Today two-column layout & scoped Today-default rule")
+
+            page.click('[data-nav="calendar"]')
+            page.click('[data-action="cal-tab"][data-tab="month"]')
+            page.click('[data-action="cal-gantt-toggle"]')
+            deadline = page.locator('.gantt-row', has_text='کار سررسید مستقل')
+            assert deadline.locator('.gantt-due').count() == 1
+            assert deadline.locator('.gantt-bar').count() == 0
+            page.click('[data-nav="review"]')
+            page.wait_for_selector('.review-snapshot')
+            due_group = page.locator('.review-snapshot details', has_text='سررسید هفت روز پیش رو')
+            due_group.locator('summary').click()
+            assert due_group.locator('[data-action="open-task"]', has_text='کار سررسید مستقل').is_visible()
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            print("PASS independent deadline marker and weekly review summary")
 
             # 6. Shared workspace scheduled tasks section renders canonical Tasks without legacy block strings
             page.click('[data-nav="workspaces"]')
