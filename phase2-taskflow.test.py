@@ -179,13 +179,40 @@ try:
         print("PASS undated in-progress task remains on Today",flush=True)
         page.locator('section[aria-label="در حال انجام"] [data-action="open-task"]').filter(has_text=title).first.click()
         page.select_option('#tdStatus','done')
+        wait_tasks(lambda rs:any(x['id']==src['id'] and x.get('status')=='done' for x in rs))
+        page.wait_for_function("document.getElementById('syncBanner').hidden")
+        # Reproduce opening a locally-created child before its sync ACK.
+        page.evaluate("""() => {
+            const original=window.fetch;
+            window.fetch=async (...args)=>{
+                const response=await original(...args);
+                if(String(args[0]).includes('/api/v5/sync')&&!window.__releaseFollowup){
+                    await new Promise(resolve=>window.__releaseFollowup=resolve);
+                }
+                return response;
+            };
+        }""")
         page.locator('#followUpInput').fill("پیگیری نمونه اول\nپیگیری نمونه دوم")
         page.locator('#followUpForm button[type=submit]').click()
+        page.locator('.td-followup-link').filter(has_text='پیگیری نمونه اول').click()
+        route_before=page.evaluate("location.hash")
+        page.wait_for_function("typeof window.__releaseFollowup==='function'")
+        page.evaluate("window.__releaseFollowup()")
+        page.wait_for_function("document.getElementById('syncBanner').hidden")
         rows=wait_tasks(lambda rs:sum(x.get('sourceTaskId')==src['id'] for x in rs)==2)
         children=[x for x in rows if x.get('sourceTaskId')==src['id']]
         assert {x['title'] for x in children}=={"پیگیری نمونه اول","پیگیری نمونه دوم"}
         assert all(x.get('status')=='open' and not x.get('due') and not x.get('planned') for x in children)
-        print("PASS two independent source-linked follow-ups persisted",flush=True)
+        child=next(x for x in children if x['title']=='پیگیری نمونه اول')
+        assert page.evaluate("decodeURIComponent(location.hash)")==('#/tasks/'+child['id']), (route_before,child['id'],page.evaluate("location.hash"))
+        assert not page.get_by_text('این کار دیگر وجود ندارد',exact=True).is_visible()
+        assert page.locator('#main').get_by_text('پیگیری نمونه اول',exact=True).first.is_visible()
+        reloading["active"]=True
+        page.reload()
+        page.locator('#main').get_by_text('پیگیری نمونه اول',exact=True).first.wait_for()
+        reloading["active"]=False
+        assert not page.get_by_text('این کار دیگر وجود ندارد',exact=True).is_visible()
+        print("PASS two independent source-linked follow-ups persisted; immediate open, ACK and reload preserve detail",flush=True)
         nav("tasks")
         page.wait_for_function("!document.querySelector('#toastZone .toast')",timeout=20000)
         for width in (320,390,525,768,1440):

@@ -115,5 +115,5 @@ test('wiring: full-page mount, inert app, method/eye/code handlers', () => {
     '/site/invitations/info']) {
     assert.ok(source.includes(ep), ep + ' still called');
   }
-  assert.match(sw, /karnama-v149-mcp-account-access/);
+  assert.match(sw, /karnama-v150-mcp-offline-rebase/);
 });

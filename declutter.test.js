@@ -47,7 +47,7 @@ test('declutter desktop: functional sidebar, breakpoint, hover actions, shortcut
   assert.match(app, /showShortcuts/);
   assert.match(app, /title="ویرایش"/);
   assert.ok(!html.includes('نمای شخصی، خانهٔ شماست'), 'sidebar slogan removed');
-  assert.match(sw, /karnama-v149-mcp-account-access/);
+  assert.match(sw, /karnama-v150-mcp-offline-rebase/);
 });
 
 test('single workspace directory with preserved mobile destinations', () => {

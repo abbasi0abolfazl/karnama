@@ -4,7 +4,7 @@ import {mcpAuthRouter,createOAuthMetadata,getOAuthProtectedResourceMetadataUrl} 
 import {InvalidGrantError,InvalidRequestError,InvalidScopeError,InvalidClientMetadataError} from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {authenticateSession,verifyCsrf,sessionCookieHeader} from './auth.js';
-import {createKarnamaMcpServer,READ,WRITE} from './mcp-tools.js';
+import {createKarnamaMcpServer,READ,WRITE,HABITS_WRITE,PROJECTS_WRITE,WORKSPACES_WRITE,ALL_SCOPES} from './mcp-tools.js';
 
 const hash=s=>createHash('sha256').update(s).digest('hex');
 const opaque=prefix=>prefix+randomBytes(32).toString('base64url');
@@ -57,9 +57,10 @@ export function createKarnamaMcp({db,config,domain,clientKey=req=>req.socket?.re
     try{const v=fn();db.exec('COMMIT');return v;}catch(e){db.exec('ROLLBACK');throw e;}
   };
   const checkResource=r=>{if(!r||r.href!==resourceId)throw new InvalidRequestError('Invalid resource');};
+  const allowedScopes=new Set(ALL_SCOPES);
   const checkScopes=s=>{
     const a=s?.length?s:[READ];
-    if(a.some(x=>x!==READ&&x!==WRITE)||!a.includes(READ))throw new InvalidScopeError('Unsupported scopes');
+    if(a.some(x=>!allowedScopes.has(x))||!a.includes(READ))throw new InvalidScopeError('Unsupported scopes');
     return scopesStr(a);
   };
   const session=(req,res)=>{
@@ -103,8 +104,14 @@ export function createKarnamaMcp({db,config,domain,clientKey=req=>req.socket?.re
       if(db.prepare('SELECT COUNT(*) n FROM mcp_authorizations WHERE user_id=?').get(s.userId).n>=50)throw new InvalidRequestError('Too many pending authorizations');
       db.prepare('INSERT INTO mcp_authorizations(nonce_hash,user_id,session_id,client_id,redirect_uri,state,challenge,scopes,resource,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run(hash(nonce),s.userId,s.sessionId,client.client_id,params.redirectUri,params.state??null,params.codeChallenge,scopes,resourceId,now()+CODE_TTL);
       const cb=new URL(params.redirectUri);
-      const write=scopesOf(scopes).includes(WRITE);
-      page(res,200,'اتصال ایجنت به کارنما','<p class="muted">حساب: '+escape(s.displayName)+'</p><p><b>'+escape(client.client_name)+'</b> درخواست دسترسی دارد.</p><p class="muted">نشانی بازگشت: <code>'+escape(cb.origin)+'</code></p><ul><li>خواندن کارها، تقویم، پروژه‌ها، عادت‌ها و همهٔ فضاهای مجاز حساب</li>'+(write?'<li>ایجاد، ویرایش و تکمیل کارها</li>':'')+'<li>بدون مجوز حذف، مدیریت حساب یا انتقال اطلاعات نشست</li></ul><p class="muted">فقط در صورت اعتماد به این ایجنت تأیید کنید؛ دسترسی را هر زمان می‌توانید لغو کنید.</p><form method="post" action="/mcp/consent">'+hidden('nonce',nonce)+hidden('csrf',s.csrfToken)+'<div class="actions"><button class="primary" name="decision" value="approve">اجازه می‌دهم</button><button name="decision" value="deny">رد درخواست</button></div></form>',cb.origin);
+      const sList=scopesOf(scopes);
+      const perms=['<li>خواندن کارها، تقویم، پروژه‌ها، عادت‌ها و همهٔ فضاهای مجاز حساب</li>'];
+      if(sList.includes(WRITE))perms.push('<li>ایجاد، ویرایش و تکمیل کارها (<code>karnama:write</code>)</li>');
+      if(sList.includes(HABITS_WRITE))perms.push('<li>ایجاد و ویرایش مشخصات عادت‌ها بدون تغییر تاریخچه (<code>habits:write</code>)</li>');
+      if(sList.includes(PROJECTS_WRITE))perms.push('<li>ایجاد و ویرایش نام/رنگ پروژه‌های مجاز (<code>projects:write</code>)</li>');
+      if(sList.includes(WORKSPACES_WRITE))perms.push('<li>ایجاد فضای کاری جدید و ویرایش نام/رنگ فضاهای تحت مالکیت (<code>workspaces:write</code>)</li>');
+      perms.push('<li>بدون مجوز حذف، مدیریت اعضا/دسترسی، مدیریت حساب یا انتقال اطلاعات نشست</li>');
+      page(res,200,'اتصال ایجنت به کارنما','<p class="muted">حساب: '+escape(s.displayName)+'</p><p><b>'+escape(client.client_name)+'</b> درخواست دسترسی دارد.</p><p class="muted">نشانی بازگشت: <code>'+escape(cb.origin)+'</code></p><ul>'+perms.join('')+'</ul><p class="muted">فقط در صورت اعتماد به این ایجنت تأیید کنید؛ دسترسی را هر زمان می‌توانید لغو کنید.</p><form method="post" action="/mcp/consent">'+hidden('nonce',nonce)+hidden('csrf',s.csrfToken)+'<div class="actions"><button class="primary" name="decision" value="approve">اجازه می‌دهم</button><button name="decision" value="deny">رد درخواست</button></div></form>',cb.origin);
     },
     async challengeForAuthorizationCode(client,code){return codeRow(client,code).challenge;},
     async exchangeAuthorizationCode(client,code,_verifier,redirectUri,r){
@@ -179,24 +186,25 @@ export function createKarnamaMcp({db,config,domain,clientKey=req=>req.socket?.re
   });
   // The registration store intentionally supports public PKCE clients only.
   // Advertise exactly that capability instead of the SDK's broader defaults.
-  const oauthOptions={provider,issuerUrl:new URL(origin),resourceServerUrl:resource,scopesSupported:[READ,WRITE],resourceName:'Karnama',authorizationOptions:{rateLimit:false},clientRegistrationOptions:{rateLimit:false},tokenOptions:{rateLimit:false},revocationOptions:{rateLimit:false}};
+  const oauthOptions={provider,issuerUrl:new URL(origin),resourceServerUrl:resource,scopesSupported:[...ALL_SCOPES],resourceName:'Karnama',authorizationOptions:{rateLimit:false},clientRegistrationOptions:{rateLimit:false},tokenOptions:{rateLimit:false},revocationOptions:{rateLimit:false}};
   app.get('/.well-known/oauth-authorization-server',(req,res)=>res.set('Cache-Control','no-store').json({...createOAuthMetadata(oauthOptions),token_endpoint_auth_methods_supported:['none'],revocation_endpoint_auth_methods_supported:['none']}));
   app.use(mcpAuthRouter(oauthOptions));
-  app.get('/.well-known/oauth-protected-resource',(req,res)=>res.json({resource:resourceId,authorization_servers:[new URL(origin).href],scopes_supported:[READ,WRITE],resource_name:'Karnama'}));
+  app.get('/.well-known/oauth-protected-resource',(req,res)=>res.json({resource:resourceId,authorization_servers:[new URL(origin).href],scopes_supported:[...ALL_SCOPES],resource_name:'Karnama'}));
   const budgets=new Map();
   app.all('/mcp',express.json({limit:'64kb'}),async(req,res)=>{
     res.set('Cache-Control','no-store');
     if(req.headers.origin&&req.headers.origin!==origin)return res.status(403).json({error:'invalid_origin'});
     const m=/^Bearer (kmcp_at_[A-Za-z0-9_-]{43})$/.exec(req.headers.authorization||'');
     let auth;
-    try{auth=await provider.verifyAccessToken(m?.[1]);}catch{return res.set('WWW-Authenticate','Bearer resource_metadata="'+meta+'", scope="'+READ+' '+WRITE+'"').status(401).json({error:'unauthorized'});}
+    try{auth=await provider.verifyAccessToken(m?.[1]);}catch{return res.set('WWW-Authenticate','Bearer resource_metadata="'+meta+'", scope="'+ALL_SCOPES.join(' ')+'"').status(401).json({error:'unauthorized'});}
     const t=now(),key=auth.extra.user.id;
     const budget=budgets.get(key)||{start:t,count:0};if(t-budget.start>=60000){budget.start=t;budget.count=0;}if(++budget.count>120)return res.status(429).json({error:'rate_limited'});
     budgets.set(key,budget);
     if(budgets.size>1000)for(const [k,v]of budgets)if(t-v.start>=60000)budgets.delete(k);
     if(req.method!=='POST')return res.set('Allow','POST').status(405).end();
     // One stateless transport per authenticated request: no cross-account sessions.
-    const server=createKarnamaMcpServer(domain,auth.extra.user,auth.scopes);
+    const audit=ev=>{try{console.log(JSON.stringify({event:'mcp_tool',ts:new Date().toISOString(),...ev}));}catch{}};
+    const server=createKarnamaMcpServer(domain,auth.extra.user,auth.scopes,{audit,grantId:auth.extra.grantId});
     const transport=new StreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});
     res.on('close',()=>{void transport.close();void server.close();});
     try{await server.connect(transport);await transport.handleRequest(req,res,req.body);}

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
+import vm from 'node:vm';
 import {openDatabase} from '../src/db/database.js';
 import {createApp} from '../src/app.js';
 import {loadConfig} from '../src/config.js';
@@ -211,7 +212,25 @@ test('SEC4/5: fragment links, immediate URL clear, locked auth dialog, 401 reset
   assert.ok(app.includes("'/#pair='"), 'pair link uses fragment');
   assert.ok(!app.includes("'/?invite='") && !app.includes("'/?pair='"), 'no query-string tokens');
   assert.ok(app.includes('location.hash'), 'landing reads fragment');
-  assert.ok(app.includes('landingParams();\napplyLandingView();\nrender();'), 'landing captured+cleared at startup');
+  assert.ok(app.includes('landingParams();\napplyLandingView();\napplyRouteFromLocation();\nrender();'), 'landing captured+cleared before route and render');
+  // Exercise the real landing function, not only its source pattern.
+  const source = app.slice(app.indexOf('function landingParams(){'), app.indexOf('function clearLandingParams(){'));
+  for (const [hash, search, expected] of [
+    ['#invite=secret-code', '', '/'],
+    ['#/pair=secret-code', '', '/'],
+    ['#/tasks?pair=secret-code', '', '/'],
+    ['#/tasks', '?invite=secret-code', '/'],
+    ['#/tasks/9b0995d0-7247-4272-9f4d-0f030e0c9092', '', '/#/tasks/9b0995d0-7247-4272-9f4d-0f030e0c9092'],
+    ['#/tasks/v5%3Atask%3Aworkspace%3Aid1234', '', '/#/tasks/v5%3Atask%3Aworkspace%3Aid1234'],
+    ['#/calendar?view=week', '', '/#/calendar?view=week'],
+  ]) {
+    let written;
+    vm.runInNewContext(source + '\nlandingParams();', {
+      LANDING: null, URLSearchParams, location: {hash, search, pathname: '/'},
+      history: {replaceState(_state, _title, url) { written = url; }},
+    });
+    assert.equal(written, expected, 'token clearing / safe route retention: ' + hash);
+  }
   assert.ok(app.includes('authDialogLocked'), 'auth dialog lock exists');
   assert.ok(app.includes('if(authDialogLocked&&!force)return;'), 'close blocked while locked');
   assert.ok(app.includes("resetInMemorySession();\n      setSync('نشست منقضی شده"), 'syncNow 401 resets session');

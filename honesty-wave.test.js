@@ -87,8 +87,9 @@ test('sync protection: local-save failure surfaced; conflict pre-check', () => {
   assert.match(source, /const safe=!LOCAL_SAVE_FAILED&&!LOCAL_CACHE_CORRUPT&&!LOCAL_DRAFTS.length/);
   assert.match(source, /LOCAL_CACHE_CORRUPT\|\|LOCAL_DRAFTS.length\|\|LOCAL_SAFE_SEQ<localChangeSeq/);
   assert.match(source, /if\(!LOCAL_SAVE_FAILED&&!LOCAL_CACHE_CORRUPT\)/);
-  assert.match(source, /Conflict pre-check/);
-  assert.match(source, /conflictWarnedVersion/);
+  assert.match(source, /rebaseConflicts\(LOCAL_SERVER_BASE,remote,patch\)/);
+  assert.match(source, /requireBaseVersion:packet.version>0/);
+  assert.match(source, /sync_base_conflict/);
   // A validated full reminder instant travels independently; stale twins are dropped.
   assert.match(source, /reminderSyncFields\(t\);/);
 });
@@ -117,5 +118,5 @@ test('owner settings: backup indicator + recovery issue wiring', () => {
   assert.match(source, /api\('\/site\/backup-status'\)/);
   assert.match(source, /data-action="site-user-recovery"/);
   assert.match(source, /کد بازیابی: '.*hasRecoveryCode/);
-  assert.match(sw, /karnama-v149-mcp-account-access/);
+  assert.match(sw, /karnama-v150-mcp-offline-rebase/);
 });

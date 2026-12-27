@@ -223,6 +223,23 @@ test('wave2 gcal: own v5 blocks sync one-way; edit patches, delete propagates, r
   };
   await connect();
 
+  // Automatic onSync and explicit sync share the documented per-user lock.
+  // Wait for that lock, then require successful reconciliation; never treat
+  // a 409 (or other error) as proof that the external event was updated.
+  const syncCalendar = async () => {
+    const until = Date.now() + 3000;
+    for (;;) {
+      const result = await req('/calendar/sync-v5', {
+        method: 'POST', cookie: owner.cookie, csrfToken: owner.csrf, body: {},
+      });
+      if (result.status !== 409 || result.data.error !== 'calendar_sync_in_progress' || Date.now() >= until) {
+        assert.equal(result.status, 200, JSON.stringify(result.data));
+        return result;
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  };
+
   const titles = () => [...google.events.values()].map(e => e.summary).sort();
   assert.deepEqual(titles(), ['جلسه', 'کار متمرکز'], 'only own blocks synced on connect');
   const daily = [...google.events.values()].find(e => e.summary === 'کار متمرکز');
@@ -252,18 +269,14 @@ test('wave2 gcal: own v5 blocks sync one-way; edit patches, delete propagates, r
     ...state,
     blocks: state.blocks.map(b => b.id === gb2.id ? {...b, title: 'جلسهٔ مهم'} : b),
   });
-  await req('/calendar/sync-v5', {
-    method: 'POST', cookie: owner.cookie, csrfToken: owner.csrf, body: {},
-  });
+  await syncCalendar();
   assert.deepEqual(titles(), ['جلسهٔ مهم', 'کار متمرکز']);
   assert.equal(google.events.size, 2);
 
   // Delete the daily block: deletion propagates to Google.
   const gb1 = state.blocks.find(b => b.title === 'کار متمرکز');
   state = await sync(state, {blocks: [gb1.id]});
-  await req('/calendar/sync-v5', {
-    method: 'POST', cookie: owner.cookie, csrfToken: owner.csrf, body: {},
-  });
+  await syncCalendar();
   assert.deepEqual(titles(), ['جلسهٔ مهم'], 'deleted block event removed from Google');
 
   // Reconnect the same Google account: same dedicated calendar, no dupes.

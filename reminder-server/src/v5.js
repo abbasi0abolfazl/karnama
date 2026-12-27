@@ -565,6 +565,13 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     if (info.changes) recordSyncVersion(db, userId, now);
   }
   const syncVersion = userId => get('SELECT version FROM v5_sync_state WHERE user_id = ?', userId)?.version ?? 1;
+  let mcpWriteDepth = 0;
+  function mcpWrite(fn) {
+    return (...args) => {
+      mcpWriteDepth++;
+      try { return fn(...args); } finally { mcpWriteDepth--; }
+    };
+  }
   function bumpVersions(userIds) {
     const now = nowMs();
     for (const id of userIds) {
@@ -574,6 +581,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         id, now,
       );
       recordSyncVersion(db, id, now);
+      if (mcpWriteDepth) run('UPDATE v5_sync_state SET last_mcp_version = version WHERE user_id = ?', id);
     }
     queueNotify(userIds);
   }
@@ -1828,6 +1836,15 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       const versionBefore = syncVersion(user.id);
       const baseVersion = has(body, 'baseVersion') && Number.isInteger(body.baseVersion) ? body.baseVersion : null;
       const staleBaseVersion = baseVersion !== null && baseVersion > 0 && baseVersion < versionBefore;
+      // Opt-in compare-and-swap for delta-aware browsers. Legacy clients
+      // retain their documented stale-warning contract during upgrade.
+      const lastMcpVersion = get('SELECT last_mcp_version FROM v5_sync_state WHERE user_id = ?', user.id)?.last_mcp_version ?? 0;
+      // Even a cached old browser cannot overwrite a newer MCP mutation.
+      // A client without a merge base must refresh or preserve its draft.
+      if ((body.requireBaseVersion === true && baseVersion !== versionBefore) ||
+          (lastMcpVersion > 0 && (baseVersion === null || baseVersion < lastMcpVersion))) {
+        throw new HttpError(409, 'sync_base_conflict');
+      }
       // Stale-overwrite policy: accept-but-warn, never reject-and-repull.
       // Rejecting a stale sync would wedge the client: its dirty cache
       // retries the same payload forever and pullState refuses to run
@@ -3544,7 +3561,168 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
   // Controls for app.js auth/membership routes (see notifyUsers above).
   handler.notifyUsers = notifyUsers;
   handler.closeStreams = closeStreams;
+  function withMcpIdempotency(user, prefix, idempotencyKey, body, runFn) {
+    if (typeof idempotencyKey !== 'string' || idempotencyKey.length < 8 || idempotencyKey.length > 128) {
+      throw bad('invalid_idempotency_key');
+    }
+    const opKey = `${prefix}:${idempotencyKey}`;
+    const payloadHash = createHash('sha256').update(stableStringify(body)).digest('hex');
+    const existing = get(
+      'SELECT * FROM idempotency_records WHERE user_id = ? AND op_key = ?', user.id, opKey,
+    );
+    if (existing) {
+      if (existing.payload_hash !== payloadHash) throw new HttpError(409, 'idempotency_conflict');
+      return {status: existing.status_code, data: JSON.parse(existing.response_json)};
+    }
+    const result = runFn();
+    run(
+      'INSERT INTO idempotency_records (user_id, op_key, payload_hash, status_code, response_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      user.id, opKey, payloadHash, result.status, JSON.stringify(result.data), new Date().toISOString(),
+    );
+    return result;
+  }
+  function createHabitMcp(user, body, idempotencyKey) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_habit');
+    return tx(() => withMcpIdempotency(user, 'mcp:habit', idempotencyKey, body, () => {
+      const op = newOp(user.id);
+      ensurePersonal(user.id);
+      const safeBody = {...body, archived: false};
+      const fields = normalizeHabitFields(safeBody, null);
+      if (fields.target !== null && fields.target <= 0) throw bad('invalid_habit_target');
+      if (fields.weekly_target !== null && (fields.weekly_target < 1 || fields.weekly_target > 7 || !Number.isInteger(fields.weekly_target))) {
+        throw bad('invalid_habit_target');
+      }
+      const now = nowMs();
+      const id = serverIdFor(`habit:${user.id}`, null);
+      run(
+        `INSERT INTO habits (id, user_id, name, type, unit, target, weekly_target, monthly_target,
+         weekdays_json, start_date, end_date, reminder_at, archived, sort_order, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+        id, user.id, fields.name, fields.type, fields.unit, fields.target, fields.weekly_target,
+        fields.monthly_target, fields.weekdays_json, fields.start_date, fields.end_date,
+        fields.reminder_at, fields.sort_order, now, now,
+      );
+      markChanged(op);
+      const habit = get('SELECT * FROM habits WHERE id = ?', id);
+      finishOp(op);
+      return {status: 201, data: {habit: habitProjection(habit, user.id), version: syncVersion(user.id)}};
+    }));
+  }
+  function patchHabit(user, habitId, body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_habit');
+    return tx(() => {
+      const op = newOp(user.id);
+      ensurePersonal(user.id);
+      const habit = findExisting('habits', habitId, [`habit:${user.id}`]);
+      if (!habit || habit.deleted_at || habit.user_id !== user.id) throw notFound('habit_not_found');
+      if (has(body, 'type') && body.type !== habit.type) throw new HttpError(409, 'habit_type_immutable');
+      if (habit.type === 'bool' && has(body, 'target') && body.target !== 1) throw bad('invalid_habit_target');
+      if (has(body, 'archived')) throw forbidden('archive_not_allowed');
+      const allowed = {};
+      for (const k of ['name', 'target', 'unit', 'weeklyTarget', 'weekdays', 'startDate', 'endDate']) {
+        if (has(body, k)) allowed[k] = body[k];
+      }
+      if (!Object.keys(allowed).length) throw bad('empty_update');
+      const fields = normalizeHabitFields(allowed, habit);
+      if (fields.target !== null && fields.target <= 0) throw bad('invalid_habit_target');
+      if (fields.weekly_target !== null && (fields.weekly_target < 1 || fields.weekly_target > 7 || !Number.isInteger(fields.weekly_target))) {
+        throw bad('invalid_habit_target');
+      }
+      updateRow(op, 'habits', habit, fields, {});
+      markChanged(op);
+      finishOp(op);
+      const updated = get('SELECT * FROM habits WHERE id = ?', habit.id);
+      return {habit: habitProjection(updated, user.id), version: syncVersion(user.id)};
+    });
+  }
+  function projectProjectionRow(p) {
+    return {
+      id: p.id, name: p.name, ws: p.workspace_id, workspaceId: p.workspace_id,
+      color: safeColor(p.color), archived: Boolean(p.archived),
+      creatorId: p.created_by ?? null, version: p.version ?? 1,
+    };
+  }
+  function createProjectMcp(user, body, idempotencyKey) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_project');
+    return tx(() => {
+      const personal = ensurePersonal(user.id);
+      // Authorize the target on every request, including idempotent replays.
+      const ws = resolveWorkspaceRef(pickAlias(body, 'workspaceId', 'ws'), user, personal);
+      if (!canAccess(ws, user.id)) throw forbidden('unauthorized_workspace');
+      return withMcpIdempotency(user, 'mcp:project', idempotencyKey, body, () => {
+        const op = newOp(user.id);
+        const name = cleanName(body.name, 'invalid_project_name');
+        const color = has(body, 'color') && body.color !== null ? cleanColor(body.color) : null;
+        const dup = get('SELECT id FROM projects WHERE workspace_id = ? AND name = ? AND deleted_at IS NULL', ws.id, name);
+        if (dup) throw new HttpError(409, 'project_exists');
+        const id = serverIdFor(`project:${ws.id}`, null);
+        const now = nowMs();
+        run(
+          'INSERT INTO projects (id, workspace_id, name, color, archived, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?)',
+          id, ws.id, name, color, user.id, now, now,
+        );
+        markChanged(op, ws);
+        finishOp(op);
+        const row = get('SELECT * FROM projects WHERE id = ?', id);
+        return {status: 201, data: {project: projectProjectionRow(row), version: syncVersion(user.id)}};
+      });
+    });
+  }
+  function patchProject(user, projectId, body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_project');
+    return tx(() => {
+      const op = newOp(user.id);
+      ensurePersonal(user.id);
+      const project = get('SELECT * FROM projects WHERE id = ? AND deleted_at IS NULL', projectId);
+      if (!project) throw notFound('project_not_found');
+      const ws = workspaceById(project.workspace_id);
+      if (!ws || !canAccess(ws, user.id)) throw notFound('project_not_found');
+      if (project.created_by !== user.id && !isWsOwner(ws, user.id)) throw forbidden('unauthorized_project');
+      if (has(body, 'archived') || has(body, 'workspaceId') || has(body, 'ws')) throw forbidden('project_move_or_archive_not_allowed');
+      const fields = {};
+      if (has(body, 'name')) fields.name = cleanName(body.name, 'invalid_project_name');
+      if (has(body, 'color')) fields.color = body.color === null ? null : cleanColor(body.color);
+      if (!Object.keys(fields).length) throw bad('empty_update');
+      if (has(fields, 'name') && fields.name !== project.name) {
+        const dup = get('SELECT id FROM projects WHERE workspace_id = ? AND name = ? AND deleted_at IS NULL AND id != ?', ws.id, fields.name, project.id);
+        if (dup) throw new HttpError(409, 'project_exists');
+      }
+      updateRow(op, 'projects', project, fields, {ws});
+      markChanged(op, ws);
+      finishOp(op);
+      const updated = get('SELECT * FROM projects WHERE id = ?', project.id);
+      return {project: projectProjectionRow(updated), version: syncVersion(user.id)};
+    });
+  }
+  function createWorkspaceMcp(user, body, idempotencyKey) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_workspace');
+    return tx(() => withMcpIdempotency(user, 'mcp:workspace', idempotencyKey, body, () => {
+      const op = newOp(user.id);
+      ensurePersonal(user.id);
+      const name = cleanName(body.name, 'invalid_workspace_name');
+      const color = has(body, 'color') && body.color !== null ? cleanColor(body.color) : cleanColor(null);
+      const id = serverIdFor(`ws:${user.id}`, null);
+      run(
+        'INSERT INTO workspaces (id, name, owner_user_id, bootstrap_completed, created_at, kind, color) VALUES (?, ?, ?, 0, ?, ?, ?)',
+        id, name, user.id, nowMs(), 'shared', color,
+      );
+      const ws = workspaceById(id);
+      markChanged(op, ws);
+      finishOp(op);
+      return {status: 201, data: {workspace: workspaceProjection(ws, user.id), version: syncVersion(user.id)}};
+    }));
+  }
   // MCP uses the same permission checks, private projections, audit history and SSE notifications.
-  handler.mcpDomain = Object.freeze({projection, createTask, patchTask});
+  handler.mcpDomain = Object.freeze({
+    projection,
+    createTask: mcpWrite(createTask),
+    patchTask: mcpWrite(patchTask),
+    createHabit: mcpWrite(createHabitMcp),
+    patchHabit: mcpWrite(patchHabit),
+    createProject: mcpWrite(createProjectMcp),
+    patchProject: mcpWrite(patchProject),
+    createWorkspace: mcpWrite(createWorkspaceMcp),
+    patchWorkspace: mcpWrite(patchWorkspace),
+  });
   return handler;
 }

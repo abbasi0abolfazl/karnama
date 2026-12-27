@@ -390,3 +390,24 @@ test('SECURITY: unhandled route error logs method/path/stack and returns generic
     db.close();
   }
 });
+
+test('Strict sync base guard rejects stale snapshot before any mutation', async () => {
+  const db=openDatabase(':memory:'); const srv=await startServer(db);
+  try {
+    const owner=await bootstrap(srv);
+    const initial=await req(srv.baseUrl,'/api/v5/state',{cookie:owner.cookie});
+    assert.equal(initial.status,200);
+    const create=await req(srv.baseUrl,'/api/v5/tasks',{method:'POST',cookie:owner.cookie,csrf:owner.csrf,body:{title:'server-only',workspaceId:owner.workspaceId}});
+    assert.equal(create.status,201);
+    const stale=await sync(srv,owner,{baseVersion:initial.data.version,requireBaseVersion:true,state:{tasks:[{id:'stale-offline-id',title:'offline edit',ws:owner.workspaceId}]}});
+    assert.equal(stale.status,409);
+    assert.equal(stale.data.error,'sync_base_conflict');
+    const after=await req(srv.baseUrl,'/api/v5/state',{cookie:owner.cookie});
+    assert.equal(after.data.state.tasks.filter(t=>t.title==='server-only').length,1);
+    assert.equal(after.data.state.tasks.filter(t=>t.title==='offline edit').length,0);
+    const fresh=await sync(srv,owner,{baseVersion:after.data.version,requireBaseVersion:true,state:{tasks:[{id:'stale-offline-id',title:'offline edit',ws:owner.workspaceId}]}});
+    assert.equal(fresh.status,200);
+    assert.equal(fresh.data.state.tasks.filter(t=>t.title==='offline edit').length,1);
+    assert.equal(fresh.data.state.tasks.filter(t=>t.title==='server-only').length,1);
+  } finally {await srv.close();db.close();}
+});

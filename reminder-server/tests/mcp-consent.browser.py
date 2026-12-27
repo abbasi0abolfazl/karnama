@@ -55,10 +55,13 @@ with tempfile.TemporaryDirectory(prefix="karnama-mcp-browser-") as tmp:
                 page.set_viewport_size({"width":width,"height":844})
                 verifier=secrets.token_urlsafe(32)
                 challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-                query=urlencode({"client_id":client_id,"response_type":"code","redirect_uri":callback,"code_challenge":challenge,"code_challenge_method":"S256","resource":base+"/mcp","scope":"karnama:read karnama:write","state":"browser-state"})
+                requested_scopes = "karnama:read karnama:write" + (" habits:write projects:write workspaces:write" if width==390 else "")
+                query=urlencode({"client_id":client_id,"response_type":"code","redirect_uri":callback,"code_challenge":challenge,"code_challenge_method":"S256","resource":base+"/mcp","scope":requested_scopes,"state":"browser-state"})
                 res=page.goto(base+"/authorize?"+query)
                 assert res.status==200
                 assert page.get_by_role("heading",name="اتصال ایجنت به کارنما").is_visible()
+                for scope in ["habits:write","projects:write","workspaces:write"]:
+                    assert page.get_by_text(scope,exact=True).is_visible() == (width==390)
                 assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
                 assert page.get_by_role("button",name="اجازه می‌دهم").bounding_box()["height"]>=44
                 page.keyboard.press("Tab")
@@ -78,8 +81,11 @@ with tempfile.TemporaryDirectory(prefix="karnama-mcp-browser-") as tmp:
                     code=parse_qs(urlsplit(page.url).query)["code"][0]
                     tok=ctx.request.post(base+"/token",form={"grant_type":"authorization_code","client_id":client_id,"redirect_uri":callback,"code":code,"code_verifier":verifier,"resource":base+"/mcp"})
                     assert tok.status==200
+                    assert set(tok.json()["scope"].split()) == set(requested_scopes.split())
                     page.goto(base+"/mcp/manage")
                     assert page.get_by_text("Example Agent",exact=True).is_visible()
+                    for scope in ["habits:write","projects:write","workspaces:write"]:
+                        assert scope in page.locator("body").inner_text()
                     if out: page.screenshot(path=str(Path(out)/"manage-390.png"),full_page=True)
                     page.get_by_role("button",name="لغو دسترسی").click()
                     page.get_by_text("اتصال فعالی وجود ندارد.").wait_for()

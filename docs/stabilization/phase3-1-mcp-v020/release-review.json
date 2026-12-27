@@ -1,0 +1,117 @@
+{
+  "phase": "3.1-mcp-v020",
+  "baselineSha": "a692f2accdc38cac16e84f60630776f406cf918d",
+  "branch": "private/phase3-1-mcp-v020",
+  "worktree": "/home/abolfazl/workSpace/devSpace/karnama-mcp-v020",
+  "mcpVersionBefore": "0.1.0",
+  "mcpVersionAfter": "0.2.0",
+  "serviceWorkerCache": "karnama-v150-mcp-offline-rebase",
+  "migrationAdded": true,
+  "newTools": [
+    "create_habit",
+    "update_habit",
+    "create_project",
+    "update_project",
+    "create_workspace",
+    "update_workspace"
+  ],
+  "newScopes": [
+    "habits:write",
+    "projects:write",
+    "workspaces:write"
+  ],
+  "deleteToolsExposed": 0,
+  "tests": {
+    "node24": {
+      "total": 321,
+      "pass": 321,
+      "fail": 0,
+      "skipped": 0
+    },
+    "backupScheduled": "PASS",
+    "gitDiffCheck": "PASS",
+    "securityFindings": {
+      "critical": 0,
+      "high": 0,
+      "medium": 0,
+      "low": 0
+    }
+  },
+  "sha256": {
+    "reminder-server/src/v5.js": "598cca947298128334d8324f8ecffcd66bacf65b718e3922734772fd68d234d6",
+    "reminder-server/src/mcp-tools.js": "a7ab814465a12692d6fb5255e3478d0f7643c9dc206ae4439740a5438ed5b351",
+    "reminder-server/src/mcp.js": "21bcbb5cc47787502562975b9a87cd28191debfd04ffa213d17f49a312ecd3c5",
+    "reminder-server/tests/mcp-v020.test.mjs": "b2536cf894f3f5e442bec1c41dc489ba960d1755b837483b08dc249d5fbafc69",
+    "reminder-server/tests/mcp-consent.browser.py": "b91487226e3047ac5b3b05ece191b903717b3c5e99fc68756eb0080974bc2da9",
+    "mcp-v020-sync.test.py": "48b6124443f363b87238747acb992694e5d44f4ccea1e16ac55ea0b39ea66dac"
+  },
+  "proposedCommitMessage": "feat(mcp): add secure habit, project and workspace management with granular scopes",
+  "flags": {
+    "MCP_VERSION": "0.2.0",
+    "COMMIT_PERFORMED": "NO",
+    "PUSH_PERFORMED": "NO",
+    "MERGE_PERFORMED": "NO",
+    "DEPLOY_PERFORMED": "NO",
+    "PRODUCTION_MODIFIED": "NO",
+    "MAIN_MODIFIED": "NO",
+    "UPSTREAM_MODIFIED": "NO",
+    "OWNER_APPROVAL_REQUIRED": "YES"
+  },
+  "verdict": "IN PROGRESS — FINAL REGRESSION GATES",
+  "independentReview": {
+    "baselineSHA": "a692f2accdc38cac16e84f60630776f406cf918d",
+    "node24": {
+      "total": 323,
+      "pass": 323,
+      "fail": 0,
+      "skipped": 0
+    },
+    "fixedFindings": [
+      "Project idempotency replay after workspace membership revocation",
+      "Boolean habit target validation on update"
+    ],
+    "oauthConsentExpandedScopes": "PASS; 320/390/1440; zero unexpected browser errors",
+    "onlineMcpBrowserTwoTabSync": "PASS; all six new mutation tools",
+    "offlineMcpBrowserSync": "FAIL; offline task persisted once, independent MCP habit update overwritten by stale browser snapshot",
+    "browserBatch": "RUNNING; final results file on Debian",
+    "qaDirectory": "/tmp/karnama-v020-final-qa.0JMieT",
+    "qaProcessId": 522790,
+    "independentSecurityAudit": "NOT COMPLETE; stale-write/concurrency gate remains blocked",
+    "backupRestore": "NOT YET INDEPENDENTLY VERIFIED",
+    "productionDeployment": "NOT AUTHORIZED UNTIL ALL GATES PASS"
+  },
+  "offline_mcp_rebase_review": {
+    "status": "BLOCKED_FULL_M8_UI_INSTABILITY",
+    "service_worker": "karnama-v150-mcp-offline-rebase",
+    "node": "324/324 PASS",
+    "dedicated_mcp_browser": "PASS (rerun on recovery candidate)",
+    "migration": "019_mcp_sync_fence.sql",
+    "full_browser_and_m8": "RECHECK_PENDING",
+    "qa_dir": "/tmp/karnama-v150-ui-stable.KXqAJV",
+    "commit_push_deploy": false,
+    "task_moves": false,
+    "prior_full_browser": "17/18 PASS, offline suite failed M8 timeout",
+    "prior_m8": "2/5 PASS, 3/5 timed out",
+    "migration_backup_restore": "PASS",
+    "focused_m8_auto_recovery": "5/5 PASS on preceding recovery candidate",
+    "production_preflight": "SSH configured jump host closed connection; no production changes",
+    "final_node": "324/324 PASS",
+    "prior_other_browser": "18/18 PASS",
+    "prior_full_m8": "at least 2 failures (navigation detached)",
+    "import": false
+  },
+  "finalCandidate": {
+    "qaDirectory": "/tmp/karnama-v150-final.JxQkdh",
+    "node24": {
+      "total": 324,
+      "pass": 324,
+      "fail": 0,
+      "skipped": 0
+    },
+    "backupScheduled": "PASS",
+    "followUpDetail": "PASS before ACK, after ACK, after reload; browser errors zero",
+    "browserBatch": "RUNNING",
+    "offlineFiveRepetitions": "RUNNING",
+    "productionModified": false
+  }
+}

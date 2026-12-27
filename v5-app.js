@@ -53,7 +53,15 @@ const HEX_COLOR_RE=/^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i;
 const safeColor=(c,fb='#A8AFBB')=>(typeof c==='string'&&HEX_COLOR_RE.test(c.trim()))?c.trim():fb;
 const faNum=n=>String(n).replace(/\d/g,d=>'۰۱۲۳۴۵۶۷۸۹'[d]);
 const toEn=s=>String(s).replace(/[۰-۹]/g,d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d));
-const uid=()=> 'id'+Math.random().toString(36).slice(2,9);
+// The server preserves UUIDs, including through offline replay. Never assign
+// a temporary task ID that becomes a different ID after its first sync.
+const uid=()=>{
+  if(globalThis.crypto?.randomUUID)return crypto.randomUUID();
+  const b=crypto.getRandomValues(new Uint8Array(16));
+  b[6]=(b[6]&15)|64;b[8]=(b[8]&63)|128;
+  const h=Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');
+  return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20);
+};
 let BASE=new Date(); BASE.setHours(0,0,0,0);
 let NOW_MIN=new Date().getHours()*60+new Date().getMinutes();
 /* Recompute "today" so an open tab rolls over at midnight instead of
@@ -607,13 +615,18 @@ let PERSISTED_DIRTY=false;
 let LOCAL_VIEW=null;
 let LOCAL_VIEW_DELETED=null;
 let LOCAL_RAW=null;
+// Last acknowledged server projection, persisted atomically with dirty snapshots.
+let LOCAL_SERVER_BASE=null;
 let LOCAL_APPLIED=[];
 let LOCAL_DRAFTS=[];
 let LOCAL_DRAFT_ORDER=0;
+let LOCAL_RECOVERY_TIMER=null;
+let LOCAL_RECOVERY_TRIES=0;
 const localClone=x=>x===undefined?undefined:JSON.parse(JSON.stringify(x));
 const localEqual=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 function resetLocalCoordination(){
-  LOCAL_VIEW=null;LOCAL_VIEW_DELETED=null;LOCAL_RAW=null;
+  clearTimeout(LOCAL_RECOVERY_TIMER);LOCAL_RECOVERY_TIMER=null;LOCAL_RECOVERY_TRIES=0;
+  LOCAL_VIEW=null;LOCAL_VIEW_DELETED=null;LOCAL_RAW=null;LOCAL_SERVER_BASE=null;
   LOCAL_APPLIED=[];LOCAL_DRAFTS=[];
 }
 function rememberLocalView(){
@@ -700,6 +713,29 @@ function snapshotEnvelope(raw){
     return e&&e.__karnamaSnapshot===2&&Array.isArray(e.state?.tasks)&&Array.isArray(e.state?.workspaces)&&(!Object.hasOwn(e,'applied')||Array.isArray(e.applied))?e:null;
   }catch(e){return null;}
 }
+function snapshotServerBase(env){
+  if(!env)return null;
+  const base=env.dirty?env.serverBase:env.state;
+  return Array.isArray(base?.tasks)&&Array.isArray(base?.workspaces)?ensureShape(localClone(base)):null;
+}
+// Concurrent changes in the same field are reported. Different fields
+// and different entities merge without replaying the old server snapshot.
+function rebaseConflicts(base,remote,patch){
+  let count=0;
+  for(const [key,op] of Object.entries(patch)){
+    if(!op.entities)continue;
+    const old=new Map((base[key]||[]).map(x=>[x.id,x]));
+    const now=new Map((remote[key]||[]).map(x=>[x.id,x]));
+    for(const item of op.put){
+      const a=old.get(item.id),b=now.get(item.id);
+      if(item.add)continue;
+      if(!b){count++;continue;}
+      if([...Object.entries(item.fields||{}),...(item.unset||[]).map(k=>[k,undefined])].some(([k,v])=>!localEqual(a?.[k],b[k])&&!localEqual(v,b[k])))count++;
+    }
+    for(const id of op.remove)if(now.has(id)&&!localEqual(old.get(id),now.get(id)))count++;
+  }
+  return count;
+}
 function draftPrefix(uid){return storagePrefix(uid)+':mutation:';}
 function stageLocalMutation(uid){
   if(!LOCAL_VIEW)rememberLocalView();
@@ -759,23 +795,27 @@ function hasLocalDrafts(uid){
   return false;
 }
 // Under the snapshot lock: read the latest durable state and replay only
-// new drafts. Already compacted draft IDs make cleanup crash-safe.
+// new drafts. Never mark a memory-only draft as durably applied or bump
+// LOCAL_SAFE_SEQ before writeLocalSnapshot() persists it to localStorage.
 function reconcileLocalSnapshot(uid){
   const raw=lsGet(uid,'snapshot'),env=snapshotEnvelope(raw);
   if(raw&&!env){LOCAL_CACHE_CORRUPT=true;LOCAL_SAVE_FAILED=true;LOCAL_SAVE_ERROR='corrupt';return false;}
   const drafts=readLocalDrafts(uid);
   if(!drafts)return false;
-  const applied=new Set(raw===LOCAL_RAW?LOCAL_APPLIED:(env?.applied||[]));
+  const persistedApplied=new Set(env?.applied||[]);
+  const applied=new Set(raw===LOCAL_RAW?LOCAL_APPLIED:persistedApplied);
   const pending=drafts.filter(d=>!applied.has(d.id));
+  const diskPending=drafts.filter(d=>!persistedApplied.has(d.id));
   if(raw!==LOCAL_RAW&&env){
     updateLocalRecord(DB,ensureShape(localClone(env.state)));
     PENDING_DELETED=cloneDeleted(env.deleted);
     SYNC_VERSION=Number(env.version)||0;
+    LOCAL_SERVER_BASE=snapshotServerBase(env);
     PERSISTED_DIRTY=!!env.dirty;
     localChangeSeq=Math.max(localChangeSeq,Number(env.localSeq)||0);
     if(!PERSISTED_DIRTY)SERVER_SYNCED_SEQ=localChangeSeq;
     else SERVER_SYNCED_SEQ=Math.min(localChangeSeq,Number(env.syncedSeq)||0);
-    LOCAL_SAFE_SEQ=localChangeSeq;
+    if(!diskPending.length&&!LOCAL_DRAFTS.length)LOCAL_SAFE_SEQ=localChangeSeq;
   }
   if(pending.length){
     for(const d of pending){
@@ -790,7 +830,9 @@ function reconcileLocalSnapshot(uid){
     PERSISTED_DIRTY=true;
     localChangeSeq=Math.max(localChangeSeq,SERVER_SYNCED_SEQ+1);
   }
-  LOCAL_RAW=raw;
+  if(!diskPending.length){
+    LOCAL_RAW=raw;
+  }
   LOCAL_APPLIED=[...applied].filter(id=>drafts.some(d=>d.id===id));
   rememberLocalView();
   return true;
@@ -816,9 +858,13 @@ function refreshLocalView(){
   if(!document.getElementById('dialogWrap')?.classList.contains('open'))render();
 }
 function compactLocalDrafts(uid){
-  const applied=new Set(LOCAL_APPLIED);
-  LOCAL_DRAFTS=LOCAL_DRAFTS.filter(d=>!applied.has(d.id));
-  for(const id of applied){
+  // Only drop a draft from memory once the persisted snapshot on disk
+  // explicitly records its ID in envelope.applied.
+  const persistedEnv=snapshotEnvelope(lsGet(uid,'snapshot'));
+  const persistedApplied=new Set(persistedEnv?.applied||[]);
+  LOCAL_DRAFTS=LOCAL_DRAFTS.filter(d=>!persistedApplied.has(d.id));
+  if(!LOCAL_DRAFTS.length){clearTimeout(LOCAL_RECOVERY_TIMER);LOCAL_RECOVERY_TIMER=null;LOCAL_RECOVERY_TRIES=0;}
+  for(const id of persistedApplied){
     try{localStorage.removeItem(draftPrefix(uid)+id);}catch(e){/* recorded in snapshot; retry cleanup later */}
   }
 }
@@ -831,10 +877,30 @@ function classifyStorageError(e){
   if(n==='SecurityError')return 'blocked';
   return 'blocked';
 }
+// Memory-only drafts are the most vulnerable state. Retry the short
+// local transaction independently of the network and of a peer's sync lock.
+// Bounded backoff avoids spinning when storage is genuinely unavailable.
+function scheduleLocalDraftRecovery(){
+  const uid=CURRENT_USER?.id,epoch=authEpoch;
+  if(!uid||!LOCAL_DRAFTS.length||LOCAL_RECOVERY_TIMER!==null||LOCAL_RECOVERY_TRIES>=5)return;
+  const delay=500*Math.pow(2,LOCAL_RECOVERY_TRIES++);
+  LOCAL_RECOVERY_TIMER=setTimeout(async()=>{
+    LOCAL_RECOVERY_TIMER=null;
+    if(epoch!==authEpoch||CURRENT_USER?.id!==uid||!LOCAL_DRAFTS.length)return;
+    const before=localClone(DB);
+    await persistLocalSnapshot(uid,{dirty:true});
+    if(epoch!==authEpoch||CURRENT_USER?.id!==uid)return;
+    renderSyncNotice();
+    if(!localEqual(before,DB))refreshLocalView();
+    if(LOCAL_DRAFTS.length)scheduleLocalDraftRecovery();
+    else if(navigator.onLine&&CSRF&&hasUnsyncedLocal(uid))scheduleSync();
+  },delay);
+}
 function noteLocalSaveFailure(errCode){
   LOCAL_SAVE_FAILED=true;
   if(errCode)LOCAL_SAVE_ERROR=errCode;
   else if(!LOCAL_SAVE_ERROR)LOCAL_SAVE_ERROR='blocked';
+  scheduleLocalDraftRecovery();
   const msg='ذخیره روی این دستگاه ناموفق بود (حافظهٔ مرورگر پر یا مسدود است)؛ تا همگام‌سازی موفق، برنامه را نبندید.';
   try{renderSyncNotice({synced:false});}catch(e){}
   const now=Date.now();
@@ -906,6 +972,14 @@ function persistDeleted(userId){
   if(hasPendingDeleted())return lsSet(uid,'deleted',JSON.stringify(PENDING_DELETED));
   return lsDel(uid,'deleted');
 }
+function snapshotAlreadyMatches(uid,dirtyFlag,verVal){
+  const env=snapshotEnvelope(lsGet(uid,'snapshot'));
+  if(!env)return false;
+  if(Boolean(env.dirty)!==Boolean(dirtyFlag))return false;
+  if((Number(env.version)||0)!==(Number(verVal)||0))return false;
+  if(unappliedLocalDrafts(uid)||LOCAL_DRAFTS.length)return false;
+  return true;
+}
 function persistLocalSnapshot(userId,opts){
   const uid=userId||CURRENT_USER?.id;
   if(!uid)return Promise.resolve({ok:false,errorCode:'blocked'});
@@ -939,6 +1013,7 @@ function writeLocalSnapshot(userId,opts){
     syncedSeq:Number(SERVER_SYNCED_SEQ||0),
     updatedAt:Date.now(),
     applied:LOCAL_APPLIED,
+    ...(dirtyFlag&&LOCAL_SERVER_BASE?{serverBase:LOCAL_SERVER_BASE}:{}),
   };
   let snapOk=true,stateOk=true,dirtyOk=true,delOk=true,verOk=true;
   let failedKey=null,errorCode=null;
@@ -952,6 +1027,7 @@ function writeLocalSnapshot(userId,opts){
     return {ok:false,atomicOk:false,snapOk:false,stateOk:false,dirtyOk:false,delOk:false,verOk:false,failedKey,errorCode};
   }
   LOCAL_RAW=envelopeRaw;
+  if(!dirtyFlag)LOCAL_SERVER_BASE=localClone(DB);
   rememberLocalView();
   compactLocalDrafts(uid);
   // Best-effort legacy mirrors for seamless rollback and inspection.
@@ -1072,7 +1148,9 @@ function loadUserCache(userId){
     stateCorrupt=true;
   }
   LOCAL_RAW=lsGet(userId,'snapshot');
-  LOCAL_APPLIED=snapshotEnvelope(LOCAL_RAW)?.applied||[];
+  const loadedEnvelope=snapshotEnvelope(LOCAL_RAW);
+  LOCAL_APPLIED=loadedEnvelope?.applied||[];
+  LOCAL_SERVER_BASE=loadedEnvelope?snapshotServerBase(loadedEnvelope):(!PERSISTED_DIRTY&&SYNC_VERSION>0?localClone(DB):null);
   rememberLocalView();
   if(!snapCorrupt&&!stateCorrupt&&!delCorrupt&&hasLocalDrafts(userId))reconcileLocalSnapshot(userId);
   if(snapCorrupt||stateCorrupt||delCorrupt){
@@ -1273,6 +1351,14 @@ const personalWsId=()=>personalWs()?.id||'personal';
 const wsById=id=>DB.workspaces.find(w=>w.id===id)||personalWs();
 const projById=id=>DB.projects.find(p=>p.id===id);
 const taskById=id=>DB.tasks.find(t=>t.id===id);
+// Only resolve an unambiguous legacy client ID against already authorized tasks.
+function routeTaskById(id){
+  const exact=taskById(id);
+  if(exact)return exact;
+  if(typeof id!=='string'||!/^id[a-z0-9]{1,16}$/i.test(id))return undefined;
+  const matches=DB.tasks.filter(t=>t.id==='v5:task:'+t.ws+':'+encodeURIComponent(id));
+  return matches.length===1?matches[0]:undefined;
+}
 const blockById=id=>DB.blocks.find(b=>b.id===id);
 const teamById=(wsId,teamId)=>(wsById(wsId).teams||[]).find(t=>t.id===teamId)||null;
 const assigneeLabel=a=>a==='me'?'من':(a==='team'?'کل تیم':a);
@@ -3761,9 +3847,9 @@ function viewTaskDetail(){
     '</div><aside class="td-side">'+sideCard+'</aside></div>';
 }
 function openTaskDetail(id){
-  const t=taskById(id);if(!t)return;
+  const t=routeTaskById(id);if(!t)return;
   if(ui.view!=='task')ui.prevView=ui.view;
-  ui.view='task';ui.taskId=id;ui.detailId=id;
+  ui.view='task';ui.taskId=t.id;ui.detailId=t.id;
   ui.detailTab='reports';ui.closeWarnTaskId=null;ui.editingSubtaskId=null;
   ui.reportDraft='';ui.subtaskDraft='';ui.followUpDraft='';
   closeDialog();syncRouteFromView(false);render();window.scrollTo({top:0});
@@ -3905,6 +3991,12 @@ const VIEWS={today:viewToday,tasks:viewTasks,calendar:viewCalendar,habits:viewHa
   projects:viewProjects,workspaces:viewWorkspaceList,workspace:viewWorkspace,review:viewReview,settings:viewSettings,
   task:viewTaskDetail};
 function render(){
+  if(ui.view==='task'){
+    const task=routeTaskById(ui.taskId);
+    if(task&&task.id!==ui.taskId){
+      ui.taskId=task.id;ui.detailId=task.id;syncRouteFromView(true);
+    }
+  }
   syncClock();
   if(ui.filters.project){
     const fp=projById(ui.filters.project);
@@ -4044,9 +4136,14 @@ function applyRouteFromLocation(){
   }
   const tm=p.match(/^\/tasks\/([^/]+)$/);
   if(tm){
-    const id=decodeURIComponent(tm[1]);
-    if(taskById(id)){ui.view='task';ui.taskId=id;ui.detailId=id;return;}
-    ui.view='tasks';return;
+    let id;
+    try{id=decodeURIComponent(tm[1]);}catch(e){ui.view='tasks';return;}
+    // During cold boot the authorized state is not loaded yet. Retain the
+    // requested task route; render resolves it when state becomes available.
+    const task=routeTaskById(id);
+    ui.view='task';ui.taskId=task?.id||id;ui.detailId=ui.taskId;
+    if(task&&task.id!==id)syncRouteFromView(true);
+    return;
   }
   if(p==='/calendar'){
     ui.view='calendar';
@@ -4851,7 +4948,7 @@ function setSyncNotice(mode,title,msg,opts){
   if(msgEl)msgEl.textContent=msg||'';
   if(retryEl){
     retryEl.hidden=!o.showRetry;
-    retryEl.disabled=Boolean(o.retryBusy);
+    retryEl.disabled=Boolean(o.retryBusy||SYNC_RETRY_BUSY);
   }
   banner.hidden=!show;
 }
@@ -4914,6 +5011,9 @@ function setSync(t,isError){
 async function retrySaveOrSync(){
   if(SYNC_RETRY_BUSY)return;
   SYNC_RETRY_BUSY=true;
+  LOCAL_RECOVERY_TRIES=0;
+  const retryButton=document.getElementById('syncRetry');
+  if(retryButton)retryButton.disabled=true;
   try{
     if(CURRENT_USER?.id&&(LOCAL_SAVE_FAILED||LOCAL_CACHE_CORRUPT||LOCAL_DRAFTS.length||LOCAL_SAFE_SEQ<localChangeSeq)){
       const res=await persistLocalSnapshot(CURRENT_USER.id,{
@@ -4931,13 +5031,15 @@ async function retrySaveOrSync(){
         renderSyncNotice();
       }
     }
-    if(CSRF&&CURRENT_USER?.id&&hasUnsyncedLocal()){
+    if(navigator.onLine&&CSRF&&CURRENT_USER?.id&&hasUnsyncedLocal()){
       await syncNow(true);
     }else if(CSRF&&CURRENT_USER?.id&&LOCAL_CACHE_CORRUPT){
       await loadState();
     }
   }finally{
     SYNC_RETRY_BUSY=false;
+    const rb=document.getElementById('syncRetry');
+    if(rb)rb.disabled=false;
   }
 }
 /* Repeated failure with an unchanged payload must not retry in a loop:
@@ -5022,7 +5124,9 @@ async function syncNowLocked(force){
   let prepare=await snapshotLock(uid,()=>{
     if(!reconcileLocalSnapshot(uid))return {corrupt:true};
     if(!hasUnsyncedLocal(uid))return {idle:true};
-    if(PERSISTED_DIRTY||hasLocalDrafts(uid))writeLocalSnapshot(uid,{dirty:true,version:SYNC_VERSION});
+    if((PERSISTED_DIRTY||hasLocalDrafts(uid))&&!snapshotAlreadyMatches(uid,true,SYNC_VERSION)){
+      writeLocalSnapshot(uid,{dirty:true,version:SYNC_VERSION});
+    }
     return {ready:true};
   });
   if(epoch!==authEpoch||CURRENT_USER?.id!==uid)return;
@@ -5043,6 +5147,7 @@ async function syncNowLocked(force){
           // snapshot is corrupt. A verified server projection plus explicitly
           // recorded local mutations is safe; never upload the fallback seed.
           DB=ensureShape(data.state);
+          LOCAL_SERVER_BASE=localClone(DB);
           PENDING_DELETED=emptyDeleted();
           SYNC_VERSION=Number(data.version)||0;
           for(const d of drafts){
@@ -5071,30 +5176,54 @@ async function syncNowLocked(force){
     return;
   }
   if(!LOCAL_SAVE_FAILED&&!LOCAL_CACHE_CORRUPT)setSync('در حال همگام‌سازی…');
-  /* Conflict pre-check (no protocol change): if the server already has
-     a newer version than this device's base, warn BEFORE overwriting
-     instead of only reporting the loss afterwards. The sync still
-     proceeds — offline edits must land — and the server's stale
-     warning afterwards names what was overwritten. */
+  // Rebase only actual device edits on the latest server projection.
+  // The final POST also checks baseVersion transactionally, closing the
+  // GET -> POST race with another device or MCP writer.
   if(SYNC_VERSION>0){
     try{
       const chk=await api('/api/v5/state?since='+encodeURIComponent(SYNC_VERSION));
-      if(chk.status===200&&chk.data&&!chk.data.unchanged
-        &&Number(chk.data.version)>SYNC_VERSION
-        &&conflictWarnedVersion!==Number(chk.data.version)){
-        conflictWarnedVersion=Number(chk.data.version);
-        const msg='تغییر تازه‌تری روی سرور هست؛ تغییرات این دستگاه روی آن اعمال می‌شود و ممکن است بعضی موردها بازنویسی شوند.';
-        setSync(msg,true);
-        toast(msg);
+      if(epoch!==authEpoch||CURRENT_USER?.id!==uid)return;
+      if(chk.status===200&&chk.data?.state&&Number(chk.data.version)>SYNC_VERSION){
+        const rebase=await snapshotLock(uid,()=>{
+          if(!reconcileLocalSnapshot(uid))return {blocked:true};
+          if(Number(chk.data.version)<=SYNC_VERSION)return {ok:true};
+          if(!LOCAL_SERVER_BASE)return {legacy:true};
+          const remote=ensureShape(localClone(chk.data.state));
+          const patch=localDelta(LOCAL_SERVER_BASE,DB);
+          const conflicts=rebaseConflicts(LOCAL_SERVER_BASE,remote,patch);
+          if(conflicts)return {conflicts};
+          updateLocalRecord(DB,ensureShape(applyLocalDelta(remote,patch)));
+          for(const k of Object.keys(PENDING_DELETED)){
+            const gone=new Set(PENDING_DELETED[k]);
+            if(Array.isArray(DB[k]))DB[k]=DB[k].filter(x=>!gone.has(x.id));
+          }
+          LOCAL_SERVER_BASE=remote;
+          SYNC_VERSION=Number(chk.data.version);
+          const persisted=writeLocalSnapshot(uid,{dirty:true,version:SYNC_VERSION});
+          return {ok:persisted.atomicOk,blocked:!persisted.atomicOk};
+        });
+        if(epoch!==authEpoch||CURRENT_USER?.id!==uid)return;
+        if(rebase.legacy||rebase.conflicts){
+          const msg=rebase.legacy?'نسخهٔ محلی قدیمی است و مبنای ادغام ندارد؛ تغییرات محلی حفظ شد.':'تعارض همگام‌سازی: یک مورد هم روی سرور و هم روی دستگاه تغییر کرده است؛ تغییرات محلی حفظ شد.';
+          noteSyncFailure(msg);
+          // Do not send a conflicting full snapshot or falsely acknowledge it.
+          return;
+        }
+        if(!rebase.ok)return;
+        refreshLocalView();
       }
-    }catch(e){/* offline: the sync attempt itself reports it */}
+    }catch(e){/* offline: the guarded POST reports network failure */}
   }
   if(epoch!==authEpoch||CURRENT_USER?.id!==uid)return;
   const packet=await snapshotLock(uid,()=>{
     if(!reconcileLocalSnapshot(uid))return null;
     if(!hasUnsyncedLocal(uid))return null;
     // A save may have arrived while the version precheck was in flight.
-    writeLocalSnapshot(uid,{dirty:true,version:SYNC_VERSION});
+    // Never rewrite an identical already-dirty snapshot: redundant writes
+    // race with peer tabs whose localStorage commit may still be in flight.
+    if(!snapshotAlreadyMatches(uid,true,SYNC_VERSION)){
+      writeLocalSnapshot(uid,{dirty:true,version:SYNC_VERSION});
+    }
     return {seq:localChangeSeq,deleted:cloneDeleted(PENDING_DELETED),
       state:localClone(DB),raw:LOCAL_RAW,version:SYNC_VERSION};
   });
@@ -5110,7 +5239,7 @@ async function syncNowLocked(force){
     const {status,data}=await api('/api/v5/sync',{
       method:'POST',
       signal:controller?controller.signal:undefined,
-      body:JSON.stringify({baseVersion:packet.version,state:sentState,deleted:sentDeleted}),
+      body:JSON.stringify({baseVersion:packet.version,requireBaseVersion:packet.version>0,state:sentState,deleted:sentDeleted}),
     });
     if(sentEpoch!==authEpoch||CURRENT_USER?.id!==sentUserId)return;
     if(status===200){
@@ -5136,6 +5265,7 @@ async function syncNowLocked(force){
         subtractDeleted(sentDeleted);
         if(data.state){
           const server=ensureShape(data.state);
+          LOCAL_SERVER_BASE=localClone(server);
           updateLocalRecord(DB,newer?ensureShape(applyLocalDelta(server,tail)):server);
         }
         if(newer){
@@ -5160,6 +5290,9 @@ async function syncNowLocked(force){
         clearTimeout(syncTimer);
         syncTimer=setTimeout(syncNow,150);
       }
+    }else if(status===409&&data?.error==='sync_base_conflict'){
+      noteSyncFailure('نسخهٔ سرور تغییر کرد؛ تلاش برای ادغام دوباره.',sentSeq);
+      if(syncFailCount<2){clearTimeout(syncTimer);syncTimer=setTimeout(syncNow,250);}
     }else if(status===401){
       resetInMemorySession();
       setSync('نشست منقضی شده — دوباره وارد شوید',true);
@@ -5193,15 +5326,20 @@ window.addEventListener('storage',e=>{
   if(e.key.startsWith(draftPrefix(uid))&&!e.newValue)return; // compaction cleanup
   const epoch=authEpoch;
   snapshotLock(uid,()=>{
+    const before=localClone(DB);
     if(!reconcileLocalSnapshot(uid))return {ok:false};
-    // Only compact outstanding mutations; snapshot notifications themselves
-    // must not echo a new snapshot back to the originating tab.
-    if(hasLocalDrafts(uid)&&(PERSISTED_DIRTY||LOCAL_DRAFTS.length))writeLocalSnapshot(uid,{dirty:hasUnsyncedLocal(uid),version:SYNC_VERSION});
-    return {ok:true};
+    // Only compact outstanding mutations; never rewrite an already-persisted
+    // snapshot with zero unapplied drafts.
+    if(LOCAL_DRAFTS.length||unappliedLocalDrafts(uid)){
+      writeLocalSnapshot(uid,{dirty:hasUnsyncedLocal(uid),version:SYNC_VERSION});
+    }
+    return {ok:true,changed:!localEqual(before,DB)};
   }).then(res=>{
     if(epoch!==authEpoch)return;
     renderSyncNotice();
-    refreshLocalView();
+    // Snapshot metadata or a repeated journal notification alone must not
+    // replace the active navigation, focus or actionable task controls.
+    if(res.changed)refreshLocalView();
     if(res.ok&&hasUnsyncedLocal(uid)&&navigator.onLine&&CSRF&&!syncing)scheduleSync();
   });
 });
@@ -5519,7 +5657,14 @@ function landingParams(){
       gcal:q.get('gcal')||'',gcalReason:q.get('reason')||''};
   }catch(e){LANDING={invite:'',join:'',pair:'',view:'',tab:'',gcal:'',gcalReason:''};}
   // Clear token/code from the URL immediately, whatever the auth state.
-  try{history.replaceState(null,'',location.pathname);}catch(e){}
+  try{
+    const hash=location.hash;
+    // Keep only known non-secret navigation routes. Invite/pair tokens and
+    // unexpected query parameters must still be stripped before any auth flow.
+    const safeRoute=/^#\/(?:today|tasks(?:\/[a-zA-Z0-9_%:.-]+|\?tab=(?:mine|inbox|delegated))?|calendar(?:\?view=(?:day|week|month))?|habits|projects|spaces|workspaces|review|settings)?$/;
+    const route=!LANDING.invite&&!LANDING.join&&!LANDING.pair&&safeRoute.test(hash)?hash:'';
+    history.replaceState(null,'',location.pathname+route);
+  }catch(e){}
   return LANDING;
 }
 function clearLandingParams(){
@@ -6290,6 +6435,7 @@ document.addEventListener('click',async e=>{
 
 landingParams();
 applyLandingView();
+applyRouteFromLocation();
 render();
 loadState();
 if('serviceWorker' in navigator){
