@@ -166,6 +166,8 @@ try:
         page.click("#habitForm button[type=submit]")
         page.wait_for_timeout(1300)
         page.click("[data-action=delete-habit]")
+        page.wait_for_selector("#hd-delete-btn")
+        page.click("#hd-delete-btn")
         page.wait_for_timeout(1300)
         page.reload()
         page.wait_for_timeout(1000)

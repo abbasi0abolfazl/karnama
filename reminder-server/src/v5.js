@@ -99,6 +99,7 @@
 // (see migration 006 note about authenticateSession's LIMIT 1 join).
 import {createHash, randomUUID} from 'node:crypto';
 import {recordSyncVersion, syncVersionCreatedAt} from './auth.js';
+import {parseValidDate} from './team-contract.js';
 
 // Matches nginx client_max_body_size 4m (deploy/nginx.conf): whole-state
 // sync payloads for large accounts must not 413 at either layer.
@@ -977,6 +978,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       subtasks: detail.subtasks,
       reports: detail.reports,
       taskHistory: detail.taskHistory,
+      dailyNotes: visibleDailyNoteRows(user.id).map(dailyNoteProjection),
       blocks: blockRows.map(b => ({
         id: b.id,
         title: b.title,
@@ -3395,6 +3397,141 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
   }
 
   // ---- router ------------------------------------------------------------------
+  // ---- Interstitial Daily Capture (migration 020) --------------------------
+  const NOTE_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+  function dailyNoteProjection(row) {
+    return {
+      id: row.id,
+      noteDate: row.note_date,
+      entryTime: row.entry_time,
+      content: row.content,
+      workspaceId: row.workspace_id ?? null,
+      projectId: row.project_id ?? null,
+      isImportant: Boolean(row.is_important),
+      linkedTaskId: row.linked_task_id ?? null,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+  function visibleDailyNoteRows(userId, noteDate = null) {
+    if (noteDate) {
+      return all(
+        `SELECT * FROM daily_note_entries
+         WHERE user_id = ? AND note_date = ? AND deleted_at IS NULL
+         ORDER BY entry_time ASC, created_at ASC, id ASC`,
+        userId, noteDate,
+      );
+    }
+    return all(
+      `SELECT * FROM daily_note_entries
+       WHERE user_id = ? AND deleted_at IS NULL
+       ORDER BY note_date ASC, entry_time ASC, created_at ASC, id ASC`,
+      userId,
+    );
+  }
+  function resolveDailyNoteScope(user, workspaceIdRaw, projectIdRaw, linkedTaskIdRaw) {
+    let wsId = null;
+    if (workspaceIdRaw !== undefined && workspaceIdRaw !== null && workspaceIdRaw !== '') {
+      if (typeof workspaceIdRaw !== 'string' || workspaceIdRaw.length > 200) throw bad('invalid_workspace');
+      const ws = workspaceById(workspaceIdRaw);
+      if (!ws || !canAccess(ws, user.id)) throw forbidden('unauthorized_workspace');
+      wsId = ws.id;
+    }
+    let projId = null;
+    if (projectIdRaw !== undefined && projectIdRaw !== null && projectIdRaw !== '') {
+      if (typeof projectIdRaw !== 'string' || projectIdRaw.length > 200) throw bad('invalid_project');
+      const proj = get('SELECT * FROM projects WHERE id = ? AND deleted_at IS NULL', projectIdRaw);
+      const projWs = proj && workspaceById(proj.workspace_id);
+      if (!proj || !projWs || !canAccess(projWs, user.id)) throw forbidden('unauthorized_project');
+      if (wsId && proj.workspace_id !== wsId) throw bad('project_workspace_mismatch');
+      wsId = wsId || proj.workspace_id;
+      projId = proj.id;
+    }
+    let taskId = null;
+    if (linkedTaskIdRaw !== undefined && linkedTaskIdRaw !== null && linkedTaskIdRaw !== '') {
+      if (typeof linkedTaskIdRaw !== 'string' || linkedTaskIdRaw.length > 200) throw bad('invalid_task');
+      const tk = get('SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL', linkedTaskIdRaw);
+      const tkWs = tk && workspaceById(tk.workspace_id);
+      if (!tk || !tkWs || !canAccess(tkWs, user.id)) throw notFound('task_not_found');
+      taskId = tk.id;
+    }
+    return {wsId, projId, taskId};
+  }
+  function createDailyNote(user, body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_daily_note');
+    const noteDate = parseValidDate(body.noteDate ?? body.date).value;
+    if (!noteDate) throw bad('invalid_date');
+    const entryTime = typeof (body.entryTime ?? body.time) === 'string' ? String(body.entryTime ?? body.time).trim() : '';
+    if (!NOTE_TIME_RE.test(entryTime)) throw bad('invalid_time');
+    const content = typeof body.content === 'string' ? body.content.trim().slice(0, 2000) : '';
+    if (!content) throw bad('invalid_content');
+    const isImportant = body.isImportant === true || body.isImportant === 1 ? 1 : 0;
+    const {wsId, projId, taskId} = resolveDailyNoteScope(user, body.workspaceId, body.projectId, body.linkedTaskId);
+    const rawId = typeof body.id === 'string' && UUID_RE.test(body.id) ? body.id : null;
+    if (rawId) {
+      const existing = get('SELECT * FROM daily_note_entries WHERE id = ?', rawId);
+      if (existing) {
+        if (existing.user_id !== user.id) throw forbidden('unauthorized_daily_note');
+        return {entry: dailyNoteProjection(existing), version: syncVersion(user.id)};
+      }
+    }
+    const id = rawId || randomUUID();
+    const now = nowMs();
+    run(
+      `INSERT INTO daily_note_entries
+        (id, user_id, note_date, entry_time, content, workspace_id, project_id, is_important, linked_task_id, created_at, updated_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      id, user.id, noteDate, entryTime, content, wsId, projId, isImportant, taskId, now, now,
+    );
+    bumpVersions([user.id]);
+    const row = get('SELECT * FROM daily_note_entries WHERE id = ?', id);
+    return {entry: dailyNoteProjection(row), version: syncVersion(user.id)};
+  }
+  function patchDailyNote(user, noteId, body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('invalid_daily_note');
+    const cur = get('SELECT * FROM daily_note_entries WHERE id = ? AND user_id = ? AND deleted_at IS NULL', noteId, user.id);
+    if (!cur) throw notFound('daily_note_not_found');
+    let noteDate = cur.note_date;
+    if (has(body, 'noteDate') || has(body, 'date')) {
+      noteDate = parseValidDate(has(body, 'noteDate') ? body.noteDate : body.date).value;
+      if (!noteDate) throw bad('invalid_date');
+    }
+    let entryTime = cur.entry_time;
+    if (has(body, 'entryTime') || has(body, 'time')) {
+      const rawT = has(body, 'entryTime') ? body.entryTime : body.time;
+      entryTime = typeof rawT === 'string' ? rawT.trim() : '';
+      if (!NOTE_TIME_RE.test(entryTime)) throw bad('invalid_time');
+    }
+    let content = cur.content;
+    if (has(body, 'content')) {
+      content = typeof body.content === 'string' ? body.content.trim().slice(0, 2000) : '';
+      if (!content) throw bad('invalid_content');
+    }
+    const isImportant = has(body, 'isImportant') ? (body.isImportant ? 1 : 0) : cur.is_important;
+    const nextWsRaw = has(body, 'workspaceId') ? body.workspaceId : cur.workspace_id;
+    const nextProjRaw = has(body, 'projectId') ? body.projectId : (has(body, 'workspaceId') && body.workspaceId !== cur.workspace_id ? null : cur.project_id);
+    const nextTaskRaw = has(body, 'linkedTaskId') ? body.linkedTaskId : cur.linked_task_id;
+    const {wsId, projId, taskId} = resolveDailyNoteScope(user, nextWsRaw, nextProjRaw, nextTaskRaw);
+    const now = nowMs();
+    run(
+      `UPDATE daily_note_entries
+       SET note_date = ?, entry_time = ?, content = ?, workspace_id = ?, project_id = ?, is_important = ?, linked_task_id = ?, updated_at = ?
+       WHERE id = ? AND user_id = ?`,
+      noteDate, entryTime, content, wsId, projId, isImportant, taskId, now, noteId, user.id,
+    );
+    bumpVersions([user.id]);
+    const updated = get('SELECT * FROM daily_note_entries WHERE id = ?', noteId);
+    return {entry: dailyNoteProjection(updated), version: syncVersion(user.id)};
+  }
+  function deleteDailyNote(user, noteId) {
+    const cur = get('SELECT * FROM daily_note_entries WHERE id = ? AND user_id = ? AND deleted_at IS NULL', noteId, user.id);
+    if (!cur) throw notFound('daily_note_not_found');
+    const now = nowMs();
+    run('UPDATE daily_note_entries SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?', now, now, noteId, user.id);
+    bumpVersions([user.id]);
+    return {ok: true, id: noteId, version: syncVersion(user.id)};
+  }
+
   const handler = async (request, response, ctx = {}) => {
     const url = ctx.url ?? new URL(request.url, `http://${request.headers?.host || 'localhost'}`);
     const path = url.pathname;
@@ -3455,6 +3592,44 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         entry.cleanup = () => { clearInterval(heartbeat); set.delete(entry); };
         request.on('close', entry.cleanup);
         response.on('close', entry.cleanup);
+        return true;
+      }
+      if (rest.length === 1 && rest[0] === 'daily-notes') {
+        ensurePersonalIfNeeded(user.id);
+        if (method === 'GET') {
+          const dateParam = url.searchParams.get('date');
+          let rows;
+          if (dateParam !== null && dateParam !== '') {
+            const vd = parseValidDate(dateParam);
+            if (!vd.value) throw bad('invalid_date');
+            rows = visibleDailyNoteRows(user.id, vd.value);
+          } else {
+            rows = visibleDailyNoteRows(user.id);
+          }
+          reply(200, {entries: rows.map(dailyNoteProjection), version: syncVersion(user.id)});
+          return true;
+        }
+        if (method === 'POST') {
+          const body = await readJsonBody(request, ctx);
+          reply(201, createDailyNote(user, body));
+          return true;
+        }
+        reply(405, {error: 'method_not_allowed'});
+        return true;
+      }
+      if (rest.length === 2 && rest[0] === 'daily-notes') {
+        ensurePersonalIfNeeded(user.id);
+        const noteId = rest[1];
+        if (method === 'PATCH') {
+          const body = await readJsonBody(request, ctx);
+          reply(200, patchDailyNote(user, noteId, body));
+          return true;
+        }
+        if (method === 'DELETE') {
+          reply(200, deleteDailyNote(user, noteId));
+          return true;
+        }
+        reply(405, {error: 'method_not_allowed'});
         return true;
       }
       if (rest.length === 1 && rest[0] === 'state') {
@@ -3519,6 +3694,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
             subtasks: detail.subtasks,
             reports: detail.reports,
             taskHistory: detail.taskHistory,
+      dailyNotes: visibleDailyNoteRows(user.id).map(dailyNoteProjection),
             version: syncVersion(user.id),
           });
           return true;

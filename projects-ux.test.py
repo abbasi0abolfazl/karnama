@@ -1,22 +1,24 @@
-"""E2E browser test for Daily Voice Report (گزارش روزانه):
-- Desktop sidebar access & frozen mobile bottom nav (More sheet only on mobile)
-- Offline/local deterministic fallback parsing (when AI returns 503)
-- Mocked POST /ai/daily-report extraction
-- Append second entry without overwriting first
-- Edit item title/category/units, delete item, reload persistence
-- Per-account (uid-scoped) localStorage isolation
-- In-app reset confirmation (zero native dialogs)
-- 390px and 1440px overflow checks, zero console/page/HTTP/unhandled errors.
+"""E2E browser test for Projects Page Functional Upgrade (UP-01 .. UP-10):
+  UP-01 Search & workspace filter bar
+  UP-02 Project health indicators (in-progress, overdue, nearest deadline)
+  UP-03 Quick «+ کار» directly from project card (prefilled composer)
+  UP-04 Quick «تقویم» jump filtered to project
+  UP-05 Project summary dialog (tasks + daily logs + مشاهده در کارها)
+  UP-06 Pinned projects section
+  UP-07 Collapsible آرشیوشده‌ها collapsed by default
+  UP-08 Compact empty-workspace row
+  UP-09 In-app confirmation for archive & delete (zero native confirm dialogs)
+  UP-10 Zero horizontal overflow at 320px, 390px, 1440px, zero errors/dialogs.
 """
-import os, sys, json, time, tempfile, subprocess, urllib.request
+import os, sys, time, tempfile, subprocess, urllib.request
 from playwright.sync_api import sync_playwright
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-tmp = tempfile.mkdtemp(prefix="karnama-dr-")
+tmp = tempfile.mkdtemp(prefix="karnama-proj-ux-")
 DB_PATH = os.path.join(tmp, "k.sqlite")
-BOOT_SECRET = "daily-report-browser-secret-0123456789"
-API_PORT = 19794
-WEB_PORT = 19793
+BOOT_SECRET = "projects-ux-browser-secret-0123456789"
+API_PORT = 19786
+WEB_PORT = 19785
 CHROMIUM = os.getenv("KARNAMA_CHROMIUM") or os.getenv("CHROMIUM_PATH") or "/usr/bin/google-chrome"
 
 env = {
@@ -51,7 +53,7 @@ class H(http.server.SimpleHTTPRequestHandler):
             if k.lower() not in ('transfer-encoding', 'content-length', 'connection'): self.send_header(k, v)
         self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
     def do_GET(self):
-        if self.path.startswith(('/api/', '/workspace/', '/site/', '/auth/', '/calendar/', '/ai/', '/health', '/ready')): return self._proxy()
+        if self.path.startswith(('/api/', '/workspace/', '/site/', '/auth/', '/calendar/', '/health', '/ready')): return self._proxy()
         if self.path == '/': self.path = '/v5.html'
         return super().do_GET()
     do_POST = _proxy; do_PATCH = _proxy; do_DELETE = _proxy; do_PUT = _proxy
@@ -90,74 +92,81 @@ try:
         page.expose_function("recordUnhandledRejection", lambda msg: rejections.append(msg))
         page.add_init_script("window.addEventListener('unhandledrejection', e => window.recordUnhandledRejection(String(e.reason)));")
 
-        ai_mode = {"mode": "mock"}
-        def handle_dr(route):
-            if ai_mode["mode"] == "mock":
-                route.fulfill(status=200, content_type="application/json", body=json.dumps({
-                    "ok": True,
-                    "transcript": "دو ساعت کدنویسی API",
-                    "items": [{"title": "کدنویسی API", "category": "execution", "units": 8}],
-                }, ensure_ascii=False))
-            else:
-                route.fulfill(status=503, content_type="application/json", body=json.dumps({"ok": False, "error": "ai_not_configured"}))
-        page.route("**/ai/daily-report", handle_dr)
-
         page.goto(f"http://127.0.0.1:{WEB_PORT}/", wait_until="domcontentloaded")
         boot = page.evaluate("""async (secret) => {
-            const r = await fetch('/workspace/bootstrap', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({displayName: 'کاربر گزارش', bootstrapSecret: secret})});
+            const r = await fetch('/workspace/bootstrap', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({displayName: 'مالک پروژه', bootstrapSecret: secret})});
             return r.status;
         }""", BOOT_SECRET)
         check("bootstrap owner", boot in (200, 201), f"status={boot}")
         page.reload(wait_until="networkidle")
-        page.wait_for_selector('#sideNav [data-nav="report"]')
 
-        # 1. Open Daily Report via desktop sidebar
-        page.click('#sideNav [data-nav="report"]')
-        page.wait_for_selector("#dr-input")
-        check("daily report view opened", "گزارش روزانه" in page.inner_text("h1"))
+        # Open Projects (initially empty workspace)
+        page.click('#sideNav [data-nav="projects"]')
+        page.wait_for_selector("#proj-search")
 
-        # 2. Local deterministic fallback parsing (offline button)
-        page.fill("#dr-input", "یک ساعت و نیم جلسه بودجه، 30 دقیقه پیگیری مشتری")
-        page.click("#dr-local-btn")
+        # UP-08: Compact empty-workspace row
+        check("UP-08 empty workspace renders compact row", page.locator(".proj-empty-row").count() == 1)
+
+        # Create a project
+        page.click('[data-action="new-project"]')
+        page.fill("#pf-name", "پروژه آلفا")
+        page.click('#dialogBox form button[type="submit"]')
+        page.wait_for_selector("#dialogWrap.open", state="detached")
+        page.wait_for_selector(".proj-card")
+
+        # UP-01: Search & workspace filter chips
+        check("UP-01 workspace filter chips present", page.locator('[data-action="proj-ws-filter"]').count() >= 2)
+        page.fill("#proj-search", "غیرموجود")
+        page.wait_for_timeout(150)
+        check("UP-01 search hides non-matching project", page.locator(".proj-card").count() == 0)
+        page.fill("#proj-search", "")
+        page.wait_for_timeout(150)
+
+        # UP-06: Pin project
+        page.locator('[data-action="proj-pin"]').first.click()
+        page.wait_for_timeout(100)
+        check("UP-06 pinned projects section appears", "پروژه‌های پین‌شده" in page.inner_text("#main"))
+
+        # UP-03: Quick + کار opens prefilled composer
+        page.locator('[data-action="proj-add-task"]').first.click()
+        page.wait_for_selector("#tf-title")
+        page.fill("#tf-title", "کار پروژه آلفا")
+        page.click('#taskForm button[type="submit"]')
+        page.wait_for_selector("#dialogWrap.open", state="detached")
+        page.wait_for_timeout(150)
+
+        # UP-05: Project summary dialog
+        page.locator('[data-action="proj-summary"]').first.click()
+        page.wait_for_selector('[data-action="proj-go-tasks"]')
+        check("UP-05 summary dialog shows task", "کار پروژه آلفا" in page.inner_text("#dialogBox"))
+        page.click('[data-action="close-dialog"]')
+
+        # UP-04: Quick تقویم jump
+        page.locator('[data-action="proj-open-cal"]').first.click()
+        page.wait_for_selector(".cal-bar")
+        check("UP-04 calendar opens for project", "تقویم یکپارچه" in page.inner_text("h1"))
+        page.click('#sideNav [data-nav="projects"]')
+        page.wait_for_selector(".proj-card")
+
+        # UP-09 + UP-07: In-app archive confirmation + collapsed archived section
+        page.locator('[data-action="archive-project"]').first.click()
+        page.wait_for_selector("#proj-arch-confirm")
+        check("UP-09 archive uses in-app dialog", "آرشیو پروژه" in page.inner_text("#dialogBox"))
+        page.click("#proj-arch-confirm")
         page.wait_for_timeout(200)
-        check("local parser adds 2 items", page.locator(".dr-item").count() == 2)
 
-        # 3. Append second entry via mocked /ai/daily-report (does NOT overwrite first 2)
-        page.fill("#dr-input", "دو ساعت کدنویسی API")
-        page.click("#dr-analyze-btn")
-        page.wait_for_timeout(300)
-        check("append preserves previous items", page.locator(".dr-item").count() == 3)
+        arch_btn = page.locator('[data-action="proj-arch-toggle"]')
+        check("UP-07 archived section collapsed by default", arch_btn.get_attribute("aria-expanded") == "false")
+        arch_btn.click()
+        page.wait_for_timeout(100)
+        check("UP-07 archived section expands on click", page.locator('[data-action="proj-arch-toggle"]').get_attribute("aria-expanded") == "true")
 
-        # 4. Edit item units and delete last item
-        page.locator(".dr-units").first.fill("4")
-        page.locator(".dr-units").first.dispatch_event("change")
-        page.wait_for_timeout(150)
-        page.locator("[data-dr-del]").last.click()
-        page.wait_for_timeout(150)
-        check("delete leaves 2 items", page.locator(".dr-item").count() == 2)
-
-        # 5. Reload persistence + uid-scoped storage key
-        page.reload(wait_until="networkidle")
-        page.click('#sideNav [data-nav="report"]')
-        page.wait_for_selector(".dr-item")
-        check("persists after reload", page.locator(".dr-item").count() == 2)
-        keys = page.evaluate("() => Object.keys(localStorage).filter(k => k.startsWith('karnama.daily-report.v1:'))")
-        check("uid-scoped storage key used", len(keys) == 1 and not keys[0].endswith(":local"), str(keys))
-
-        # 6. Desktop 1440px & mobile 390px overflow + frozen bottom nav check
-        check("no horizontal overflow at 1440px", page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1"))
-        page.set_viewport_size({"width": 390, "height": 844})
-        page.wait_for_timeout(200)
-        check("no horizontal overflow at 390px", page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1"))
-        check("mobile bottom nav has no report slot", page.locator('#bottomNav [data-nav="report"]').count() == 0)
-
-        # 7. In-app reset confirmation (no native confirm)
-        page.set_viewport_size({"width": 1440, "height": 900})
-        page.click("#dr-reset-btn")
-        page.wait_for_selector("#dr-reset-confirm")
-        page.click("#dr-reset-confirm")
-        page.wait_for_timeout(150)
-        check("in-app reset clears items", page.locator(".dr-item").count() == 0)
+        # UP-10: Responsive zero overflow at 320px, 390px, 1440px
+        for w in [320, 390, 1440]:
+            page.set_viewport_size({"width": w, "height": 844})
+            page.wait_for_timeout(120)
+            ov = page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth + 1")
+            check(f"UP-10 no horizontal overflow at {w}px", not ov)
 
         check("zero console/page errors", len(errors) == 0, str(errors))
         check("zero HTTP >=400 errors", len(http_errs) == 0, str(http_errs))

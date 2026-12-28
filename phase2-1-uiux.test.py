@@ -217,7 +217,7 @@ def main():
             for dest in ['habits','workspaces','projects','review','settings']:
                 more_btn.click()
                 assert more_btn.get_attribute('aria-expanded')=='true'
-                assert page.locator('#dialogBox [data-action=voice-new]').is_visible()
+                assert page.locator('#dialogBox [data-action=voice-new]').count()==0
                 page.locator('#dialogBox [data-action=go][data-view='+dest+']').click()
                 page.locator('#dialogWrap').wait_for(state='hidden')
                 assert more_btn.get_attribute('aria-current')=='page'
