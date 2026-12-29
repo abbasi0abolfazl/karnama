@@ -432,7 +432,7 @@ function resolveTaskFormDates(o){
    offOf(null)<=0 check swept them in); future-dated are upcoming. */
 function reviewUnfinished(tasks,todayIso){
   return (tasks||[])
-    .filter(t=>!t.done&&!t.inbox&&t.assignee==='me'
+    .filter(t=>!t.done&&taskStatusOf(t)!=='canceled'&&!t.inbox&&t.assignee==='me'
       &&(t.due||t.planned)&&(t.due||t.planned)<=todayIso)
     .sort((a,b)=>String(a.due||a.planned).localeCompare(String(b.due||b.planned))
       ||String(a.title).localeCompare(String(b.title),'fa'));
@@ -443,7 +443,7 @@ function reviewUnfinished(tasks,todayIso){
 function overdueTasks(tasks,todayIso){
   const earliest=t=>[t.due,t.planned].filter(Boolean).sort()[0]||'9999-12-31';
   return (tasks||[])
-    .filter(t=>!t.done&&!t.inbox&&t.assignee==='me'
+    .filter(t=>!t.done&&taskStatusOf(t)!=='canceled'&&!t.inbox&&t.assignee==='me'
       &&t.due!==todayIso&&t.planned!==todayIso
       &&((t.due&&t.due<todayIso)||(t.planned&&t.planned<todayIso)))
     .sort((a,b)=>earliest(a).localeCompare(earliest(b))
@@ -502,12 +502,14 @@ function habitWeeklyProgress(h,todayIso){
 }
 /* Task detail: status is open|in_progress|done (باز/در حال انجام/بسته);
    `done` is its boolean twin. Legacy rows without status derive it. */
-const TASK_STATUS_FA={open:'باز',in_progress:'در حال انجام',done:'بسته'};
+const TASK_STATUS_FA={open:'باز',in_progress:'در حال انجام',done:'بسته',canceled:'لغو‌شده'};
 function taskStatusOf(t){
   if(!t)return 'open';
-  if(t.status==='open'||t.status==='in_progress'||t.status==='done')return t.status;
+  if(t.status==='open'||t.status==='in_progress'||t.status==='done'||t.status==='canceled')return t.status;
   return t.done?'done':'open';
 }
+function isTaskCanceled(t){return taskStatusOf(t)==='canceled';}
+function isTaskClosed(t){const s=taskStatusOf(t);return s==='done'||s==='canceled';}
 function subtasksOf(subtasks,taskId){
   return (subtasks||[]).filter(s=>s&&s.taskId===taskId)
     .sort((a,b)=>((a.sortOrder??0)-(b.sortOrder??0))
@@ -1269,13 +1271,21 @@ function setTaskDone(t,done){
   t.done=!!done;
   t.status=done?'done':'open';
 }
-function setTaskStatus(t,status){
+function setTaskStatus(t,status,reason){
   t.status=TASK_STATUS_FA[status]?status:'open';
   t.done=t.status==='done';
+  if(t.status==='canceled'){
+    t.canceledAt=t.canceledAt||Date.now();
+    if(reason!==undefined)t.cancelReason=String(reason||'').trim().slice(0,300)||null;
+  }else{
+    t.cancelReason=null;
+    t.canceledAt=null;
+  }
 }
 function syncTaskTwins(t){
   t.status=taskStatusOf(t);
   t.done=t.status==='done';
+  if(t.status!=='canceled'){t.cancelReason=null;t.canceledAt=null;}
   t.workspaceId=t.ws;
   t.projectId=t.project||null;
   t.dueDate=t.due||null;
@@ -1463,7 +1473,7 @@ function isTodayEligible(t){
 }
 function taskIntervalOn(t,date,opts){
   const includeDone=Boolean(opts&&opts.includeDone);
-  if(!t||(!includeDone&&t.done)||!Number.isInteger(t.plannedStartMin))return null;
+  if(!t||(!includeDone&&isTaskClosed(t))||!Number.isInteger(t.plannedStartMin))return null;
   const start=t.plannedStartMin;
   if(!Number.isInteger(t.plannedEndMin))return null;
   const isSameDay=!t.plannedEnd||t.plannedEnd===t.planned;
@@ -1479,7 +1489,7 @@ function taskIntervalOn(t,date,opts){
 function scheduledTasksOn(date,opts){
   const includeDone=Boolean(opts&&opts.includeDone);
   return DB.tasks
-    .filter(t=>!t.inbox&&(includeDone||!t.done)&&ui.calVisible[t.ws]!==false&&Number.isInteger(t.plannedStartMin)
+    .filter(t=>!t.inbox&&(includeDone||!isTaskClosed(t))&&ui.calVisible[t.ws]!==false&&Number.isInteger(t.plannedStartMin)
       &&(t.planned===date||(t.planned&&t.plannedEnd&&t.planned<=date&&t.plannedEnd>=date)))
     .sort((a,b)=>a.plannedStartMin-b.plannedStartMin);
 }
@@ -1602,9 +1612,10 @@ function taskRow(t,opts){
   const metaHtml=taskMeta(t,opts);
   const metaId='tm-'+esc(t.id);
   const metaWrap=metaHtml?metaHtml.replace('<div class="task-meta">','<div class="task-meta" id="'+metaId+'">'):'';
-  return '<div class="task-row'+(t.done?' is-done':'')+'">'+checkBtn(t)+
-    '<button type="button" class="task-main" data-action="open-task" data-id="'+esc(t.id)+'" aria-label="جزئیات کار «'+esc(t.title)+'»"'+(metaHtml?' aria-describedby="'+metaId+'"':'')+'>'+
-    '<span class="task-title">'+esc(t.title)+'</span>'+metaWrap+repSnippet+'</button>'+
+  const canceled=isTaskCanceled(t);
+  return '<div class="task-row'+(t.done?' is-done':'')+(canceled?' is-canceled':'')+'">'+checkBtn(t)+
+    '<button type="button" class="task-main" data-action="open-task" data-id="'+esc(t.id)+'" aria-label="جزئیات کار «'+esc(t.title)+'»'+(canceled?' (لغو‌شده)':'')+'"'+(metaHtml?' aria-describedby="'+metaId+'"':'')+'>'+
+    '<span class="task-title">'+(canceled?'<span class="cancel-badge" aria-hidden="true">× لغو‌شده</span> ':'')+esc(t.title)+'</span>'+metaWrap+repSnippet+'</button>'+
     '<span class="row-actions">'+soonerBtn(t)+(canToggleTaskUI(t)?'<button type="button" data-action="edit-task" data-id="'+esc(t.id)+'" aria-label="ویرایش «'+esc(t.title)+'»" title="ویرایش">'+ic('edit','sm')+'</button>':'')+
     (isTaskCreatorOrOwner(t)?'<button type="button" data-action="delete-task" data-id="'+esc(t.id)+'" aria-label="حذف «'+esc(t.title)+'»" title="حذف">'+ic('trash','sm')+'</button>':'')+'</span></div>';
 }
@@ -1663,9 +1674,10 @@ function calTaskChip(t,date){
     ?timeLabel(t.plannedStartMin)+(Number.isInteger(t.plannedEndMin)?'–'+timeLabel(t.plannedEndMin):''):'';
   const timeAria=timeText?' · '+timeText:'';
   const timeSpan=timeText?'<span class="cal-time" dir="ltr">'+timeText+'</span>':'';
-  return '<button type="button" class="cal-task'+(t.done?' done':'')+(hasConf?' conf':'')+'" data-action="open-task" data-id="'+esc(t.id)+'" title="'+esc(t.title)+(timeAria)+'" aria-label="کار «'+esc(t.title)+'»، '+kind+timeAria+(t.done?'، انجام‌شده':'')+(hasConf?'، دارای تداخل':'')+'">'+
+  const canceled=isTaskCanceled(t);
+  return '<button type="button" class="cal-task'+(t.done?' done':'')+(canceled?' canceled':'')+(hasConf?' conf':'')+'" data-action="open-task" data-id="'+esc(t.id)+'" title="'+esc(t.title)+(timeAria)+'" aria-label="کار «'+esc(t.title)+'»، '+kind+timeAria+(t.done?'، انجام‌شده':'')+(canceled?'، لغو‌شده':'')+(hasConf?'، دارای تداخل':'')+'">'+
     '<span class="dot" style="background:'+safeColor(wsById(t.ws).color)+'"></span>'+
-    '<span class="ct">'+(t.done?ic('check','sm'):'')+esc(t.title)+(hasConf?' <span class="conflict-tag">'+ic('alert','sm')+'تداخل</span>':'')+'</span>'+
+    '<span class="ct">'+(t.done?ic('check','sm'):canceled?'× ':'')+esc(t.title)+(canceled?' <span class="cancel-badge">لغو</span>':'')+(hasConf?' <span class="conflict-tag">'+ic('alert','sm')+'تداخل</span>':'')+'</span>'+
     '<span class="cm">'+timeSpan+'<span>'+kind+'</span></span></button>';
 }
 function calProjectMatch(t){return !ui.calProject||t.project===ui.calProject;}
@@ -1680,7 +1692,7 @@ function calScheduledMinutesOn(date,includeDone){
 }
 function calFindEarliestFreeSlot(date,taskId,durationMin){
   const dur=Math.max(15,Math.min(480,durationMin||60));
-  const others=scheduledTasksOn(date).filter(t=>t.id!==taskId&&!t.done)
+  const others=scheduledTasksOn(date).filter(t=>t.id!==taskId&&!isTaskClosed(t))
     .map(t=>taskIntervalOn(t,date)).filter(iv=>iv&&iv.end>iv.start)
     .sort((a,b)=>a.start-b.start);
   let cursor=8*60;
@@ -1919,7 +1931,7 @@ function todayToggleCollapse(sec){
   try{localStorage.setItem(todayCollapseKey(),JSON.stringify(m));}catch{}
 }
 function openTodaySlotPicker(date,start,end){
-  const unsched=DB.tasks.filter(t=>isTodayEligible(t)&&!t.done&&taskCoversDate(t,date)&&!Number.isInteger(t.plannedStartMin)&&(!ui.todayWs||t.ws===ui.todayWs));
+  const unsched=DB.tasks.filter(t=>isTodayEligible(t)&&!isTaskClosed(t)&&taskCoversDate(t,date)&&!Number.isInteger(t.plannedStartMin)&&(!ui.todayWs||t.ws===ui.todayWs));
   if(!unsched.length){
     openTaskForm(null,ui.todayWs||null,{planned:date,plannedStartMin:start,plannedEndMin:end});
     return;
@@ -1939,9 +1951,9 @@ function openTodaySlotPicker(date,start,end){
 function openEndOfDayWrapup(){
   const today=dstr(0);
   const wsFilter=t=>!ui.todayWs||t.ws===ui.todayWs;
-  const todays=DB.tasks.filter(t=>isTodayEligible(t)&&taskCoversDate(t,today)&&wsFilter(t));
+  const todays=DB.tasks.filter(t=>isTodayEligible(t)&&taskCoversDate(t,today)&&!isTaskCanceled(t)&&wsFilter(t));
   const doneCount=todays.filter(t=>t.done).length;
-  const openTasks=todays.filter(t=>!t.done);
+  const openTasks=todays.filter(t=>!isTaskClosed(t));
   const dueHabits=DB.habits.filter(h=>!h.archived&&habitDueOn(h,today));
   const doneHabits=dueHabits.filter(h=>Number(h.value)>=Math.max(1,Number(h.target)||1)).length;
   const logCount=(typeof dnLoadCache==='function'?dnLoadCache():[]).filter(e=>e&&e.noteDate===today).length;
@@ -1970,7 +1982,8 @@ function todayQuickTaskTools(t,isOverdue,today,focusIds){
   const odTools=isOverdue
     ?'<button type="button" class="btn ghost sm" data-action="od-move" data-id="'+esc(t.id)+'" data-date="'+today+'">امروز</button>'+
      '<button type="button" class="btn ghost sm" data-action="od-move" data-id="'+esc(t.id)+'" data-date="'+dstr(1)+'">فردا</button>'+
-     '<button type="button" class="btn ghost sm" data-action="od-pick-date" data-id="'+esc(t.id)+'">تغییر تاریخ</button>'
+     '<button type="button" class="btn ghost sm" data-action="od-pick-date" data-id="'+esc(t.id)+'">تغییر تاریخ</button>'+
+     '<button type="button" class="btn ghost sm" data-action="cancel-task-dialog" data-id="'+esc(t.id)+'">لغو</button>'
     :'';
   const odPicker=(isOverdue&&ui.todayOdPickId===t.id)
     ?'<div class="dn-row-tools" style="padding:6px 0"><div style="min-width:150px">'+kDatePicker('od-date-'+esc(t.id),today,'',{label:'تاریخ جدید'})+'</div>'+
@@ -2038,10 +2051,10 @@ function viewToday(){
     '<div class="card" style="padding:8px 14px">'+inProgressFiltered.map(t=>taskRow(t,{hidePlannedToday:true})+todayQuickTaskTools(t,false,today,focusIds)).join('')+'</div></section>':'';
   const todays=DB.tasks.filter(t=>isTodayEligible(t)&&taskCoversDate(t,today));
   const todaysFiltered=todays.filter(wsMatch);
-  const open=todaysFiltered.filter(t=>!t.done&&!inProgressIds.has(t.id)),done=todaysFiltered.filter(t=>t.done);
+  const open=todaysFiltered.filter(t=>!isTaskClosed(t)&&!inProgressIds.has(t.id)),done=todaysFiltered.filter(t=>t.done);
   const overdue=overdueTasks(DB.tasks,today).filter(t=>!inProgressIds.has(t.id)&&wsMatch(t));
   // UT-01: Top 3 Daily Focus card
-  const focusTasks=focusIds.map(fid=>DB.tasks.find(t=>t.id===fid&&!t.done&&wsMatch(t))).filter(Boolean);
+  const focusTasks=focusIds.map(fid=>DB.tasks.find(t=>t.id===fid&&!isTaskClosed(t)&&wsMatch(t))).filter(Boolean);
   const focusHTML=focusTasks.length
     ?'<section class="today-focus-card" aria-label="تمرکز اصلی امروز"><div class="sec-head" style="margin-bottom:4px"><h2 class="sec">★ تمرکز اصلی امروز <span class="tag">'+faNum(focusTasks.length)+'/۳</span></h2></div>'+
       focusTasks.map(t=>'<div class="today-focus-item"><button type="button" class="review-title" data-action="open-task" data-id="'+esc(t.id)+'">'+esc(t.title)+'</button>'+
@@ -2074,7 +2087,7 @@ function viewToday(){
       '<button type="button" class="review-title" style="font-size:16px" data-action="open-task" data-id="'+esc(t.id)+'">'+esc(t.title)+'</button>'+(t.notes?'<div class="small muted">'+esc(t.notes)+'</div>':'')+
       '<div class="triage-actions"><button type="button" class="btn primary sm" data-action="accept-task" data-id="'+esc(t.id)+'">'+ic('check','sm')+'پذیرش و افزودن به کارهای من</button>'+
       '<button type="button" class="btn ghost sm" data-action="return-task" data-id="'+esc(t.id)+'">بازگرداندن برای شفاف‌سازی</button></div></div>').join('')+'</section>':'';
-  const timedDoneToday=scheduledTasksOn(today,{includeDone:true}).filter(wsMatch).some(t=>t.done);
+  const timedDoneToday=scheduledTasksOn(today,{includeDone:true}).filter(wsMatch).some(t=>isTaskClosed(t));
   const doneToggleToday=timedDoneToday?'<button type="button" class="ws-toggle" data-action="cal-toggle-done" aria-pressed="'+(ui.calShowDone!==false)+'" style="min-height:32px;padding:3px 10px;font-size:12px">انجام‌شده‌ها</button>':'';
   return '<div class="page-head"><div><h1>'+fullLabel(BASE)+'</h1><div class="sub">'+faNum(open.length)+' کار باز برای امروز'+(inProgress.length?' · '+faNum(inProgress.length)+' در حال انجام':'')+(overdue.length?' · '+faNum(overdue.length)+' عقب‌افتاده':'')+'</div></div>'+
     '<button type="button" class="btn ghost sm" data-action="today-wrapup" style="min-height:44px">جمع‌بندی پایان روز</button></div>'+
@@ -2115,10 +2128,11 @@ function filteredTasks(){
     if(qNorm&&!normSearchFa(t.title+' '+(t.notes||'')).includes(qNorm))return false;
     if(f.ws&&t.ws!==f.ws)return false;
     if(f.project&&t.project!==f.project)return false;
-    if(f.status==='unfinished'&&t.done)return false;
+    if(f.status==='unfinished'&&isTaskClosed(t))return false;
     if(f.status==='open'&&taskStatusOf(t)!=='open')return false;
     if(f.status==='in_progress'&&taskStatusOf(t)!=='in_progress')return false;
     if(f.status==='done'&&!t.done)return false;
+    if(f.status==='canceled'&&!isTaskCanceled(t))return false;
     if(f.date==='today'&&!(t.due===dstr(0)||t.planned===dstr(0)))return false;
     if(f.date==='week'){
       const pOff=t.planned?offOf(t.planned):null;
@@ -2126,7 +2140,7 @@ function filteredTasks(){
       const inWin=x=>x!==null&&x>=0&&x<=6;
       if(!inWin(pOff)&&!inWin(dOff))return false;
     }
-    if(f.date==='overdue'&&!(t.due&&offOf(t.due)<0&&!t.done))return false;
+    if(f.date==='overdue'&&!(t.due&&offOf(t.due)<0&&!isTaskClosed(t)))return false;
     if(f.date==='none'&&(t.due||t.planned))return false;
     if(ui.timeFilter==='timeless'&&!isTimelessTask(t))return false;
     if(ui.timeFilter==='deadline'&&!isDeadlineOnlyTask(t))return false;
@@ -2135,19 +2149,20 @@ function filteredTasks(){
     if(ui.timeFilter==='has_due'&&!t.due)return false;
     if(f.reminder==='yes'&&!(t.reminder||t.reminderAt))return false;
     if(f.reminder==='no'&&(t.reminder||t.reminderAt))return false;
-    if(ui.tasksPreset==='overdue'&&!(t.due&&offOf(t.due)<0&&!t.done))return false;
-    if(ui.tasksPreset==='sooner'&&!t.sooner)return false;
-    if(ui.tasksPreset==='noproject'&&t.project)return false;
+    if(ui.tasksPreset==='overdue'&&!(t.due&&offOf(t.due)<0&&!isTaskClosed(t)))return false;
+    if(ui.tasksPreset==='sooner'&&(!t.sooner||(f.status!=='canceled'&&isTaskCanceled(t))))return false;
+    if(ui.tasksPreset==='noproject'&&(t.project||(f.status!=='canceled'&&isTaskCanceled(t))))return false;
     return true;
   });
   const key=t=>t.due||t.planned||'9999';
+  const closedRank=t=>t.done?1:isTaskCanceled(t)?2:0;
   if(ui.timeFilter==='timeless'&&f.sort==='due'){
-    // «بدون زمان»: flagged first, then oldest first (done sink last).
-    list.sort((a,b)=>(a.done-b.done)||(!!b.sooner-!!a.sooner)||byCreatedAsc(a,b));
+    // «بدون زمان»: flagged first, then oldest first (closed sink last).
+    list.sort((a,b)=>(closedRank(a)-closedRank(b))||(!!b.sooner-!!a.sooner)||byCreatedAsc(a,b));
   }
-  else if(f.sort==='due')list.sort((a,b)=>(a.done-b.done)||key(a).localeCompare(key(b)));
-  if(f.sort==='title')list.sort((a,b)=>(a.done-b.done)||a.title.localeCompare(b.title,'fa'));
-  if(f.sort==='ws')list.sort((a,b)=>(a.done-b.done)||wsById(a.ws).name.localeCompare(wsById(b.ws).name,'fa'));
+  else if(f.sort==='due')list.sort((a,b)=>(closedRank(a)-closedRank(b))||key(a).localeCompare(key(b)));
+  if(f.sort==='title')list.sort((a,b)=>(closedRank(a)-closedRank(b))||a.title.localeCompare(b.title,'fa'));
+  if(f.sort==='ws')list.sort((a,b)=>(closedRank(a)-closedRank(b))||wsById(a.ws).name.localeCompare(wsById(b.ws).name,'fa'));
   return list;
 }
 function activeFilterChips(){
@@ -2155,7 +2170,7 @@ function activeFilterChips(){
   const add=(k,label)=>chips.push('<span class="fchip">'+esc(label)+'<button type="button" data-action="clear-filter" data-k="'+k+'" aria-label="حذف فیلتر '+esc(label)+'">'+ic('x','sm')+'</button></span>');
   if(f.ws)add('ws','فضا: '+wsById(f.ws).name);
   if(f.project&&projById(f.project))add('project','پروژه: '+projById(f.project).name);
-  if(f.status)add('status',{unfinished:'ناتمام (باز و در حال انجام)',open:'فقط باز',in_progress:'در حال انجام',done:'فقط بسته'}[f.status]||f.status);
+  if(f.status)add('status',{unfinished:'ناتمام (باز و در حال انجام)',open:'فقط باز',in_progress:'در حال انجام',done:'فقط بسته',canceled:'لغو‌شده'}[f.status]||f.status);
   if(f.date)add('date',{today:'امروز',week:'هفت روز آینده',overdue:'گذشته از مهلت',none:'بدون تاریخ'}[f.date]);
   if(f.reminder)add('reminder',f.reminder==='yes'?'دارای یادآور':'بدون یادآور');
   if(f.sort!=='due')add('sort','مرتب‌سازی: '+(f.sort==='title'?'عنوان':'فضای کاری'));
@@ -2269,8 +2284,8 @@ function tasksBulkBarHTML(){
 }
 function viewTasks(){
   const inbox=inboxTasks().length;
-  const delegated=DB.tasks.filter(t=>t.delegated&&!t.done).length;
-  const mine=DB.tasks.filter(t=>t.assignee==='me'&&!t.inbox&&!t.done).length;
+  const delegated=DB.tasks.filter(t=>t.delegated&&!isTaskClosed(t)).length;
+  const mine=DB.tasks.filter(t=>t.assignee==='me'&&!t.inbox&&!isTaskClosed(t)).length;
   const list=filteredTasks();
   const activeCount=Object.entries(ui.filters).filter(([k,v])=>v&&!(k==='sort'&&v==='due')).length;
   const group=tasksGetGroup();
@@ -2335,7 +2350,7 @@ function viewTasks(){
       '<button type="button" class="btn ghost sm" data-action="return-task" data-id="'+esc(t.id)+'">بازگرداندن برای شفاف‌سازی</button></div></div>').join('')+'</div>';
   }else{
     const rowOpts={showAssignee:ui.taskTab==='delegated',age:ui.timeFilter==='timeless',countdown:ui.timeFilter==='deadline'};
-    const open=list.filter(t=>!t.done),done=list.filter(t=>t.done);
+    const open=list.filter(t=>!isTaskClosed(t)),done=list.filter(t=>t.done),canceled=list.filter(t=>isTaskCanceled(t));
     let openHTML='';
     if(ui.taskTab==='delegated'){
       // UK-09: Delegated tab status grouping
@@ -2370,7 +2385,12 @@ function viewTasks(){
       ?'<button type="button" class="today-collapse-btn" style="padding:8px 12px" data-action="tasks-done-toggle" aria-expanded="'+String(doneOpen)+'"><span>انجام‌شده ('+faNum(done.length)+')</span><span>'+(doneOpen?'−':'+')+'</span></button>'+
        (doneOpen?done.map(t=>tasksRowExtraHTML(t,rowOpts)).join(''):'')
       :'';
-    body='<div class="list-card">'+openHTML+doneHTML+'</div>';
+    const canceledOpen=ui.filters.status==='canceled'||Boolean(ui.tasksCanceledExpanded);
+    const canceledHTML=canceled.length
+      ?'<button type="button" class="today-collapse-btn" style="padding:8px 12px" data-action="tasks-canceled-toggle" aria-expanded="'+String(canceledOpen)+'"><span>لغو‌شده ('+faNum(canceled.length)+')</span><span>'+(canceledOpen?'−':'+')+'</span></button>'+
+       (canceledOpen?canceled.map(t=>tasksRowExtraHTML(t,rowOpts)).join(''):'')
+      :'';
+    body='<div class="list-card">'+openHTML+doneHTML+canceledHTML+'</div>';
   }
   return '<div class="page-head"><div><h1>کارها</h1></div></div>'+
     '<div class="toolbar" role="group" aria-label="نمای اصلی کارها">'+
@@ -2447,7 +2467,7 @@ window.__karnamaJalaliMonth=jalaliMonthInfo;
 
 function monthGanttHTML(mi,showDone){
   const days=mi.days.map(d=>d.iso),first=days[0],last=days[days.length-1];
-  const rows=DB.tasks.filter(t=>ui.calVisible[t.ws]!==false&&calProjectMatch(t)&&(showDone||!t.done)).map(t=>{
+  const rows=DB.tasks.filter(t=>ui.calVisible[t.ws]!==false&&calProjectMatch(t)&&(showDone||!isTaskClosed(t))).map(t=>{
     const start=t.planned&&t.planned<=last&&(t.plannedEnd||t.planned)>=first?days.indexOf(t.planned<first?first:t.planned):-1;
     const end=start>=0?days.indexOf((t.plannedEnd||t.planned)>last?last:(t.plannedEnd||t.planned)):-1;
     return {t,start,end,due:days.indexOf(t.due)};
@@ -2464,8 +2484,9 @@ function monthGanttHTML(mi,showDone){
   const rowsHTML=rows.length?[...groups.entries()].map(([gName,gRows])=>
     '<div class="gantt-group-head">'+esc(gName)+' ('+faNum(gRows.length)+')</div>'+
     gRows.map(({t,start,end,due})=>{
-      const desc=(t.planned?'انجام: '+taskPlanDateText(t):'بدون تاریخ انجام')+(t.due?'؛ سررسید: '+dateLabel(t.due):'')+(t.done?'؛ انجام‌شده':'');
-      return '<div class="gantt-row'+(t.done?' gantt-done':'')+'"><button type="button" class="gantt-name" data-action="open-task" data-id="'+esc(t.id)+'" aria-label="'+esc(t.title+'؛ '+desc)+'"><b>'+esc(t.title)+'</b><small>'+esc(wsById(t.ws).name)+'</small></button><div class="gantt-track" aria-hidden="true">'+
+      const canceled=isTaskCanceled(t);
+      const desc=(t.planned?'انجام: '+taskPlanDateText(t):'بدون تاریخ انجام')+(t.due?'؛ سررسید: '+dateLabel(t.due):'')+(t.done?'؛ انجام‌شده':'')+(canceled?'؛ لغو‌شده':'');
+      return '<div class="gantt-row'+(t.done?' gantt-done':'')+(canceled?' gantt-canceled':'')+'"><button type="button" class="gantt-name" data-action="open-task" data-id="'+esc(t.id)+'" aria-label="'+esc(t.title+'؛ '+desc)+'"><b>'+(canceled?'× ':'')+esc(t.title)+'</b><small>'+esc(wsById(t.ws).name)+(canceled?' · لغو':'')+'</small></button><div class="gantt-track" aria-hidden="true">'+
         (today>=0?'<span class="gantt-today gantt-today-line" style="grid-column:'+(today+1)+'"></span>':'')+
         (start>=0&&end>=start?'<span class="gantt-bar" style="grid-column:'+(start+1)+' / '+(end+2)+'"></span>':'')+
         (due>=0?'<span class="gantt-due" style="grid-column:'+(due+1)+'">◆</span>':'')+'</div></div>';
@@ -2654,9 +2675,10 @@ function openProjectSummary(id){
 }
 function projCard(p){
   const ts=DB.tasks.filter(t=>t.project===p.id);
-  const openTasks=ts.filter(t=>!t.done);
-  const open=openTasks.length,done=ts.filter(t=>t.done).length;
-  const pct=ts.length?Math.round(done/ts.length*100):0;
+  const activeTs=ts.filter(t=>!isTaskCanceled(t));
+  const openTasks=activeTs.filter(t=>!t.done);
+  const open=openTasks.length,done=activeTs.filter(t=>t.done).length;
+  const pct=activeTs.length?Math.round(done/activeTs.length*100):0;
   const todayIso=dstr(0);
   const ipCount=openTasks.filter(t=>taskStatusOf(t)==='in_progress').length;
   const odCount=openTasks.filter(t=>t.due&&t.due<todayIso).length;
@@ -2849,7 +2871,7 @@ function workspaceDirectoryRows(){
     (ui.roomFilter==='all'||(ui.roomFilter==='personal'&&!w.shared)||
     (ui.roomFilter==='owner'&&w.shared&&isWsOwnerUI(w))||
     (ui.roomFilter==='member'&&w.shared&&!isWsOwnerUI(w))));
-  const openCount=w=>DB.tasks.filter(t=>t.ws===w.id&&!t.done).length;
+  const openCount=w=>DB.tasks.filter(t=>t.ws===w.id&&!isTaskClosed(t)).length;
   const sortMode=ui.roomSort||'default';
   rooms=rooms.slice().sort((a,b)=>{
     if(sortMode==='default'){
@@ -2864,7 +2886,7 @@ function workspaceDirectoryRows(){
     const pinned=pins.has(w.id);
     const open=openCount(w);
     const projs=visibleProjects(DB.projects,w.id).length;
-    const od=DB.tasks.filter(t=>t.ws===w.id&&!t.done&&t.due&&t.due<today).length;
+    const od=DB.tasks.filter(t=>t.ws===w.id&&!isTaskClosed(t)&&t.due&&t.due<today).length;
     const role=!w.shared?'شخصی':isWsOwnerUI(w)?(w.isBase?'مالک · فضای پایه':'مالک'):'عضو';
     return '<div class="ws-dir-row">'+
       '<button type="button" class="nav-item space-entry" data-action="room-go" data-id="'+esc(w.id)+'">'+
@@ -2940,14 +2962,14 @@ function viewWorkspace(){
   const roomTasks=DB.tasks.filter(t=>t.ws===room.id);
   const roomProjects=visibleProjects(DB.projects,room.id);
   const todayIso=dstr(0);
-  const roomScheduled=roomTasks.filter(t=>!t.done&&(t.planned||t.due)&&((t.plannedEnd||t.planned||t.due)>=todayIso))
+  const roomScheduled=roomTasks.filter(t=>!isTaskClosed(t)&&(t.planned||t.due)&&((t.plannedEnd||t.planned||t.due)>=todayIso))
     .sort((a,b)=>(a.planned||a.due).localeCompare(b.planned||b.due)||((Number.isInteger(a.plannedStartMin)?a.plannedStartMin:9999)-(Number.isInteger(b.plannedStartMin)?b.plannedStartMin:9999)))
     .slice(0,20);
   const owned=room.shared&&isWsOwnerUI(room);
   // UW-03: Workspace Health Summary KPI Bar
-  const kOpen=roomTasks.filter(t=>!t.done&&taskStatusOf(t)==='open').length;
-  const kIp=roomTasks.filter(t=>!t.done&&taskStatusOf(t)==='in_progress').length;
-  const kOd=roomTasks.filter(t=>!t.done&&t.due&&t.due<todayIso).length;
+  const kOpen=roomTasks.filter(t=>!isTaskClosed(t)&&taskStatusOf(t)==='open').length;
+  const kIp=roomTasks.filter(t=>!isTaskClosed(t)&&taskStatusOf(t)==='in_progress').length;
+  const kOd=roomTasks.filter(t=>!isTaskClosed(t)&&t.due&&t.due<todayIso).length;
   const kDone=roomTasks.filter(t=>t.done).length;
   const kpiBar='<div class="ws-kpi-bar" aria-label="خلاصه وضعیت فضا">'+
     '<div class="ws-kpi"><b>'+faNum(kOpen)+'</b><small>باز</small></div>'+
@@ -3038,18 +3060,19 @@ function viewWorkspace(){
 function reviewSnapshot(tasks,today){
   const past=isoAddDays(today,-6),next=isoAddDays(today,6);
   const eligible=tasks.filter(t=>!t.inbox&&isTodayEligible(t));
-  const dueWeek=eligible.filter(t=>t.due&&t.due>=past&&t.due<=today);
-  const overdue=eligible.filter(t=>!t.done&&t.due&&t.due<today).sort((a,b)=>a.due.localeCompare(b.due));
+  const dueWeek=eligible.filter(t=>!isTaskCanceled(t)&&t.due&&t.due>=past&&t.due<=today);
+  const overdue=eligible.filter(t=>!isTaskClosed(t)&&t.due&&t.due<today).sort((a,b)=>a.due.localeCompare(b.due));
   const active=eligible.filter(t=>taskStatusOf(t)==='in_progress');
-  const dueSoon=eligible.filter(t=>!t.done&&t.due&&t.due>=today&&t.due<=next).sort((a,b)=>a.due.localeCompare(b.due));
-  const undated=eligible.filter(t=>!t.done&&!t.due&&!t.planned);
-  return {dueWeek,overdue,active,dueSoon,undated};
+  const dueSoon=eligible.filter(t=>!isTaskClosed(t)&&t.due&&t.due>=today&&t.due<=next).sort((a,b)=>a.due.localeCompare(b.due));
+  const undated=eligible.filter(t=>!isTaskClosed(t)&&!t.due&&!t.planned);
+  const canceledCount=eligible.filter(t=>isTaskCanceled(t)).length;
+  return {dueWeek,overdue,active,dueSoon,undated,canceledCount};
 }
 function reviewSnapshotHTML(){
   const r=reviewSnapshot(DB.tasks,dstr(0));
   const groups=[['عقب‌افتاده',r.overdue],['در حال انجام',r.active],['سررسید هفت روز پیش رو (با امروز)',r.dueSoon],['بدون تاریخ انجام و سررسید',r.undated]];
   const focus=r.overdue[0]||r.active[0]||r.dueSoon[0];
-  return '<section class="card review-snapshot" aria-label="خلاصه مرور هفتگی"><h2 class="sec">نمای کلی</h2><p class="small muted">از '+faNum(r.dueWeek.length)+' کار با سررسید در هفت روز منتهی به امروز، '+faNum(r.dueWeek.filter(t=>t.done).length)+' مورد اکنون تکمیل شده است.</p>'+
+  return '<section class="card review-snapshot" aria-label="خلاصه مرور هفتگی"><h2 class="sec">نمای کلی</h2><p class="small muted">از '+faNum(r.dueWeek.length)+' کار با سررسید در هفت روز منتهی به امروز، '+faNum(r.dueWeek.filter(t=>t.done).length)+' مورد اکنون تکمیل شده است.'+(r.canceledCount?' · '+faNum(r.canceledCount)+' کار لغو‌شده':'')+'</p>'+
     (focus?'<div class="review-focus"><span class="small muted">پیشنهاد برای شروع مرور</span> <button type="button" class="review-title" data-action="open-task" data-id="'+esc(focus.id)+'">'+esc(focus.title)+'</button></div>':'')+
     '<div class="review-snapshot-groups">'+groups.map(([label,list])=>'<details><summary>'+esc(label)+' <b>'+faNum(list.length)+'</b></summary>'+(list.length?list.map(t=>'<div class="review-item"><span class="grow"><button type="button" class="review-title" data-action="open-task" data-id="'+esc(t.id)+'">'+esc(t.title)+'</button><br><span class="small muted">'+esc(wsById(t.ws).name)+(t.due?' · '+esc(dateLabel(t.due)):'')+'</span></span></div>').join(''):'<p class="small muted">موردی نیست.</p>')+'</details>').join('')+'</div></section>';
 }
@@ -3190,20 +3213,21 @@ function viewReview(){
 
   // UR-06: Stagnant tasks (> 14 days old, open & unscheduled)
   const STAGNANT_MS=14*86400000;
-  const stagnant=filteredAll.filter(t=>!t.done&&!t.planned&&!t.due&&(Date.now()-(t.createdAt||t.updatedAt||Date.now()))>STAGNANT_MS);
+  const stagnant=filteredAll.filter(t=>!isTaskClosed(t)&&!t.planned&&!t.due&&(Date.now()-(t.createdAt||t.updatedAt||Date.now()))>STAGNANT_MS);
   const stagnantHTML=stagnant.length
     ?'<details class="review-ach-group" aria-label="کارهای راکد"><summary><span>کارهای راکد بیش از ۱۴ روز</span><span class="tag">'+faNum(stagnant.length)+'</span></summary>'+
       stagnant.map(t=>'<div class="review-item"><span class="grow"><button type="button" class="review-title" data-action="open-task" data-id="'+esc(t.id)+'">'+esc(t.title)+'</button><br><span class="small muted">'+esc(wsById(t.ws).name)+'</span></span>'+
         '<button type="button" class="btn ghost sm" data-action="plan-week" data-id="'+esc(t.id)+'">این هفته</button>'+
+        (canToggleTaskUI(t)?'<button type="button" class="btn ghost sm" data-action="cancel-task-dialog" data-id="'+esc(t.id)+'">لغو</button>':'')+
         (canToggleTaskUI(t)?'<button type="button" class="btn danger-ghost sm" data-action="close-task" data-id="'+esc(t.id)+'">بستن</button>':'')+'</div>').join('')+
     '</details>'
     :'';
 
   const unfinished=(wOff===0?reviewUnfinished(DB.tasks,dstr(0)):reviewUnfinished(DB.tasks,wb.endIso)).filter(wsMatch);
-  const upcoming=filteredAll.filter(t=>!t.done&&t.due&&offOf(t.due)>=1&&offOf(t.due)<=7).sort((a,b)=>a.due.localeCompare(b.due));
+  const upcoming=filteredAll.filter(t=>!isTaskClosed(t)&&t.due&&offOf(t.due)>=1&&offOf(t.due)<=7).sort((a,b)=>a.due.localeCompare(b.due));
   const wsList=ui.reviewWs?DB.workspaces.filter(w=>w.id===ui.reviewWs):DB.workspaces;
-  const maxOpen=Math.max(1,...wsList.map(w=>filteredAll.filter(t=>t.ws===w.id&&!t.done).length));
-  const wsMins=wsList.map(w=>({w,min:reviewScheduledMinInRange(filteredAll.filter(t=>t.ws===w.id),wb.startIso,wb.endIso),open:filteredAll.filter(t=>t.ws===w.id&&!t.done).length}));
+  const maxOpen=Math.max(1,...wsList.map(w=>filteredAll.filter(t=>t.ws===w.id&&!isTaskClosed(t)).length));
+  const wsMins=wsList.map(w=>({w,min:reviewScheduledMinInRange(filteredAll.filter(t=>t.ws===w.id),wb.startIso,wb.endIso),open:filteredAll.filter(t=>t.ws===w.id&&!isTaskClosed(t)).length}));
   const maxMin=Math.max(1,...wsMins.map(x=>x.min));
 
   return '<div class="page-head"><div><h1>مرور هفتگی</h1><div class="sub">'+esc(rangeLabel)+(wOff===0?' (این هفته)':'')+'</div></div>'+navHTML+'</div>'+
@@ -3214,6 +3238,7 @@ function viewReview(){
       (unfinished.length?unfinished.map(t=>'<div class="review-item"><span class="grow"><button type="button" class="review-title" data-action="open-task" data-id="'+esc(t.id)+'">'+esc(t.title)+'</button><br><span class="small muted">'+esc(wsById(t.ws).name)+(t.due?' · مهلت '+dateLabel(t.due):'')+'</span></span>'+
         '<button type="button" class="btn ghost sm" data-action="review-top3-pin" data-id="'+esc(t.id)+'" data-week="'+esc(wb.startIso)+'">'+(top3Ids.includes(t.id)?'★ اولویت':'☆ اولویت')+'</button>'+
         '<button type="button" class="btn ghost sm" data-action="carry-over" data-id="'+esc(t.id)+'">انتقال به هفتهٔ بعد</button>'+
+        '<button type="button" class="btn ghost sm" data-action="cancel-task-dialog" data-id="'+esc(t.id)+'">لغو</button>'+
         '<button type="button" class="btn danger-ghost sm" data-action="close-task" data-id="'+esc(t.id)+'">بستن</button></div>').join('')
         :emptyState('چیزی ناتمام نمانده است','هفتهٔ تمیزی داشتید.','',''))+'</div></section>'+
       '<section aria-label="مهلت‌های پیش رو"><div class="sec-head"><h2 class="sec">مهلت‌های هفتهٔ پیش رو</h2></div><div class="card" style="padding:8px 16px">'+
@@ -4038,9 +4063,11 @@ function openTaskForm(existing,prefillWs,opts){
       if(Number.isInteger(mt.plannedStartMin))meta.push(esc(faNum(normalizeDupTime(mt.plannedStartMin)||'')));
       if(mt.project){const pr=projById(mt.project);if(pr)meta.push(esc(pr.name));}
       meta.push(esc(TASK_STATUS_FA[taskStatusOf(mt)]||'باز'));
-      const badge=m.match==='exact'?(isEn?'Exact':'دقیق'):(isEn?'Similar':'مشابه');
+      const mtCanceled=isTaskCanceled(mt);
+      if(mtCanceled&&mt.cancelReason)meta.push(esc(mt.cancelReason.slice(0,80)));
+      const badge=mtCanceled?(isEn?'Previously canceled':'لغو‌شده قبلی'):(m.match==='exact'?(isEn?'Exact':'دقیق'):(isEn?'Similar':'مشابه'));
       return '<div class="dup-warn-item">'+
-        '<div><b>'+esc(mt.title)+'</b> <span class="tag">'+badge+'</span>'+
+        '<div><b>'+esc(mt.title)+'</b> <span class="'+(mtCanceled?'cancel-badge':'tag')+'">'+badge+'</span>'+
         (meta.length?'<div class="dup-warn-meta">'+meta.join(' · ')+'</div>':'')+'</div>'+
         '<button type="button" class="btn ghost sm" data-action="dup-open-task" data-id="'+esc(mt.id)+'">'+viewLbl+'</button>'+
       '</div>';
@@ -4642,6 +4669,7 @@ function openTasksMobileFilterSheet(){
       '<div><span class="mfs-sec-lbl">پیش‌تنظیم‌های سریع</span>'+presetChips+'</div>'+
       '<div><span class="mfs-sec-lbl">فضای کاری</span>'+wsChips+'</div>'+
       '<div><label class="mfs-sec-lbl" for="mfs-project">پروژه</label><select id="mfs-project" style="min-height:44px"><option value="">همهٔ پروژه‌ها</option>'+projList.map(p=>'<option value="'+esc(p.id)+'"'+(f.project===p.id?' selected':'')+'>'+esc(p.name)+'</option>').join('')+'</select></div>'+
+      '<div><label class="mfs-sec-lbl" for="mfs-status">وضعیت</label><select id="mfs-status" style="min-height:44px"><option value=""'+(!f.status?' selected':'')+'>همهٔ وضعیت‌ها</option><option value="unfinished"'+(f.status==='unfinished'?' selected':'')+'>ناتمام (باز و در حال انجام)</option><option value="open"'+(f.status==='open'?' selected':'')+'>فقط باز</option><option value="in_progress"'+(f.status==='in_progress'?' selected':'')+'>در حال انجام</option><option value="done"'+(f.status==='done'?' selected':'')+'>فقط بسته</option><option value="canceled"'+(f.status==='canceled'?' selected':'')+'>لغو‌شده</option></select></div>'+
       '<div><label class="mfs-sec-lbl" for="mfs-time">فیلتر زمانی</label><select id="mfs-time" style="min-height:44px">'+timeOpts.map(([v,l])=>'<option value="'+v+'"'+(ui.timeFilter===v?' selected':'')+'>'+l+'</option>').join('')+'</select></div>'+
       '<div class="grid2">'+
         '<div><label class="mfs-sec-lbl" for="mfs-group">گروه‌بندی</label><select id="mfs-group" style="min-height:44px"><option value="none"'+(group==='none'?' selected':'')+'>بدون گروه</option><option value="time"'+(group==='time'?' selected':'')+'>بر اساس زمان</option><option value="ws"'+(group==='ws'?' selected':'')+'>بر اساس فضا و پروژه</option></select></div>'+
@@ -4680,6 +4708,7 @@ function openTasksMobileFilterSheet(){
     updateLive();
   }));
   $('#mfs-project')?.addEventListener('change',e=>{ui.filters.project=e.target.value||'';updateLive();});
+  $('#mfs-status')?.addEventListener('change',e=>{ui.filters.status=e.target.value||'';updateLive();});
   $('#mfs-time')?.addEventListener('change',e=>{ui.timeFilter=e.target.value||'all';updateLive();});
   $('#mfs-group')?.addEventListener('change',e=>{tasksSetGroup(e.target.value||'none');updateLive();});
   $('#mfs-sort')?.addEventListener('change',e=>{ui.filters.sort=e.target.value||'due';updateLive();});
@@ -4696,7 +4725,7 @@ function openFilters(){
   '<form id="filterForm" style="margin-top:14px"><div class="grid2">'+
     sel('f-ws','فضای کاری',[['','همهٔ فضاها']].concat(DB.workspaces.map(w=>[w.id,w.name])),f.ws)+
     sel('f-project','پروژه',[['','همهٔ پروژه‌ها']].concat(visibleProjects(DB.projects).map(p=>[p.id,p.name+' — '+wsById(p.ws).name])),f.project)+
-    sel('f-status','وضعیت',[['','همهٔ وضعیت‌ها'],['unfinished','ناتمام (باز و در حال انجام)'],['open','فقط باز'],['in_progress','در حال انجام'],['done','فقط بسته']],f.status)+
+    sel('f-status','وضعیت',[['','همهٔ وضعیت‌ها'],['unfinished','ناتمام (باز و در حال انجام)'],['open','فقط باز'],['in_progress','در حال انجام'],['done','فقط بسته'],['canceled','لغو‌شده']],f.status)+
     sel('f-date','تاریخ',[['','همهٔ تاریخ‌ها'],['today','امروز'],['week','این هفته'],['overdue','گذشته از مهلت'],['none','بدون تاریخ']],f.date)+
     sel('f-reminder','یادآور',[['','همه'],['yes','دارای یادآور'],['no','بدون یادآور']],f.reminder)+
     sel('f-sort','مرتب‌سازی',[['due','مهلت'],['title','عنوان'],['ws','فضای کاری']],f.sort)+
@@ -4788,7 +4817,12 @@ function historyLabel(item){
     case 'created':return '<b>'+esc(actor)+'</b> کار را ساخت.';
     case 'completed':return '<b>'+esc(actor)+'</b> کار را بست.';
     case 'reopened':return '<b>'+esc(actor)+'</b> کار را دوباره باز کرد.';
-    case 'status':return 'وضعیت به «'+esc(TASK_STATUS_FA[detail]||detail)+'» تغییر کرد.';
+    case 'status':{
+      if(typeof detail==='string'&&detail.startsWith('canceled:')){
+        return 'وضعیت به «لغو‌شده» تغییر کرد — '+esc(detail.slice('canceled:'.length).trim());
+      }
+      return 'وضعیت به «'+esc(TASK_STATUS_FA[detail]||detail)+'» تغییر کرد.';
+    }
     case 'assignment_status':return 'وضعیت واگذاری: '+esc(
       {pending:'در انتظار پذیرش',accepted:'پذیرفته شد',clarification:'نیازمند شفاف‌سازی',none:'بدون واگذاری'}[detail]||detail)+'.';
     case 'deleted':return '<b>'+esc(actor)+'</b> کار را حذف کرد.';
@@ -4834,7 +4868,10 @@ function viewTaskDetail(){
 
   // UD-03 + UD-09: One-tap complete/reopen button + Pin to Today Focus
   const quickCompleteBtn=canStatus
-    ?'<button type="button" class="btn '+(status==='done'?'ghost':'primary')+' sm" data-action="td-quick-complete" data-id="'+esc(t.id)+'">'+(status==='done'?'بازکردن مجدد':'تکمیل کار ✓')+'</button>'
+    ?(status==='canceled'
+      ?'<button type="button" class="btn primary sm" data-action="td-quick-reopen" data-id="'+esc(t.id)+'">بازگردانی به باز</button>'
+      :'<button type="button" class="btn '+(status==='done'?'ghost':'primary')+' sm" data-action="td-quick-complete" data-id="'+esc(t.id)+'">'+(status==='done'?'بازکردن مجدد':'تکمیل کار ✓')+'</button>'+
+       (status!=='done'?'<button type="button" class="btn ghost sm" data-action="cancel-task-dialog" data-id="'+esc(t.id)+'">لغو کار</button>':''))
     :'';
   const pinBtn='<button type="button" class="btn ghost sm" data-action="today-pin" data-id="'+esc(t.id)+'" aria-pressed="'+String(isPinned)+'">'+(isPinned?'★ در تمرکز امروز':'☆ تمرکز امروز')+'</button>';
   const actions='<div class="td-actions">'+
@@ -4846,8 +4883,9 @@ function viewTaskDetail(){
     (canManage?'<button type="button" class="btn danger-ghost" data-action="delete-task" data-id="'+esc(t.id)+'">'+ic('trash','sm')+'حذف</button>':'')+
     '<div class="td-status-wrap"><label for="tdStatus">وضعیت</label>'+
     '<select id="tdStatus" class="td-status '+status+'" data-task-status="'+esc(t.id)+'" '+(canStatus?'':'disabled title="فقط سازنده، مالک فضا یا مسئول می‌تواند وضعیت را تغییر دهد"')+' aria-label="وضعیت کار">'+
-      ['open','in_progress','done'].map(s=>'<option value="'+s+'"'+(s===status?' selected':'')+'>'+TASK_STATUS_FA[s]+'</option>').join('')+
-    '</select></div></div>';
+      ['open','in_progress','done','canceled'].map(s=>'<option value="'+s+'"'+(s===status?' selected':'')+'>'+TASK_STATUS_FA[s]+'</option>').join('')+
+    '</select></div></div>'+
+    (status==='canceled'?'<div class="cancel-banner" role="status"><strong>× لغو‌شده</strong>'+(t.cancelReason?'<span>— '+esc(t.cancelReason)+'</span>':'<span>(بدون دلیل ثبت‌شده)</span>')+'</div>':'');
   const inboxActions=t.inbox?'<div class="triage-actions" style="margin:4px 0 14px">'+
     '<button type="button" class="btn primary" data-action="accept-task" data-id="'+esc(t.id)+'">'+ic('check','sm')+'پذیرش و افزودن به کارهای من</button>'+
     '<button type="button" class="btn ghost" data-action="return-task" data-id="'+esc(t.id)+'">بازگرداندن برای شفاف‌سازی</button></div>':'';
@@ -5929,15 +5967,46 @@ function toggleTask(id){
 /* Status dropdown on the detail page. Closing with open subtasks shows
    the inline gentle warning first (ui.closeWarnTaskId) instead of a
    native confirm; close-anyway re-enters with force. */
-function applyTaskStatus(t,status,force){
-  if(!t||taskStatusOf(t)===status)return;
+function openCancelTaskDialog(taskId){
+  const t=taskById(taskId);if(!t)return;
+  if(!canToggleTaskUI(t)){toast('تغییر وضعیت این کار با سازنده، مالک فضا یا مسئول آن است.');return;}
+  const openSubs=subtaskProgressOf(DB.subtasks,t.id).open;
+  const chips=['تکراری','اولویت تغییر کرد','دیگر نیاز نیست'];
+  openDialog(
+    closeX+'<h2>لغو کار</h2>'+
+    '<p class="small muted">«'+esc(t.title)+'» به‌عنوان «لغو‌شده» بسته می‌شود و در دستاوردهای انجام‌شده شمرده نمی‌شود. تاریخچه حفظ می‌شود و همیشه قابل بازگردانی است.</p>'+
+    (openSubs?'<div class="td-warn" role="alert" style="margin:8px 0"><span>'+faNum(openSubs)+' زیرکار هنوز باز است. با لغو کار، زیرکارها دست‌نخورده می‌مانند.</span></div>':'')+
+    '<form id="cancelTaskForm" style="margin-top:10px">'+
+      '<label class="f" for="cancel-reason-input">دلیل لغو (اختیاری)</label>'+
+      '<input type="text" id="cancel-reason-input" maxlength="300" placeholder="مثلاً: تکراری، اولویت تغییر کرد…" value="'+esc(t.cancelReason||'')+'" autocomplete="off">'+
+      '<div class="cancel-chips" role="group" aria-label="پیشنهاد دلیل لغو">'+
+        chips.map(c=>'<button type="button" data-cancel-chip="'+esc(c)+'">'+esc(c)+'</button>').join('')+
+      '</div>'+
+      '<div class="form-actions">'+
+        '<button type="submit" class="btn primary">لغو کار</button>'+
+        '<button type="button" class="btn ghost" data-action="close-dialog">انصراف</button>'+
+      '</div>'+
+    '</form>'
+  );
+  $('#dialogBox').querySelectorAll('[data-cancel-chip]').forEach(b=>b.addEventListener('click',()=>{
+    const inp=$('#cancel-reason-input');if(inp){inp.value=b.dataset.cancelChip||'';inp.focus();}
+  }));
+  $('#cancelTaskForm')?.addEventListener('submit',ev=>{
+    ev.preventDefault();
+    const reason=String($('#cancel-reason-input')?.value||'').trim().slice(0,300);
+    closeDialog(true);
+    applyTaskStatus(t,'canceled',true,reason);
+  });
+}
+function applyTaskStatus(t,status,force,cancelReason){
+  if(!t||(taskStatusOf(t)===status&&(status!=='canceled'||cancelReason===undefined)))return;
   if(status==='done'&&!force&&subtaskProgressOf(DB.subtasks,t.id).open>0){
     ui.closeWarnTaskId=t.id;render();return;
   }
   ui.closeWarnTaskId=null;
   let spawned=null;
   if(status==='done')spawned=completeTask(t);
-  else setTaskStatus(t,status);
+  else setTaskStatus(t,status,cancelReason);
   save();render();
   toast('وضعیت کار: '+TASK_STATUS_FA[status]+
     (spawned?' تکرار بعدی برای '+dateLabel(spawned.due||spawned.planned)+' ساخته شد.':''));
@@ -6256,6 +6325,9 @@ document.addEventListener('click',e=>{
     case 'tasks-proj':ui.filters.project=el.dataset.proj||'';render();break;
     case 'tasks-preset':ui.tasksPreset=ui.tasksPreset===el.dataset.preset?'':el.dataset.preset;render();break;
     case 'tasks-done-toggle':ui.tasksDoneExpanded=!ui.tasksDoneExpanded;render();break;
+    case 'tasks-canceled-toggle':ui.tasksCanceledExpanded=!ui.tasksCanceledExpanded;render();break;
+    case 'cancel-task-dialog':openCancelTaskDialog(id);break;
+    case 'td-quick-reopen':{const t=taskById(id);if(t)applyTaskStatus(t,'open',true);break;}
     case 'tasks-qa-force':{
       ui.tasksQaDupForce=true;
       const form=$('#tasks-quick-add');if(form)form.requestSubmit();else render();

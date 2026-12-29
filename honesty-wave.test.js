@@ -118,5 +118,5 @@ test('owner settings: backup indicator + recovery issue wiring', () => {
   assert.match(source, /api\('\/site\/backup-status'\)/);
   assert.match(source, /data-action="site-user-recovery"/);
   assert.match(source, /کد بازیابی: '.*hasRecoveryCode/);
-  assert.match(sw, /karnama-v152-mobile-tasks-sheet/);
+  assert.match(sw, /karnama-v153-canceled-status/);
 });

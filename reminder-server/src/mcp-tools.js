@@ -13,7 +13,7 @@ const id = z.string().min(1).max(200);
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(v=>{const d=new Date(v+'T00:00:00Z');return !isNaN(+d)&&d.toISOString().slice(0,10)===v;});
 const min = z.number().int().min(0).max(1439);
 const hexColor = z.string().regex(/^#[0-9a-fA-F]{6}$/);
-const status = z.enum(['open','in_progress','done']);
+const status = z.enum(['open','in_progress','done','canceled']);
 const habitType = z.enum(['bool','count','duration']);
 const weekdaysSchema = z.array(z.number().int().min(0).max(6)).min(1).max(7).refine(arr=>new Set(arr).size===arr.length,'weekdays must be unique');
 const idempotencyKey = z.string().min(8).max(100);
@@ -27,7 +27,7 @@ const editable = {
   reminderAt:optional(z.string().max(100)), status:status.optional(),
 };
 const page = {offset:z.number().int().min(0).max(100000).default(0),limit:z.number().int().min(1).max(100).default(30)};
-const selectTask=t=>Object.fromEntries(['id','title','notes','workspaceId','projectId','projectName','creatorName','assigneeName','status','done','dueDate','planned','plannedEnd','plannedStartMin','plannedEndMin','reminderAt','sourceTaskId','recurrence','privateNote','version','updatedAt'].map(k=>[k,t[k]??null]));
+const selectTask=t=>Object.fromEntries(['id','title','notes','workspaceId','projectId','projectName','creatorName','assigneeName','status','cancelReason','canceledAt','done','dueDate','planned','plannedEnd','plannedStartMin','plannedEndMin','reminderAt','sourceTaskId','recurrence','privateNote','version','updatedAt'].map(k=>[k,t[k]??null]));
 const selectHabit=h=>Object.fromEntries(['id','name','type','unit','target','value','weeklyTarget','weeklyDone','weekdays','startDate','endDate','archived','history'].map(k=>[k,h[k]??null]));
 const selectProject=p=>({id:p.id,name:p.name,workspaceId:p.workspaceId,color:p.color??null,archived:Boolean(p.archived),version:p.version??1});
 const selectWorkspace=w=>({id:w.id,name:w.name,kind:w.kind,shared:Boolean(w.shared),color:w.color??null});
@@ -100,15 +100,17 @@ export function createKarnamaMcpServer(domain,user,scopes,opts={}){
 
   tool('create_task','Create a task in an accessible workspace. Date, deadline, execution interval and reminder are optional. Reuse the same idempotencyKey when retrying.',{...editable,title:editable.title.unwrap(),workspaceId:id,idempotencyKey},WRITE,{title:'Create Task',readOnlyHint:false,destructiveHint:false,idempotentHint:true,entityType:'task'},a=>{
     const {idempotencyKey:ik,...body}=a;
-    if(body.status==='done')fail('create_task_requires_open_status');
+    if(body.status==='done'||body.status==='canceled')fail('create_task_requires_open_status');
     projectCheck(snapshot(),body.workspaceId,body.projectId);
     const result=domain.createTask(user,body,'mcp:'+ik);
     return {task:selectTask(result.data.task)};
   });
-  tool('update_task','Edit allowed fields of a visible task, using existing Karnama permissions. Pass only changed fields. No deletion, workspace move or assignment changes. Use complete_task for completion.',{taskId:id,expectedVersion:z.number().int().optional(),...editable,status:z.enum(['open','in_progress']).optional()},WRITE,{title:'Update Task',readOnlyHint:false,destructiveHint:true,idempotentHint:true,entityType:'task'},a=>{
+  tool('update_task','Edit allowed fields of a visible task, using existing Karnama permissions. Pass only changed fields. No deletion, workspace move or assignment changes. Use complete_task for completion. Status may be open, in_progress, or canceled (with optional cancelReason).',{taskId:id,expectedVersion:z.number().int().optional(),...editable,status:z.enum(['open','in_progress','canceled']).optional(),cancelReason:z.string().max(300).nullable().optional()},WRITE,{title:'Update Task',readOnlyHint:false,destructiveHint:true,idempotentHint:true,entityType:'task'},a=>{
     const {taskId,expectedVersion,...body}=a;const state=snapshot();const t=getTask(state,taskId);
     if(expectedVersion!==undefined&&t.version!==expectedVersion)fail('version_conflict');
     if(!Object.keys(body).length)fail('empty_update');
+    const nextStatus=body.status!==undefined?body.status:t.status;
+    if(body.cancelReason!==undefined&&body.cancelReason!==null&&nextStatus!=='canceled')fail('invalid_cancel_reason');
     if('projectId'in body)projectCheck(state,t.workspaceId,body.projectId);
     return {task:selectTask(domain.patchTask(user,taskId,body).task)};
   });

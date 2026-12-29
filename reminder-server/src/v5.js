@@ -111,7 +111,12 @@ const PERSONAL_NAME = 'شخصی';
 // id and is unaffected.
 const SEED_PROJECT_IDS = new Set(['p-uni', 'p-teach', 'p-research']);
 const ASSIGNMENT_STATUSES = ['none', 'pending', 'accepted', 'clarification'];
-const TASK_STATUSES = ['open', 'in_progress', 'done'];
+const TASK_STATUSES = ['open', 'in_progress', 'done', 'canceled'];
+function cleanCancelReason(value) {
+  if (value === undefined || value === null || typeof value !== 'string') return null;
+  const trimmed = value.trim().slice(0, 300);
+  return trimmed || null;
+}
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX_COLOR_RE = /^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i;
 const SAFE_V5_ID_RE = /^v5:[a-z0-9:_-]+:[A-Za-z0-9._~%-]+$/;
@@ -683,10 +688,11 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
   // done-boundary crossings; moves involving in_progress log a 'status'
   // event whose detail is the new status. History is projected to task
   // viewers, so detail never carries private-plan data.
-  function statusHistory(taskId, actorId, from, to) {
+  function statusHistory(taskId, actorId, from, to, cancelReason = null) {
     if (!to || from === to) return;
     if (to === 'done') history(taskId, actorId, 'completed');
-    else if (from === 'done' && to === 'open') history(taskId, actorId, 'reopened');
+    else if ((from === 'done' || from === 'canceled') && to === 'open') history(taskId, actorId, 'reopened');
+    else if (to === 'canceled') history(taskId, actorId, 'status', cancelReason ? `canceled: ${cancelReason}` : 'canceled');
     else history(taskId, actorId, 'status', to);
   }
   // Who may change a task's subtasks: its creator, the workspace owner,
@@ -732,6 +738,8 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       delegated: row.creator_id === userId && Boolean((row.assignee_id && !mine) || row.assignee_name),
       done: row.status === 'done',
       status: row.status,
+      cancelReason: row.cancel_reason ?? null,
+      canceledAt: row.canceled_at ?? null,
       // «بهتر است زودتر انجام شود»: a task field like status, visible to
       // workspace members; the private plan stays per-user (migration 015).
       sooner: Boolean(row.sooner),
@@ -1455,12 +1463,13 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     const recurrence = has(input, 'recurrence')
       ? cleanRecurrence(input.recurrence)
       : (existing?.recurrence ?? null);
-    // Status (open|in_progress|done) with the boolean `done` twin.
+    // Status (open|in_progress|done|canceled) with the boolean `done` twin.
     // A consistent pair from a current client is taken as-is. A stale
     // client sends only `done`: true completes, false reopens a done
-    // task but never clears in_progress it cannot represent. When the
-    // pair contradicts on done-ness, the short edited field wins.
+    // task but never clears in_progress or canceled it cannot represent.
+    // When the pair contradicts on done-ness, the short edited field wins.
     let status = existing?.status ?? 'open';
+    const preserveNonDone = status === 'in_progress' || status === 'canceled';
     const hasDone = has(input, 'done') && input.done !== undefined;
     if (hasDone && typeof input.done !== 'boolean') throw bad('invalid_done');
     if (has(input, 'status') && input.status !== undefined) {
@@ -1468,7 +1477,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         if (!syncCtx) throw bad('invalid_status');
         warn(syncCtx, 'invalid_status', warnId,
           'وضعیت این کار معتبر نبود و مقدار قبلی حفظ شد.');
-        if (hasDone) status = input.done ? 'done' : (status === 'in_progress' ? status : 'open');
+        if (hasDone) status = input.done ? 'done' : (preserveNonDone ? status : 'open');
       } else if (hasDone && input.done && input.status !== 'done') {
         status = 'done';
       } else if (hasDone && !input.done && input.status === 'done') {
@@ -1477,7 +1486,18 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         status = input.status;
       }
     } else if (hasDone) {
-      status = input.done ? 'done' : (status === 'in_progress' ? status : 'open');
+      status = input.done ? 'done' : (preserveNonDone ? status : 'open');
+    }
+    const hasCancelReason = hasAlias(input, 'cancelReason', 'cancel_reason');
+    let cancelReason = null;
+    let canceledAt = null;
+    if (status === 'canceled') {
+      cancelReason = hasCancelReason
+        ? cleanCancelReason(pickAlias(input, 'cancelReason', 'cancel_reason'))
+        : (existing?.cancel_reason ?? null);
+      canceledAt = existing?.status === 'canceled' && existing?.canceled_at
+        ? existing.canceled_at
+        : nowMs();
     }
     // Assignment status: a changed assignee resets it (pending for anyone
     // other than the creator/the caller, none for creator/me/unassigned),
@@ -1527,6 +1547,8 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       due_date: dueDate,
       recurrence,
       status,
+      cancel_reason: cancelReason,
+      canceled_at: canceledAt,
       sooner,
       assignment_status: assignmentStatus,
     };
@@ -2231,11 +2253,11 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
           if (isPurgedId(id)) continue;
           run(
             `INSERT INTO tasks (id, workspace_id, project_id, team_id, title, notes, creator_id,
-             assignee_id, assignee_name, due_date, recurrence, status, sooner, assignment_status, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             assignee_id, assignee_name, due_date, recurrence, status, cancel_reason, canceled_at, sooner, assignment_status, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             id, fields.workspace_id, fields.project_id, fields.team_id, fields.title, fields.notes,
             user.id, fields.assignee_id, fields.assignee_name, fields.due_date, fields.recurrence,
-            fields.status, fields.sooner, fields.assignment_status, now, now,
+            fields.status, fields.cancel_reason, fields.canceled_at, fields.sooner, fields.assignment_status, now, now,
           );
           task = get('SELECT * FROM tasks WHERE id = ?', id);
           history(task.id, user.id, 'created');
@@ -2262,7 +2284,13 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
           let applied = {};
           if (canEditShared) applied = fields;
           else if (isAssignee) {
-            applied = {status: fields.status, sooner: fields.sooner, assignment_status: fields.assignment_status};
+            applied = {
+              status: fields.status,
+              cancel_reason: fields.cancel_reason,
+              canceled_at: fields.canceled_at,
+              sooner: fields.sooner,
+              assignment_status: fields.assignment_status,
+            };
           }
           // Other members: shared fields in their payload are ignored; only
           // their own private plan (below) is written.
@@ -2275,7 +2303,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
             taskEditHistory(task, applied, user.id);
             if (sourceWs.id !== ws.id) { markChanged(op, sourceWs); op.workspaceMove = true; }
             if (applied.status && applied.status !== task.status) {
-              statusHistory(task.id, user.id, task.status, applied.status);
+              statusHistory(task.id, user.id, task.status, applied.status, applied.cancel_reason);
             }
             if (applied.assignment_status && applied.assignment_status !== task.assignment_status) {
               history(task.id, user.id, 'assignment_status', applied.assignment_status);
@@ -2688,12 +2716,12 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       const now = nowMs();
       run(
         `INSERT INTO tasks (id, workspace_id, project_id, team_id, title, notes, creator_id,
-         assignee_id, assignee_name, due_date, recurrence, status, sooner, assignment_status,
+         assignee_id, assignee_name, due_date, recurrence, status, cancel_reason, canceled_at, sooner, assignment_status,
          created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id, fields.workspace_id, fields.project_id, fields.team_id, fields.title, fields.notes,
         user.id, fields.assignee_id, fields.assignee_name, fields.due_date,
-        fields.recurrence, fields.status, fields.sooner, fields.assignment_status, now, now,
+        fields.recurrence, fields.status, fields.cancel_reason, fields.canceled_at, fields.sooner, fields.assignment_status, now, now,
       );
       history(id, user.id, 'created');
       if (onAssignment) onAssignment(id, user.id);
@@ -2748,7 +2776,19 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
               : body.status;
         } else if (hasDone) {
           fields.status = body.done ? 'done'
-            : (task.status === 'in_progress' ? 'in_progress' : 'open');
+            : ((task.status === 'in_progress' || task.status === 'canceled') ? task.status : 'open');
+        }
+        const nextStatus = fields.status ?? task.status;
+        if (nextStatus === 'canceled') {
+          if (hasAlias(body, 'cancelReason', 'cancel_reason')) {
+            fields.cancel_reason = cleanCancelReason(pickAlias(body, 'cancelReason', 'cancel_reason'));
+          }
+          if (task.status !== 'canceled' || !task.canceled_at) {
+            fields.canceled_at = nowMs();
+          }
+        } else if (fields.status && fields.status !== 'canceled') {
+          fields.cancel_reason = null;
+          fields.canceled_at = null;
         }
         if (has(body, 'assignmentStatus')) {
           if (!ASSIGNMENT_STATUSES.includes(body.assignmentStatus)) throw bad('invalid_assignment_status');
@@ -2783,7 +2823,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         taskEditHistory(task, fields, user.id);
         if (targetWs.id !== ws.id) { markChanged(op, ws); op.workspaceMove = true; }
         if (fields.status && fields.status !== task.status) {
-          statusHistory(task.id, user.id, task.status, fields.status);
+          statusHistory(task.id, user.id, task.status, fields.status, fields.cancel_reason);
         }
         if (fields.assignment_status && fields.assignment_status !== task.assignment_status) {
           history(task.id, user.id, 'assignment_status', fields.assignment_status);
@@ -3023,7 +3063,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     };
     const plans = privatePlanMap(user.id);
     for (const row of visibleTaskRows(user.id)) {
-      if (row.status === 'done') continue;
+      if (row.status === 'done' || row.status === 'canceled') continue;
       const plan = plans.get(row.id);
       // Only the viewer's own private reminder; never the shared row.
       const stored = plan?.reminder_at ?? null;
@@ -3302,18 +3342,20 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
           assigneeId = user.id;
           report.skipped.assignees += 1;
         }
-        const status = ['open', 'in_progress', 'done'].includes(t.status)
+        const status = TASK_STATUSES.includes(t.status)
           ? t.status : (t.done ? 'done' : 'open');
+        const cancelReason = status === 'canceled' ? cleanCancelReason(t.cancelReason ?? t.cancel_reason) : null;
+        const canceledAt = status === 'canceled' ? tsOrNow(t.canceledAt ?? t.canceled_at) : null;
         const id = randomUUID();
         run(
           `INSERT INTO tasks (id, workspace_id, project_id, team_id, title, notes, creator_id,
-             assignee_id, assignee_name, due_date, recurrence, status, sooner, assignment_status,
+             assignee_id, assignee_name, due_date, recurrence, status, cancel_reason, canceled_at, sooner, assignment_status,
              created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?)`,
           id, wsId, projectMap.get(t.project || t.projectId) || null, teamId,
           str(t.title, 500), str(t.notes, 10000), user.id,
           assigneeId, assigneeName, dateOrNull(t.due || t.dueDate),
-          cleanRecurrence(t.recurrence || null), status, t.sooner ? 1 : 0,
+          cleanRecurrence(t.recurrence || null), status, cancelReason, canceledAt, t.sooner ? 1 : 0,
           tsOrNow(t.createdAt), now,
         );
         taskMap.set(t.id, id);
