@@ -76,7 +76,7 @@ test('honesty: now bar refreshes; join/pair logged-in not silent', () => {
   assert.match(source, /Now\/next bar must age with the clock/);
   assert.match(source, /لینک دعوت به کارنما برای ساخت حساب تازه است و مصرف نشد/);
   assert.match(source, /لینک جفت‌سازی برای دستگاه تازه است و مصرف نشد/);
-  assert.match(source, /همهٔ سررسیدها در کارها/);
+  assert.match(source, /همهٔ سررسیدهای نزدیک در کارها/);
 });
 
 test('sync protection: local-save failure surfaced; conflict pre-check', () => {
@@ -118,5 +118,5 @@ test('owner settings: backup indicator + recovery issue wiring', () => {
   assert.match(source, /api\('\/site\/backup-status'\)/);
   assert.match(source, /data-action="site-user-recovery"/);
   assert.match(source, /کد بازیابی: '.*hasRecoveryCode/);
-  assert.match(sw, /karnama-v153-canceled-status/);
+  assert.match(sw, /karnama-v154-honesty2/);
 });

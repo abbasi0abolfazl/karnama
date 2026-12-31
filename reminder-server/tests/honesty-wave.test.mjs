@@ -251,14 +251,13 @@ test('honesty: backup status in /ready and site-owner endpoint', async () => {
     // No status file yet: unknown, readiness still ok.
     let ready = await req(srv.baseUrl, '/ready');
     assert.equal(ready.status, 200);
-    assert.equal(ready.data.backup.ok, null);
+    assert.deepEqual(ready.data.backup, {status: 'unknown'});
     // Fresh success.
     const now = Date.now();
     fs.writeFileSync(statusPath, JSON.stringify(
       {ok: true, lastRunAt: now, lastSuccessAt: now, error: null}));
     ready = await req(srv.baseUrl, '/ready');
-    assert.equal(ready.data.backup.ok, true);
-    assert.equal(ready.data.backup.stale, false);
+    assert.deepEqual(ready.data.backup, {status: 'ok'});
     const site = await req(srv.baseUrl, '/site/backup-status',
       {cookie: owner.cookie, csrfToken: owner.csrf});
     assert.equal(site.status, 200, JSON.stringify(site.data));
@@ -269,8 +268,13 @@ test('honesty: backup status in /ready and site-owner endpoint', async () => {
       {ok: false, lastRunAt: now, lastSuccessAt: old, error: 'backup failed (exit 1)'}));
     ready = await req(srv.baseUrl, '/ready');
     assert.equal(ready.status, 200);
-    assert.equal(ready.data.backup.ok, false);
-    assert.equal(ready.data.backup.stale, true);
+    // Public /ready is coarse only: no error text, no timestamps.
+    assert.deepEqual(ready.data.backup, {status: 'stale'});
+    const site2 = await req(srv.baseUrl, '/site/backup-status',
+      {cookie: owner.cookie, csrfToken: owner.csrf});
+    assert.equal(site2.data.backup.ok, false);
+    assert.equal(site2.data.backup.stale, true);
+    assert.match(site2.data.backup.error, /backup failed/);
   } finally {
     await srv.close();
     db.close();

@@ -89,6 +89,8 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
   const v5Handler = createV5Handler({
     db,
     sseHeartbeatMs: config.sseHeartbeatMs,
+    syncRateCapacity: config.syncRateCapacity,
+    syncRateRefillPerSec: config.syncRateRefillPerSec,
     onAssignment: (taskId, actorId) => queueAssignmentNotifications(db, taskId, actorId),
     // One-way V5 blocks -> Google Calendar after each committed sync;
     // no-op when calendar is unconfigured or the user is not connected.
@@ -105,6 +107,13 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
   // {ok, lastRunAt, lastSuccessAt, error}. Missing/unreadable file is
   // "unknown" — surfaced in /ready and site-owner settings, never an
   // error by itself. Stale = no success in over 48h (daily schedule).
+  // Public /ready shape: coarse status only — no error text or
+  // timestamps. Full detail stays on the site-owner endpoint.
+  const publicBackupStatus = () => {
+    const b = backupStatus();
+    if (!b.configured || b.ok === null) return {status: 'unknown'};
+    return {status: b.ok && !b.stale ? 'ok' : 'stale'};
+  };
   const backupStatus = () => {
     const path = config.backupStatusPath;
     if (!path) return {configured: false, ok: null, stale: null};
@@ -187,14 +196,26 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
     return true;
   };
 
-  const authUser = (request) => {
+  // Per-request session cache: one HTTP request authenticates once
+  // (early renewal check + CSRF check + route authUser share it).
+  // Request objects are fresh per HTTP request, so nothing is cached
+  // across requests and revocation still applies to the next request.
+  const sessionCache = new WeakMap();
+  const authSession = (request) => {
+    if (sessionCache.has(request)) return sessionCache.get(request);
     const session = authenticateSession(db, request);
+    sessionCache.set(request, session);
+    return session;
+  };
+  const authUser = (request) => {
+    const session = authSession(request);
     if (session) {
       return {
         id: session.userId,
         display_name: session.displayName,
         role: session.role,
         isSiteOwner: session.isSiteOwner,
+        hasRecoveryCode: Boolean(session.hasRecoveryCode),
         workspaceId: session.workspaceId,
         deviceId: session.deviceId,
         session,
@@ -204,8 +225,8 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
     const m = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.authorization || '');
     if (!m) return null;
     const tokenHash = sha256Hex(m[1]);
-    const legacy = db.prepare('SELECT u.id, u.display_name, u.created_at, u.disabled_at FROM user_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?').get(tokenHash);
-    return legacy && !legacy.disabled_at ? legacy : null;
+    const legacy = db.prepare('SELECT u.id, u.display_name, u.created_at, u.disabled_at, (u.recovery_code_hash IS NOT NULL) AS hasRecoveryCode FROM user_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?').get(tokenHash);
+    return legacy && !legacy.disabled_at ? {...legacy, hasRecoveryCode: Boolean(legacy.hasRecoveryCode)} : null;
   };
 
   const handler = async (request, response) => {
@@ -224,7 +245,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
         db.prepare('SELECT 1').get();
         // Backup health rides along for monitoring; a stale/failed
         // backup is visible here but never fails readiness by itself.
-        return reply(200, {ok: true, backup: backupStatus()});
+        return reply(200, {ok: true, backup: publicBackupStatus()});
       } catch { return reply(503, {ok: false}); }
     }
 
@@ -249,7 +270,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
     // past half the TTL; re-issue the cookie (same attributes as login) so
     // the browser Max-Age slides with it. Login-style routes below set
     // their own Set-Cookie afterwards and overwrite this one.
-    const earlySession = authenticateSession(db, request);
+    const earlySession = authSession(request);
     if (earlySession?.sessionRenewed && earlySession.viaCookie) {
       response.setHeader('Set-Cookie', sessionCookieHeader(earlySession.sessionToken, { secure: isHttps }));
     }
@@ -260,7 +281,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
         bootstrapped,
         authenticated: Boolean(user),
         csrfToken: user?.session?.csrfToken || null,
-        user: user ? { id: user.id, displayName: user.display_name, role: user.role || 'member', isSiteOwner: Boolean(user.isSiteOwner), deviceId: user.deviceId || null } : null,
+        user: user ? { id: user.id, displayName: user.display_name, role: user.role || 'member', isSiteOwner: Boolean(user.isSiteOwner), hasRecoveryCode: Boolean(user.hasRecoveryCode), deviceId: user.deviceId || null } : null,
       });
     }
     if (path === '/workspace/bootstrap' && request.method === 'POST') {
@@ -375,7 +396,7 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
       return reply(201, { user: res.user, device: res.device, csrfToken: res.csrfToken });
     }
     // All cookie-authenticated mutations, not just workspace routes.
-    const session = authenticateSession(db, request);
+    const session = authSession(request);
     if (session && !verifyCsrf(request, session)) return reply(403, { error: 'csrf_invalid' });
     if (path === '/auth/recovery-code' && request.method === 'POST') {
       const user = authUser(request);
@@ -698,10 +719,10 @@ export function createApp({db, config, fetchImpl = fetch, pushImpl}) {
 
       try {
         const gRes = await fetchImpl(
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent?key=${encodeURIComponent(config.geminiApiKey)}`,
+          'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent',
           {
             method: 'POST',
-            headers: {'Content-Type': 'application/json'},
+            headers: {'Content-Type': 'application/json', 'x-goog-api-key': config.geminiApiKey},
             signal: AbortSignal.timeout(4500),
             body: JSON.stringify({
               contents: [{role: 'user', parts: [{text: prompt}]}],

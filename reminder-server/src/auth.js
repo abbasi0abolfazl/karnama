@@ -86,6 +86,7 @@ function createDeviceAndSession(db, { userId, deviceName, now = Date.now() }) {
 export function bootstrapOwner(db, { displayName, deviceName = 'مرورگر اصلی', bootstrapSecret = '', providedSecret = '' }) {
   const name = String(displayName || '').trim();
   if (!name) return { status: 400, error: 'display_name_required' };
+  if (name.length > 60) return { status: 400, error: 'invalid_display_name' };
   if (isWorkspaceBootstrapped(db)) return { status: 409, error: 'already_bootstrapped' };
   if (bootstrapSecret.length < 32) return { status: 503, error: 'bootstrap_not_configured' };
   if (!safeEqualStr(providedSecret, bootstrapSecret)) {
@@ -247,6 +248,7 @@ export function invitationInfo(db, { token }) {
 export function redeemInvitation(db, { token, displayName, deviceName = 'مرورگر جدید' }) {
   const name = String(displayName || '').trim();
   if (!name) return { status: 400, error: 'display_name_required' };
+  if (name.length > 60) return { status: 400, error: 'invalid_display_name' };
   const tokenHash = hashToken(token);
   const now = Date.now();
   db.exec('BEGIN IMMEDIATE');
@@ -371,9 +373,10 @@ export function authenticateSession(db, request) {
   const now = Date.now();
   const row = db.prepare(`
     SELECT s.id AS sessionId, s.user_id AS userId, s.device_id AS deviceId, s.csrf_token_hash AS csrfTokenHash,
-           s.expires_at AS expiresAt, s.revoked_at AS sessionRevokedAt,
-           d.status AS deviceStatus, d.display_name AS deviceName,
+           s.expires_at AS expiresAt, s.revoked_at AS sessionRevokedAt, s.last_seen_at AS lastSeenAt,
+           d.status AS deviceStatus, d.display_name AS deviceName, d.last_active_at AS deviceLastActiveAt,
            u.display_name AS displayName,
+           (u.recovery_code_hash IS NOT NULL) AS hasRecoveryCode,
            u.is_site_owner AS isSiteOwner, u.disabled_at AS disabledAt,
            wm.workspace_id AS workspaceId, wm.role AS role, wm.status AS memberStatus
     FROM auth_sessions s
@@ -402,18 +405,26 @@ export function authenticateSession(db, request) {
   // sessionRenewed is set, so the browser-side Max-Age slides too.
   let expiresAt = row.expiresAt;
   let sessionRenewed = false;
+  // Throttle activity writes: last_seen/last_active only move when the
+  // stored value is over 5 minutes old (sliding renewal above still
+  // writes immediately when an extension is due).
+  const activityStale = v => !v || now - Number(v) > 5 * 60 * 1000;
   if (expiresAt - now < SESSION_TTL_MS / 2) {
     expiresAt = now + SESSION_TTL_MS;
     sessionRenewed = true;
     db.prepare('UPDATE auth_sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?')
       .run(now, expiresAt, row.sessionId);
-  } else {
+  } else if (activityStale(row.lastSeenAt)) {
     db.prepare('UPDATE auth_sessions SET last_seen_at = ? WHERE id = ?').run(now, row.sessionId);
   }
-  db.prepare('UPDATE devices SET last_active_at = ? WHERE id = ?').run(now, row.deviceId);
+  if (activityStale(row.deviceLastActiveAt)) {
+    db.prepare('UPDATE devices SET last_active_at = ? WHERE id = ?').run(now, row.deviceId);
+  }
   const csrfToken = sessionCsrfToken(token);
+  const {lastSeenAt, deviceLastActiveAt, ...sessionRow} = row;
   return {
-    ...row,
+    ...sessionRow,
+    hasRecoveryCode: Boolean(row.hasRecoveryCode),
     isSiteOwner: Boolean(row.isSiteOwner),
     expiresAt,
     viaCookie,

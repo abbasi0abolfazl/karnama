@@ -93,6 +93,11 @@ function dateLabel(iso){
   if(o===0)return 'امروز'; if(o===1)return 'فردا'; if(o===-1)return 'دیروز';
   return fmtDay.format(new Date(iso+'T12:00:00'));
 }
+const fmtDayYear=new Intl.DateTimeFormat('fa-IR-u-ca-persian',{day:'numeric',month:'long',year:'numeric'});
+function dateLabelWithYear(iso){
+  if(!iso)return '';
+  return fmtDayYear.format(new Date(iso+'T12:00:00'));
+}
 function timeLabel(min){const h=Math.floor(min/60),m=min%60;return faNum(h)+':'+faNum(String(m).padStart(2,'0'));}
 function durLabel(min){
   if(min<60)return faNum(min)+' دقیقه';
@@ -551,7 +556,7 @@ function mergeActivity(history,reports,taskId){
    All sections below are the viewer's own open tasks (assignee 'me',
    not inbox); shared tasks assigned to others never surface here. */
 function isOwnOpenTask(t){
-  return !!t&&!t.done&&!t.inbox&&t.assignee==='me';
+  return !!t&&!t.done&&taskStatusOf(t)!=='canceled'&&!t.inbox&&t.assignee==='me';
 }
 function isTimelessTask(t){return !t.due&&!t.planned;}
 function isDeadlineOnlyTask(t){return !!t.due&&!t.planned;}
@@ -1532,7 +1537,12 @@ const NAV=[
 function renderNav(){
   const inbox=inboxTasks().length;
   const current=ui.view==='task'?(ui.prevView||'today'):ui.view;
-  const activeView=current==='workspace'?'workspaces':current;
+  // Exactly one sidebar highlight: an open workspace highlights its own
+  // sidebar entry, not also the «فضاها» nav item. The mobile bottom nav
+  // keeps its previous behaviour (bottomActive below).
+  const roomActive=current==='workspace'&&DB.workspaces.some(w=>w.id===ui.room);
+  const activeView=current==='workspace'?(roomActive?'__room__':'workspaces'):current;
+  const bottomActive=current==='workspace'?'workspaces':current;
   const item=n=>'<button type="button" class="nav-item'+(activeView===n.id?' active':'')+'" data-nav="'+n.id+'" '+(activeView===n.id?'aria-current="page"':'')+' title="'+n.label+'">'+ic(n.icon)+'<span>'+n.label+'</span>'+
     (n.badge&&n.badge()?'<span class="badge" aria-label="'+faNum(n.badge())+' کار دریافتی">'+faNum(n.badge())+'</span>':'')+'</button>';
   $('#sideNav').innerHTML=
@@ -1540,10 +1550,19 @@ function renderNav(){
       '<button type="button" class="btn primary side-add" data-action="new-task" title="افزودن کار (n)">'+ic('plus','sm')+'<span>افزودن کار</span></button>'+
       '<button type="button" class="btn mic-btn side-mic" data-action="voice-new" aria-label="ضبط صدا و افزودن کار با گفتار" title="ضبط صدا">'+ic('mic','sm')+'</button>'+
     '</div>'+
-    NAV.map(item).join('');
+    NAV.map(item).join('')+
+    '<div class="nav-sec-row"><span class="nav-sec">فضاها</span>'+
+      '<button type="button" class="nav-sec-add" data-action="new-workspace" title="فضای کاری جدید" aria-label="فضای کاری جدید">'+ic('plus','sm')+'<span>جدید</span></button></div>'+
+    DB.workspaces.map(w=>{
+      const open=DB.tasks.filter(t=>t.ws===w.id&&!isTaskClosed(t)).length;
+      const active=roomActive&&ui.room===w.id;
+      return '<button type="button" class="nav-item side-ws'+(active?' active':'')+'" data-action="room-go" data-id="'+esc(w.id)+'" '+(active?'aria-current="page"':'')+' title="'+esc(w.name)+'">'+
+        '<span class="dot" style="background:'+safeColor(w.color)+'"></span><span class="ws-name">'+esc(w.name)+'</span>'+
+        (open?'<span class="badge" aria-label="'+faNum(open)+' کار باز">'+faNum(open)+'</span>':'')+'</button>';
+    }).join('');
   // Mobile V2: Today, Tasks, central Add, Calendar, More (RTL).
   const main=[NAV[0],NAV[1],null,NAV[2]];
-  const moreActive=['habits','projects','workspaces','review','report','settings'].includes(activeView);
+  const moreActive=['habits','projects','workspaces','review','report','settings'].includes(bottomActive);
   const moreOpen=$('#dialogWrap').classList.contains('open')&&$('#dialogBox').classList.contains('mobile-more-dialog');
   $('#bottomNav').innerHTML=main.map(n=>n?
     '<button type="button" class="'+(activeView===n.id?'active':'')+'" data-nav="'+n.id+'" '+(activeView===n.id?'aria-current="page"':'')+'>'+ic(n.icon)+'<span>'+n.label+'</span>'+
@@ -2069,12 +2088,12 @@ function viewToday(){
   const nearCol=todayIsCollapsed('near');
   const nearDueHTML=nearDue.length?'<section aria-label="سررسید نزدیک">'+
     '<button type="button" class="today-collapse-btn" data-action="today-collapse" data-sec="near" aria-expanded="'+String(!nearCol)+'"><span>'+ic('cal','sm')+' سررسید نزدیک ('+faNum(nearDue.length)+')</span><span>'+(nearCol?'+':'−')+'</span></button>'+
-    (nearCol?'':'<div class="card" style="padding:8px 14px"><div style="display:flex;justify-content:flex-end;margin-bottom:4px"><button type="button" class="more" data-action="go-deadline">همهٔ سررسیدها در کارها</button></div>'+nearDue.map(t=>taskRow(t,{countdown:true})).join('')+'</div>')+'</section>':'';
+    (nearCol?'':'<div class="card" style="padding:8px 14px"><div style="display:flex;justify-content:flex-end;margin-bottom:4px"><button type="button" class="more" data-action="go-deadline">همهٔ سررسیدهای نزدیک در کارها</button></div>'+nearDue.map(t=>taskRow(t,{countdown:true})).join('')+'</div>')+'</section>':'';
   const ifTime=ifTimeTasks(DB.tasks,today).filter(t=>!inProgressIds.has(t.id)&&wsMatch(t));
   const ifCol=todayIsCollapsed('iftime');
   const ifTimeHTML=ifTime.length?'<section aria-label="اگر وقت شد">'+
     '<button type="button" class="today-collapse-btn" data-action="today-collapse" data-sec="iftime" aria-expanded="'+String(!ifCol)+'"><span>'+ic('flag','sm')+' اگر وقت شد ('+faNum(ifTime.length)+')</span><span>'+(ifCol?'+':'−')+'</span></button>'+
-    (ifCol?'':'<div class="card" style="padding:8px 14px">'+ifTime.slice(0,3).map(t=>taskRow(t)).join('')+'</div>')+'</section>':'';
+    (ifCol?'':'<div class="card" style="padding:8px 14px">'+(ifTime.length>3?'<div style="display:flex;justify-content:flex-end;margin-bottom:4px"><button type="button" class="more" data-action="go-iftime">همهٔ «اگر وقت شد» در کارها</button></div>':'')+ifTime.slice(0,3).map(t=>taskRow(t)).join('')+'</div>')+'</section>':'';
   const doneCol=todayIsCollapsed('done');
   const doneHTML=done.length
     ?'<button type="button" class="today-collapse-btn" data-action="today-collapse" data-sec="done" aria-expanded="'+String(!doneCol)+'"><span>انجام‌شده ('+faNum(done.length)+')</span><span>'+(doneCol?'+':'−')+'</span></button>'+
@@ -2088,12 +2107,21 @@ function viewToday(){
       '<div class="triage-actions"><button type="button" class="btn primary sm" data-action="accept-task" data-id="'+esc(t.id)+'">'+ic('check','sm')+'پذیرش و افزودن به کارهای من</button>'+
       '<button type="button" class="btn ghost sm" data-action="return-task" data-id="'+esc(t.id)+'">بازگرداندن برای شفاف‌سازی</button></div></div>').join('')+'</section>':'';
   const timedDoneToday=scheduledTasksOn(today,{includeDone:true}).filter(wsMatch).some(t=>isTaskClosed(t));
+  // The calendar workspace toggles also filter Today's agenda
+  // (scheduledTasksOn). Say so on Today, with a one-tap reset, instead
+  // of silently showing a partial day.
+  const hiddenWs=DB.workspaces.filter(w=>ui.calVisible[w.id]===false);
+  const hiddenWsHTML=hiddenWs.length
+    ?'<div class="privacy-note" role="note">'+ic('alert','sm')+
+      '<span>در برنامهٔ زمانی امروز، '+(hiddenWs.length===1?'فضای «'+esc(hiddenWs[0].name)+'» پنهان است':faNum(hiddenWs.length)+' فضا پنهان‌اند')+' (فیلتر تقویم)؛ کارهای زمان‌دار آن در این برنامه دیده نمی‌شوند.</span>'+
+      '<button type="button" class="btn ghost sm" data-action="cal-show-all">نمایش همهٔ فضاها</button></div>'
+    :'';
   const doneToggleToday=timedDoneToday?'<button type="button" class="ws-toggle" data-action="cal-toggle-done" aria-pressed="'+(ui.calShowDone!==false)+'" style="min-height:32px;padding:3px 10px;font-size:12px">انجام‌شده‌ها</button>':'';
   return '<div class="page-head"><div><h1>'+fullLabel(BASE)+'</h1><div class="sub">'+faNum(open.length)+' کار باز برای امروز'+(inProgress.length?' · '+faNum(inProgress.length)+' در حال انجام':'')+(overdue.length?' · '+faNum(overdue.length)+' عقب‌افتاده':'')+'</div></div>'+
     '<button type="button" class="btn ghost sm" data-action="today-wrapup" style="min-height:44px">جمع‌بندی پایان روز</button></div>'+
     nowHTML+quickLogHTML+
     '<div class="today-grid"><section id="today-agenda" aria-label="برنامهٔ زمانی امروز"><div class="sec-head"><h2 class="sec">'+ic('clock')+'برنامهٔ زمانی امروز</h2>'+
-    '<div style="display:flex;gap:8px;align-items:center">'+doneToggleToday+'<button type="button" class="more" data-action="new-task-slot" data-date="'+today+'">+ کار جدید</button></div></div>'+agendaHTML(today)+'</section>'+
+    '<div style="display:flex;gap:8px;align-items:center">'+doneToggleToday+'<button type="button" class="more" data-action="new-task-slot" data-date="'+today+'">+ کار جدید</button></div></div>'+hiddenWsHTML+agendaHTML(today)+'</section>'+
     '<div class="col-stack">'+
       focusHTML+triage+habitsHTML+inProgressHTML+overdueHTML+
       '<section aria-label="کارهای امروز"><div class="sec-head"><h2 class="sec">'+ic('tasks')+'کارهای امروز</h2></div>'+
@@ -2118,10 +2146,36 @@ function normSearchFa(s){
     .trim()
     .toLowerCase();
 }
+/* Today «همه» destinations: the preset recomputes exactly the set the
+   Today section shows (same eligibility + dedup), so landing in Tasks
+   never shows a different set. Returns null for non-exact presets. */
+function exactPresetIds(preset){
+  const today=dstr(0);
+  if(preset==='near-deadline'||preset==='iftime'||preset==='in-progress'){
+    const inProgress=DB.tasks.filter(t=>isTodayEligible(t)&&taskStatusOf(t)==='in_progress');
+    if(preset==='in-progress')return new Set(inProgress.map(t=>t.id));
+    if(preset==='iftime'){
+      const ipIds=new Set(inProgress.map(t=>t.id));
+      return new Set(ifTimeTasks(DB.tasks,today).filter(t=>!ipIds.has(t.id)).map(t=>t.id));
+    }
+    const todays=DB.tasks.filter(t=>isTodayEligible(t)&&taskCoversDate(t,today));
+    const shownIds=new Set([...todays,...overdueTasks(DB.tasks,today),...inProgress].map(t=>t.id));
+    return new Set(nearDeadlineTasks(DB.tasks,today,shownIds).map(t=>t.id));
+  }
+  if(preset==='inbox-open')return new Set(inboxTasks().map(t=>t.id));
+  return null;
+}
+const EXACT_PRESET_LABELS={'near-deadline':'سررسید نزدیک (همهٔ بخش امروز)','iftime':'اگر وقت شد','in-progress':'در حال انجام','inbox-open':'دریافتی‌های جدید'};
+function resetTaskFilters(){
+  ui.query='';ui.filters={ws:'',project:'',status:'',date:'',reminder:'',sort:'due'};
+  ui.timeFilter='all';ui.tasksPreset='';ui.deadlineFor=null;
+}
 function filteredTasks(){
   const f=ui.filters;
   const qNorm=normSearchFa(ui.query);
+  const exactIds=exactPresetIds(ui.tasksPreset);
   let list=DB.tasks.filter(t=>{
+    if(exactIds&&!exactIds.has(t.id))return false;
     if(ui.taskTab==='mine'&&!(t.assignee==='me'&&!t.inbox))return false;
     if(ui.taskTab==='inbox'&&!t.inbox)return false;
     if(ui.taskTab==='delegated'&&!t.delegated)return false;
@@ -2174,6 +2228,7 @@ function activeFilterChips(){
   if(f.date)add('date',{today:'امروز',week:'هفت روز آینده',overdue:'گذشته از مهلت',none:'بدون تاریخ'}[f.date]);
   if(f.reminder)add('reminder',f.reminder==='yes'?'دارای یادآور':'بدون یادآور');
   if(f.sort!=='due')add('sort','مرتب‌سازی: '+(f.sort==='title'?'عنوان':'فضای کاری'));
+  if(ui.tasksPreset)add('preset',EXACT_PRESET_LABELS[ui.tasksPreset]||{overdue:'عقب‌افتاده‌ها',sooner:'فقط فوری (زودتر)',noproject:'بدون پروژه'}[ui.tasksPreset]||ui.tasksPreset);
   if(!chips.length)return '';
   return '<div class="filter-chips" aria-label="فیلترهای فعال">'+chips.join('')+'<button type="button" class="clear-all" data-action="clear-filters">پاک کردن همه</button></div>';
 }
@@ -2286,6 +2341,7 @@ function viewTasks(){
   const inbox=inboxTasks().length;
   const delegated=DB.tasks.filter(t=>t.delegated&&!isTaskClosed(t)).length;
   const mine=DB.tasks.filter(t=>t.assignee==='me'&&!t.inbox&&!isTaskClosed(t)).length;
+  const allOpen=DB.tasks.filter(t=>!isTaskClosed(t)).length;
   const list=filteredTasks();
   const activeCount=Object.entries(ui.filters).filter(([k,v])=>v&&!(k==='sort'&&v==='due')).length;
   const group=tasksGetGroup();
@@ -2349,7 +2405,7 @@ function viewTasks(){
       '<div class="triage-actions" style="padding:0 50px 10px"><button type="button" class="btn primary sm" data-action="accept-task" data-id="'+esc(t.id)+'">'+ic('check','sm')+'پذیرش</button>'+
       '<button type="button" class="btn ghost sm" data-action="return-task" data-id="'+esc(t.id)+'">بازگرداندن برای شفاف‌سازی</button></div></div>').join('')+'</div>';
   }else{
-    const rowOpts={showAssignee:ui.taskTab==='delegated',age:ui.timeFilter==='timeless',countdown:ui.timeFilter==='deadline'};
+    const rowOpts={showAssignee:ui.taskTab==='delegated'||ui.taskTab==='all',age:ui.timeFilter==='timeless',countdown:ui.timeFilter==='deadline'||ui.tasksPreset==='near-deadline'};
     const open=list.filter(t=>!isTaskClosed(t)),done=list.filter(t=>t.done),canceled=list.filter(t=>isTaskCanceled(t));
     let openHTML='';
     if(ui.taskTab==='delegated'){
@@ -2395,6 +2451,7 @@ function viewTasks(){
   return '<div class="page-head"><div><h1>کارها</h1></div></div>'+
     '<div class="toolbar" role="group" aria-label="نمای اصلی کارها">'+
       '<div class="segmented" role="tablist" aria-label="دستهٔ کارها">'+
+        '<button type="button" role="tab" aria-selected="'+(ui.taskTab==='all')+'" class="'+(ui.taskTab==='all'?'active':'')+'" data-action="task-tab" data-tab="all">همه <span class="cnt">'+faNum(allOpen)+'</span></button>'+
         '<button type="button" role="tab" aria-selected="'+(ui.taskTab==='mine')+'" class="'+(ui.taskTab==='mine'?'active':'')+'" data-action="task-tab" data-tab="mine">کارهای من <span class="cnt">'+faNum(mine)+'</span></button>'+
         '<button type="button" role="tab" aria-selected="'+(ui.taskTab==='inbox')+'" class="'+(ui.taskTab==='inbox'?'active':'')+'" data-action="task-tab" data-tab="inbox">دریافتی '+(inbox?'<span class="cnt">'+faNum(inbox)+'</span>':'')+'</button>'+
         '<button type="button" role="tab" aria-selected="'+(ui.taskTab==='delegated')+'" class="'+(ui.taskTab==='delegated'?'active':'')+'" data-action="task-tab" data-tab="delegated">واگذارشده <span class="cnt">'+faNum(delegated)+'</span></button>'+
@@ -3224,7 +3281,9 @@ function viewReview(){
     :'';
 
   const unfinished=(wOff===0?reviewUnfinished(DB.tasks,dstr(0)):reviewUnfinished(DB.tasks,wb.endIso)).filter(wsMatch);
-  const upcoming=filteredAll.filter(t=>!isTaskClosed(t)&&t.due&&offOf(t.due)>=1&&offOf(t.due)<=7).sort((a,b)=>a.due.localeCompare(b.due));
+  // Same eligibility as «ناتمام‌ها» (reviewUnfinished): own, non-inbox
+  // tasks only — not tasks assigned to other members.
+  const upcoming=filteredAll.filter(t=>!isTaskClosed(t)&&!t.inbox&&t.assignee==='me'&&t.due&&offOf(t.due)>=1&&offOf(t.due)<=7).sort((a,b)=>a.due.localeCompare(b.due));
   const wsList=ui.reviewWs?DB.workspaces.filter(w=>w.id===ui.reviewWs):DB.workspaces;
   const maxOpen=Math.max(1,...wsList.map(w=>filteredAll.filter(t=>t.ws===w.id&&!isTaskClosed(t)).length));
   const wsMins=wsList.map(w=>({w,min:reviewScheduledMinInRange(filteredAll.filter(t=>t.ws===w.id),wb.startIso,wb.endIso),open:filteredAll.filter(t=>t.ws===w.id&&!isTaskClosed(t)).length}));
@@ -3250,8 +3309,9 @@ function viewReview(){
       stagnantHTML+
     '</div><div class="col-stack">'+
       '<section aria-label="پایبندی به عادت‌ها"><div class="sec-head"><h2 class="sec">پایبندی به عادت‌ها</h2></div><div class="card">'+
-      habitsActive.map(h=>{const pr=habitWeeklyProgress(h,wb.endIso);const pct=Math.round(pr.done/pr.target*100);
-        return '<div class="bar-row"><span>'+esc(h.name)+'</span><span class="bar-track"><i style="width:'+Math.min(100,pct)+'%;background:var(--lime)"></i></span><span class="muted">'+faNum(pr.done)+'/'+faNum(pr.target)+'</span></div>';}).join('')+
+      (habitsActive.length?habitsActive.map(h=>{const pr=habitWeeklyProgress(h,wb.endIso);const pct=Math.round(pr.done/pr.target*100);
+        return '<div class="bar-row"><span>'+esc(h.name)+'</span><span class="bar-track"><i style="width:'+Math.min(100,pct)+'%;background:var(--lime)"></i></span><span class="muted">'+faNum(pr.done)+'/'+faNum(pr.target)+'</span></div>';}).join('')
+        :'<p class="small muted" style="margin:0">هنوز عادت فعالی ثبت نشده است.</p>')+
       '</div></section>'+
       '<section aria-label="توزیع زمان بر اساس فضا"><div class="sec-head"><h2 class="sec">توزیع زمان بر اساس فضا</h2></div><div class="card">'+
       wsMins.map(({w,min,open})=>
@@ -3428,7 +3488,7 @@ function settingsAccountHTML(){
       '<div class="grow"><b>'+esc(name)+'</b><div class="small muted" id="accountInfo">'+esc(accountSummary())+'</div></div>'+
       setChipHTML('account')+'</div>')+
     setCard('بازیابی', setRow('کد بازیابی حساب',
-      'اگر همهٔ دستگاه‌های جفت‌شده را از دست بدهید، این کد تنها راه برگشت به حساب است. کد تازه، کد قبلی را باطل می‌کند و فقط یک بار نمایش داده می‌شود.',
+      'وضعیت: '+(CURRENT_USER?.hasRecoveryCode===true?'کد بازیابی دارد':CURRENT_USER?.hasRecoveryCode===false?'کد بازیابی ندارد':'وضعیت کد بازیابی نامشخص است')+'. اگر همهٔ دستگاه‌های جفت‌شده را از دست بدهید، این کد تنها راه برگشت به حساب است. کد تازه، کد قبلی را باطل می‌کند و فقط یک بار نمایش داده می‌شود.',
       '<div class="set-actions"><button type="button" class="btn primary" data-action="recovery-generate">'+ic('lock','sm')+'ساخت کد بازیابی</button></div>',true))+
     dangerZoneHTML(setRow('خروج از حساب',
       'فقط از این دستگاه خارج می‌شوید؛ دستگاه‌های دیگر جفت‌شده می‌مانند.',
@@ -4908,7 +4968,10 @@ function viewTaskDetail(){
   if(team)metaBits.push('<span class="m">'+ic('users','sm')+'تیم '+esc(team.name)+'</span>');
   if(w.shared)metaBits.push('<span class="m">مسئول: '+esc(assigneeName)+'</span>');
   if(w.shared)metaBits.push('<span class="m">سازنده: '+esc(creatorName)+'</span>');
-  metaBits.push('<span class="m">'+ic('cal','sm')+'سررسید: '+(t.due?esc(dateLabel(t.due)):'ندارد')+'</span>');
+  const dueOff=t.due?offOf(t.due):null;
+  const dueCountdown=(t.due&&!isTaskClosed(t))
+    ?' ('+(dueOff<0?faNum(-dueOff)+' روز گذشته':dueOff===0?'امروز سررسید است':dueOff===1?'۱ روز مانده':faNum(dueOff)+' روز مانده')+')':'';
+  metaBits.push('<span class="m">'+ic('cal','sm')+'سررسید: '+(t.due?esc(dateLabelWithYear(t.due))+dueCountdown:'ندارد')+'</span>');
   metaBits.push('<span class="m">'+ic('lock','sm')+'برنامهٔ شخصی من: '+(t.planned?esc(dateLabel(t.planned)):'برنامه‌ریزی نشده')+'</span>');
   if(t.recurrence)metaBits.push('<span class="m">'+ic('repeat','sm')+esc(t.recurrence)+'</span>');
   if(w.shared&&t.assignmentStatus&&t.assignmentStatus!=='none')
@@ -5031,7 +5094,13 @@ function viewTaskDetail(){
   const inlinePlanHTML=canStatus
     ?'<div class="td-side-field"><label class="f" for="td-plan-day">'+ic('lock','sm')+' برنامهٔ شخصی من</label>'+
       kDatePicker('td-plan',t.planned||'','',{label:'تاریخ انجام',clear:true})+
-      '<button type="button" class="btn ghost sm" id="td-plan-save" style="margin-top:6px">ذخیرهٔ تاریخ انجام</button></div>'
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">'+
+      '<button type="button" class="btn ghost sm" id="td-plan-save">ذخیرهٔ تاریخ انجام</button>'+
+      (!isTaskClosed(t)
+        ?'<button type="button" class="btn ghost sm" data-action="plan-today" data-id="'+esc(t.id)+'">امروز</button>'+
+         '<button type="button" class="btn ghost sm" data-action="plan-week" data-id="'+esc(t.id)+'">این هفته</button>'
+        :'')+
+      '</div></div>'
     :'';
   const inlineDueHTML=canManage
     ?'<div class="td-side-field"><label class="f" for="td-due-day">سررسید (مشترک)</label>'+
@@ -6034,7 +6103,7 @@ document.addEventListener('click',e=>{
   switch(a){
     case 'go':go(el.dataset.view);break;
     case 'retry-sync':retrySaveOrSync();break;
-    case 'go-inbox':ui.taskTab='inbox';go('tasks');break;
+    case 'go-inbox':resetTaskFilters();ui.taskTab='inbox';ui.tasksPreset='inbox-open';go('tasks');break;
     case 'more':openMore();break;
     case 'voice-new':openTaskForm(null,null,{voice:true});break;
     case 'voice-modal':toggleVoice();break;
@@ -6117,7 +6186,7 @@ document.addEventListener('click',e=>{
     case 'close-anyway':applyTaskStatus(taskById(id),'done',true);break;
     case 'close-cancel':ui.closeWarnTaskId=null;render();break;
     case 'td-go-ws':ui.room=id;ui.roomDetail='overview';go('workspace');break;
-    case 'td-go-proj':ui.taskTab='mine';ui.filters.project=id;go('tasks');break;
+    case 'td-go-proj':resetTaskFilters();ui.taskTab='all';ui.filters.project=id;ui.filters.ws=projById(id)?.ws||'';go('tasks');break;
     case 'td-title-edit':ui.tdEditingTitle=true;render();break;
     case 'td-title-cancel':ui.tdEditingTitle=false;render();break;
     case 'td-quick-complete':{
@@ -6165,9 +6234,13 @@ document.addEventListener('click',e=>{
       ui.calMonthOffset=0;ui.calDayOffset=0;ui.calWeekOffset=0;render();break;}
     case 'task-tab':ui.taskTab=el.dataset.tab;render();break;
     case 'time-filter':ui.timeFilter=el.dataset.filter;ui.deadlineFor=null;render();break;
-    case 'go-timeless':ui.taskTab='mine';ui.timeFilter='timeless';go('tasks');break;
-    case 'go-deadline':ui.taskTab='mine';ui.timeFilter='deadline';go('tasks');break;
-    case 'go-in-progress':ui.taskTab='mine';ui.timeFilter='all';ui.filters.status='in_progress';go('tasks');break;
+    // Today «همه» links land on exactly the set the section showed
+    // (exact presets), with stale filters/search cleared first.
+    // go-timeless is kept as an alias of the «اگر وقت شد» destination.
+    case 'go-iftime':
+    case 'go-timeless':resetTaskFilters();ui.taskTab='mine';ui.tasksPreset='iftime';go('tasks');break;
+    case 'go-deadline':resetTaskFilters();ui.taskTab='mine';ui.tasksPreset='near-deadline';go('tasks');break;
+    case 'go-in-progress':resetTaskFilters();ui.taskTab='all';ui.tasksPreset='in-progress';go('tasks');break;
     case 'toggle-sooner':{
       const t=taskById(id);if(!t||!canToggleSooner(t))break;
       t.sooner=!t.sooner;save();render();
@@ -6197,10 +6270,12 @@ document.addEventListener('click',e=>{
     case 'open-filters':openFilters();break;
     case 'open-tasks-mobile-filters':openTasksMobileFilterSheet();break;
     case 'clear-filter':{
-      const k=el.dataset.k;ui.filters[k]=(k==='sort'?'due':'');render();break;}
+      const k=el.dataset.k;
+      if(k==='preset')ui.tasksPreset='';
+      else ui.filters[k]=(k==='sort'?'due':'');
+      render();break;}
     case 'clear-filters':
-      ui.filters={ws:'',project:'',status:'',date:'',reminder:'',sort:'due'};
-      ui.query='';ui.timeFilter='all';ui.deadlineFor=null;
+      resetTaskFilters();
       closeDialog();render();break;
     case 'cal-tab':ui.calTab=el.dataset.tab;render();break;
     case 'cal-gantt-toggle':ui.calMonthGantt=!ui.calMonthGantt;render();break;
@@ -6242,6 +6317,7 @@ document.addEventListener('click',e=>{
     }
     case 'cal-toggle-done':ui.calShowDone=!(ui.calShowDone!==false);render();break;
     case 'cal-ws':ui.calVisible[id]=!(ui.calVisible[id]!==false);render();break;
+    case 'cal-show-all':DB.workspaces.forEach(w=>{ui.calVisible[w.id]=true;});render();break;
     case 'new-task-slot':{
       const pDate=el.dataset.date||null;
       const pStart=el.dataset.start!==undefined&&el.dataset.start!==''?+el.dataset.start:null;
@@ -6271,7 +6347,7 @@ document.addEventListener('click',e=>{
     case 'proj-pin':projPinToggle(id);render();break;
     case 'proj-arch-toggle':ui.projArchExpanded=!ui.projArchExpanded;render();break;
     case 'proj-summary':openProjectSummary(id);break;
-    case 'proj-go-tasks':{closeDialog();ui.taskTab='mine';ui.filters.project=id;go('tasks');break;}
+    case 'proj-go-tasks':{closeDialog();resetTaskFilters();ui.taskTab='all';ui.filters.project=id;ui.filters.ws=projById(id)?.ws||'';go('tasks');break;}
     case 'proj-add-task':{
       const pr=projById(id);closeDialog();
       if(pr)openTaskForm(null,pr.ws,{project:pr.id});break;
@@ -6531,7 +6607,9 @@ document.addEventListener('click',e=>{
       h.weeklyDone=habitWeeklyProgress(h,dstr(0)).done;
       save({silentPending:true});render();break;}
     case 'open-project':
-      ui.taskTab='mine';ui.filters.project=id;go('tasks');break;
+      // All project tasks the user can see (incl. assigned to others,
+      // as counted on the project card), no stale filters/search.
+      resetTaskFilters();ui.taskTab='all';ui.filters.project=id;ui.filters.ws=projById(id)?.ws||'';go('tasks');break;
     case 'new-project':openProjectForm(id||null,null);break;
     case 'edit-project':{const p=projById(id);if(p)openProjectForm(p.ws,p);break;}
     case 'archive-project':setProjectArchived(id,true);break;
@@ -7343,6 +7421,12 @@ async function syncNowLocked(force){
     }else if(status===409&&data?.error==='sync_base_conflict'){
       noteSyncFailure('نسخهٔ سرور تغییر کرد؛ تلاش برای ادغام دوباره.',sentSeq);
       if(syncFailCount<2){clearTimeout(syncTimer);syncTimer=setTimeout(syncNow,250);}
+    }else if(status===429){
+      const retrySec=Math.max(5,Math.min(120,Number(data?.retryAfter)||30));
+      noteSyncFailure('درخواست‌های همگام‌سازی زیاد شده است؛ کمی صبر کنید و دوباره تلاش می‌شود.',sentSeq);
+      renderSyncNotice({synced:false});
+      clearTimeout(syncTimer);
+      syncTimer=setTimeout(()=>syncNow(true),retrySec*1000);
     }else if(status===401){
       resetInMemorySession();
       setSync('نشست منقضی شده — دوباره وارد شوید',true);
@@ -7422,6 +7506,7 @@ async function pullState(){
     const {status,data}=await api('/api/v5/state?since='+encodeURIComponent(SYNC_VERSION||0));
     if(myEpoch!==authEpoch||CURRENT_USER?.id!==myUser)return;
     if(status===401){resetInMemorySession();render();showAuth(true,true);return;}
+    if(status===429){setSync('درخواست‌های همگام‌سازی زیاد شده است؛ کمی صبر کنید.',true);return;}
     if(status===200&&data.state&&!data.unchanged){
       if(localChangeSeq!==mySeq||hasUnsyncedLocal(myUser)||LOCAL_SAVE_FAILED)return;
       const pullRes=await acceptServerSnapshot(myUser,data,myRaw,mySeq);
@@ -7518,6 +7603,7 @@ async function generateRecoveryCode(){
     const {status,data}=await api('/auth/recovery-code',{method:'POST',body:'{}'});
     if(status>=300||!data.recoveryCode){toast('ساخت کد بازیابی ناموفق بود؛ دوباره تلاش کنید.');return;}
     const code=String(data.recoveryCode);
+    if(CURRENT_USER)CURRENT_USER.hasRecoveryCode=true;
     openDialog(closeX+'<h2>کد بازیابی حساب</h2>'+
     '<p class="small muted">این کد فقط همین یک بار نمایش داده می‌شود و بعداً قابل مشاهده نیست. اگر همهٔ دستگاه‌ها را از دست بدهید، با همین کد دوباره وارد حساب‌تان می‌شوید.</p>'+
     '<div class="field" style="margin-top:14px"><label class="f" for="recoveryCodeOut">کد بازیابی شما</label>'+
@@ -7776,7 +7862,7 @@ function authLoginHTML(){
     '<input id="authInviteName" name="displayName" type="text" maxlength="60" autocomplete="name" placeholder="مثلاً: سارا محمدی" aria-describedby="authInviteNameErr">'+
     authErrHTML('authInviteNameErr')+'</div>'+
     '<div class="field"><label for="authInviteToken">کد دعوت</label>'+
-    '<div class="auth-input-wrap has-eye"><input class="auth-token" id="authInviteToken" name="token" type="password" dir="ltr" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Paste the invite code" aria-describedby="authInviteHint authInviteTokenErr">'+
+    '<div class="auth-input-wrap has-eye"><input class="auth-token" id="authInviteToken" name="token" type="password" dir="ltr" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="کد دعوت را اینجا بچسبانید" aria-describedby="authInviteHint authInviteTokenErr">'+
     authEyeHTML('authInviteToken','کد دعوت')+'</div>'+
     '<p class="auth-hint" id="authInviteHint">اگر لینک دعوت دارید، همان لینک را باز کنید؛ دیگر نیازی به وارد کردن کد نیست.</p>'+
     authErrHTML('authInviteTokenErr')+'</div>'+

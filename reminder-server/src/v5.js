@@ -391,7 +391,30 @@ async function readJsonBody(request, ctx) {
   try { return JSON.parse(text); } catch { throw bad('invalid_json'); }
 }
 
-export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null, onSync = null}) {
+export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null, onSync = null,
+  syncRateCapacity = 240, syncRateRefillPerSec = 4}) {
+  // Per-user token bucket for the HTTP state/sync routes only. MCP
+  // writes go through mcpDomain (not this handler) and SSE is a
+  // separate long-lived stream, so neither is throttled here. The
+  // defaults (240 burst, 4/s refill) sit far above legit multi-device
+  // sync bursts: each client edit costs ~2 requests, debounced.
+  const syncBuckets = new Map();
+  function allowSyncRequest(userId) {
+    const capacity = Math.max(1, Number(syncRateCapacity) || 240);
+    const refill = Math.max(0.01, Number(syncRateRefillPerSec) || 4);
+    const now = Date.now();
+    if (syncBuckets.size > 10000) {
+      for (const [id, b] of syncBuckets) {
+        if (b.tokens + ((now - b.last) / 1000) * refill >= capacity) syncBuckets.delete(id);
+      }
+    }
+    let bucket = syncBuckets.get(userId);
+    if (!bucket) { bucket = {tokens: capacity, last: now}; syncBuckets.set(userId, bucket); }
+    bucket.tokens = Math.min(capacity, bucket.tokens + ((now - bucket.last) / 1000) * refill);
+    bucket.last = now;
+    if (bucket.tokens >= 1) { bucket.tokens -= 1; return {ok: true}; }
+    return {ok: false, retryAfter: Math.max(1, Math.ceil((1 - bucket.tokens) / refill))};
+  }
   // onSync(userId): called after a successful state sync commits (outside
   // the transaction), e.g. to push V5 blocks to Google Calendar. Errors
   // are the caller's problem and never fail the sync response.
@@ -2565,12 +2588,21 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         }
         return null;
       };
+      // A refused delete of a visible entity is never silent: the
+      // client already removed it locally, so warn (existing warnings
+      // UI) and the adopted server state brings it back. Unknown,
+      // already-deleted, or inaccessible ids stay silent (no leak,
+      // idempotent stale-client deletes do not spam).
+      const warnDeleteRejected = (id, label) => warn(syncCtx, 'delete_rejected', id,
+        `حذف ${label} انجام نشد؛ اجازهٔ حذف آن را ندارید و مورد سر جایش ماند.`);
       for (const ref of deleted.projects ?? []) {
         const project = resolveDeleted('projects', ref, accessible.map(w => `project:${w.id}`));
         if (!project || project.deleted_at) continue;
         const ws = workspaceById(project.workspace_id);
         if (!canAccess(ws, user.id)) continue;
-        if (project.created_by !== user.id && !isWsOwner(ws, user.id)) continue;
+        if (project.created_by !== user.id && !isWsOwner(ws, user.id)) {
+          warnDeleteRejected(project.id, `پروژهٔ «${project.name}»`); continue;
+        }
         // A project still referenced by live tasks is kept, with a
         // warning, instead of silently unlinking those tasks.
         const referencing = get(
@@ -2589,7 +2621,14 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       }
       for (const ref of deleted.blocks ?? []) {
         const block = resolveDeleted('time_blocks', ref, [`block:${user.id}`]);
-        if (!block || block.deleted_at || block.owner_id !== user.id) continue;
+        if (!block || block.deleted_at) continue;
+        if (block.owner_id !== user.id) {
+          const bws = workspaceById(block.workspace_id);
+          if (block.visibility === 'shared' && canAccess(bws, user.id)) {
+            warnDeleteRejected(block.id, `بلوک «${block.title}»`);
+          }
+          continue;
+        }
         run('UPDATE time_blocks SET deleted_at = ?, version = version + 1, updated_at = ? WHERE id = ?',
           nowMs(), nowMs(), block.id);
         run('UPDATE private_plans SET block_id = NULL WHERE block_id = ?', block.id);
@@ -2608,7 +2647,9 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         if (!task || task.deleted_at) continue;
         const ws = workspaceById(task.workspace_id);
         if (!canAccess(ws, user.id)) continue;
-        if (task.creator_id !== user.id && !isWsOwner(ws, user.id)) continue;
+        if (task.creator_id !== user.id && !isWsOwner(ws, user.id)) {
+          warnDeleteRejected(task.id, `کار «${task.title}»`); continue;
+        }
         run('UPDATE tasks SET deleted_at = ?, version = version + 1, updated_at = ? WHERE id = ?',
           nowMs(), nowMs(), task.id);
         history(task.id, user.id, 'deleted');
@@ -2622,7 +2663,9 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         if (!task) continue;
         const ws = workspaceById(task.workspace_id);
         if (!canAccess(ws, user.id)) continue;
-        if (!canEditSubtasks(task, ws, user.id) && subtask.created_by !== user.id) continue;
+        if (!canEditSubtasks(task, ws, user.id) && subtask.created_by !== user.id) {
+          warnDeleteRejected(subtask.id, `زیرکار «${subtask.title}»`); continue;
+        }
         run('UPDATE subtasks SET deleted_at = ?, version = version + 1, updated_at = ? WHERE id = ?',
           nowMs(), nowMs(), subtask.id);
         history(task.id, user.id, 'subtask_deleted', subtask.title);
@@ -2632,8 +2675,13 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
         const report = resolveDeleted('task_reports', ref, [`report:${user.id}`]);
         // Only the author deletes a report — not the workspace owner,
         // not the task creator.
-        if (!report || report.deleted_at || report.author_id !== user.id) continue;
+        if (!report || report.deleted_at) continue;
         const task = get('SELECT * FROM tasks WHERE id = ?', report.task_id);
+        if (report.author_id !== user.id) {
+          const rws = task ? workspaceById(task.workspace_id) : null;
+          if (rws && canAccess(rws, user.id)) warnDeleteRejected(report.id, 'گزارش پیشرفت');
+          continue;
+        }
         const ws = task ? workspaceById(task.workspace_id) : null;
         run('UPDATE task_reports SET deleted_at = ? WHERE id = ?', nowMs(), report.id);
         markChanged(op, ws && canAccess(ws, user.id) ? ws : null);
@@ -3159,6 +3207,21 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     run('INSERT OR IGNORE INTO purged_entities (id, kind, purged_at) VALUES (?, ?, ?)',
       item.id, item.kind, nowMs());
   }
+  // Restore/purge of a shared-workspace entity changes what every
+  // member sees: bump (and SSE-notify) all of them, not only the actor.
+  function trashAffectedIds(user, item) {
+    const ids = new Set([user.id]);
+    const row = item.row || {};
+    let ws = null;
+    if (item.kind === 'tasks' || item.kind === 'projects') ws = workspaceById(row.workspace_id);
+    else if (item.kind === 'blocks' && row.visibility === 'shared') ws = workspaceById(row.workspace_id);
+    else if (item.kind === 'subtasks' || item.kind === 'reports') {
+      const parent = get('SELECT workspace_id FROM tasks WHERE id = ?', row.task_id);
+      if (parent) ws = workspaceById(parent.workspace_id);
+    }
+    if (ws && ws.kind === 'shared') for (const m of membersOf(ws)) ids.add(m.id);
+    return ids;
+  }
   function listTrash(user) {
     ensurePersonalIfNeeded(user.id);
     const cutoff = nowMs() - TRASH_RETENTION_MS;
@@ -3166,11 +3229,14 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       const items = trashRows(user);
       const alive = [];
       let purged = 0;
+      const affected = new Set();
       for (const item of items) {
-        if (item.deletedAt < cutoff) { purgeTrashItem(item); purged += 1; }
-        else alive.push(item);
+        if (item.deletedAt < cutoff) {
+          for (const id of trashAffectedIds(user, item)) affected.add(id);
+          purgeTrashItem(item); purged += 1;
+        } else alive.push(item);
       }
-      if (purged) bumpVersions([user.id]);
+      if (purged) bumpVersions([...affected]);
       return {
         retentionDays: 30,
         items: alive.map(({row, ...rest}) => rest),
@@ -3184,6 +3250,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
     return tx(() => {
       const item = trashRows(user).find(i => i.kind === kind && i.id === id);
       if (!item) throw new HttpError(404, 'trash_item_not_found');
+      const affected = trashAffectedIds(user, item);
       if (action === 'purge') {
         purgeTrashItem(item);
       } else {
@@ -3194,7 +3261,7 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
           ...(hasVersion ? [nowMs(), id] : [id]));
         if (kind === 'tasks') history(id, user.id, 'restored');
       }
-      bumpVersions([user.id]);
+      bumpVersions([...affected]);
       return {ok: true, kind, id, action};
     });
   }
@@ -3676,6 +3743,12 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       }
       if (rest.length === 1 && rest[0] === 'state') {
         if (method !== 'GET') { reply(405, {error: 'method_not_allowed'}); return true; }
+        const rlState = allowSyncRequest(user.id);
+        if (!rlState.ok) {
+          try { response.setHeader('Retry-After', String(rlState.retryAfter)); } catch {}
+          reply(429, {error: 'rate_limited', retryAfter: rlState.retryAfter});
+          return true;
+        }
         ensurePersonalIfNeeded(user.id);
         const since = Number(url.searchParams.get('since'));
         if (Number.isFinite(since) && since > 0 && since === syncVersion(user.id)) {
@@ -3688,6 +3761,12 @@ export function createV5Handler({db, sseHeartbeatMs = 20000, onAssignment = null
       }
       if (rest.length === 1 && rest[0] === 'sync') {
         if (method !== 'POST') { reply(405, {error: 'method_not_allowed'}); return true; }
+        const rlSync = allowSyncRequest(user.id);
+        if (!rlSync.ok) {
+          try { response.setHeader('Retry-After', String(rlSync.retryAfter)); } catch {}
+          reply(429, {error: 'rate_limited', retryAfter: rlSync.retryAfter});
+          return true;
+        }
         reply(200, syncState(user, await readJsonBody(request, ctx)));
         if (onSync) {
           try {
